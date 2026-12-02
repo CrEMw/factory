@@ -10,7 +10,7 @@
 //
 // Settings come from env, names AUTH_*.
 import { BlockList, isIP } from 'node:net';
-import type { BetterAuthPlugin } from 'better-auth';
+import type { AuthContext, BetterAuthPlugin } from 'better-auth';
 import { APIError, createAuthEndpoint } from 'better-auth/api';
 import { setSessionCookie } from 'better-auth/cookies';
 import type { JWTVerifyGetKey } from 'jose';
@@ -176,6 +176,25 @@ export function addressMatcher(cidrs: readonly string[]): (ip: string) => boolea
 }
 
 /**
+ * The Better Auth account of an entrance identity, created on first sight; the entrance name updates it. A
+ * concurrent first request may create it first: then it is read again.
+ */
+export async function edgeUser(adapter: AuthContext['internalAdapter'], who: Identity) {
+  let user = (await adapter.findUserByEmail(who.email))?.user;
+  if (!user) {
+    try {
+      user = await adapter.createUser({ email: who.email, name: who.name, emailVerified: true }, { method: who.provider });
+    } catch (e) {
+      user = (await adapter.findUserByEmail(who.email))?.user;
+      if (!user) throw e;
+    }
+  } else if (who.named && user.name !== who.name) {
+    user = (await adapter.updateUser(user.id, { name: who.name })) ?? user;
+  }
+  return user;
+}
+
+/**
  * Better Auth plugin: sign-in by the identity from the entrance in front of the hub, path /sign-in/edge.
  * oauth_query: the signed authorization request the OAuth
  * provider sent to /login with. The provider hook parses it: after setting the session it continues the authorization
@@ -189,13 +208,7 @@ export function edgeLogin(providers: readonly EdgeProvider[]) {
       const who = await edgeIdentity(ctx.headers!, providers);
       if (!who) throw new APIError('UNAUTHORIZED', { message: 'No identity from the hub entrance (tailnet user device or Cloudflare Access)' });
       const adapter = ctx.context.internalAdapter;
-      const found = await adapter.findUserByEmail(who.email);
-      let user = found?.user;
-      if (!user) {
-        user = await adapter.createUser({ email: who.email, name: who.name, emailVerified: true }, { method: who.provider });
-      } else if (who.named && user.name !== who.name) {
-        user = (await adapter.updateUser(user.id, { name: who.name })) ?? user;
-      }
+      const user = await edgeUser(adapter, who);
       const session = await adapter.createSession(user.id);
       if (!session) throw new APIError('INTERNAL_SERVER_ERROR', { message: 'session was not created' });
       await setSessionCookie(ctx, { session, user });

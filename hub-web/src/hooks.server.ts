@@ -5,7 +5,7 @@ import { sequence } from '@sveltejs/kit/hooks';
 import { building } from '$app/env';
 import { svelteKitHandler } from 'better-auth/svelte-kit';
 import { auth, hubName, identity } from '#lib/server/auth';
-import { addressMatcher, edgeIdentity, edgeProviders, openPath, trustedProxyCidrs } from '#lib/server/identity/index';
+import { addressMatcher, edgeIdentity, edgeProviders, edgeUser, openPath, trustedProxyCidrs } from '#lib/server/identity/index';
 import { locale } from '#lib/server/locale';
 
 // Better Auth: /api/auth/* and OAuth discovery (/.well-known/oauth-authorization-server/...,
@@ -52,9 +52,14 @@ const authHandle: Handle = async ({ event, resolve }) => {
   const session = needsSession ? await auth.api.getSession({ headers: event.request.headers }) : null;
   event.locals.user = session?.user ?? null;
   // A person on every request: a session, else the identity the entrance sent with this request (Access JWT, tailnet
-  // user headers). A request past the entrance (pod, tagged device) has neither and gets 401.
-  if (needsSession && !session && !openPath(path) && !(await edgeIdentity(event.request.headers, providers))) {
-    return new Response('Sign-in required', { status: 401 });
+  // user headers). A request past the entrance (pod, tagged device) has neither and gets 401. The entrance identity
+  // becomes the form actor (its Better Auth account) without a session, so it is never fresh: keys and linking still
+  // need /login/fresh.
+  if (needsSession && !session && !openPath(path)) {
+    const who = await edgeIdentity(event.request.headers, providers);
+    if (!who) return new Response('Sign-in required', { status: 401 });
+    const user = await edgeUser((await auth.$context).internalAdapter, who);
+    event.locals.user = { id: user.id, email: user.email, name: user.name };
   }
   // Sign-in freshness: linking on /people and key decisions on /agents need a sign-in no older than 5 minutes.
   event.locals.sessionCreatedAt = session ? new Date(session.session.createdAt).getTime() : null;
