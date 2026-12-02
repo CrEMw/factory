@@ -51,6 +51,7 @@ if (publish) {
         await m.withAnnotation('argocd.argoproj.io/sync-options', 'Prune=false,Delete=false');
         await m.withAnnotation('argocd.argoproj.io/sync-wave', '-2');
         await m.withField('spec.instances', '{{= .Values.db.instances }}');
+        await m.withField('spec.imageName', '{{ .Values.db.image }}');
         await m.withField('spec.storage.size', '{{ .Values.db.storage.size }}');
         await m.withField('spec.storage.storageClass', '{{ .Values.db.storage.class }}');
         await m.withField('spec.resources.requests.cpu', '{{ .Values.db.resources.requests.cpu }}');
