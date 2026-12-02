@@ -13,6 +13,7 @@ metadata:
 # addManifest splits the path on dots, so the AppHost cannot express some fields (arrays, keys with dots).
 spec:
   instances: {{ .Values.db.instances }}
+  imageName: "{{ .Values.db.image }}"
   storage:
     size: "{{ .Values.db.storage.size }}"
     storageClass: "{{ .Values.db.storage.class }}"
