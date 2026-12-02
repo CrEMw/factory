@@ -2,7 +2,8 @@
 # Graph cycle check with two parallel connections on a real Postgres 18 (PGlite has one
 # connection, tools/test-graph.mjs does not cover this). Only on a machine with docker; the gate has no docker.
 #   sh tools/test-graph-pg.sh
-# Starts a temporary postgres:18 container (pinned by digest), applies services/hub/migrations in order and checks:
+# Starts a temporary postgres:18 container (pinned by digest), applies services/hub/migrations in order (or the baseline
+# where the tree has no chain) and checks:
 #   1. T1 inserts a blocks b and holds the transaction; T2 inserts b blocks a in parallel and waits for the lock;
 #      after T1 commits, T2's insert fails with GRCYC and path ["b", "a", "b"];
 #   2. the same in REPEATABLE READ: an insert with a cycle check is refused at once (GRISO);
@@ -38,7 +39,10 @@ done
 psql_() { docker exec -i "$name" psql -X -q -v ON_ERROR_STOP=1 -U postgres -d hub "$@"; }
 # pg_isready answers during initdb as well: wait for a real query.
 until psql_ -c 'select 1' >/dev/null 2>&1; do sleep 1; done
-for f in services/hub/migrations/*.sql; do
+# The migration chain where the tree has it, otherwise the single baseline (a build without the chain, docs/migrations.md).
+schema=services/hub/baseline/1000_baseline.sql
+[ ! -d services/hub/migrations ] || schema="services/hub/migrations/*.sql"
+for f in $schema; do
   { echo 'BEGIN;'; cat "$f"; echo 'COMMIT;'; } | psql_ >/dev/null
 done
 # Like Job hub-db-migrate: the instance row (0023) after the migrations; without it the account default (0025) gives HUBIN.
@@ -98,8 +102,10 @@ port="$(docker port "$name" 5432/tcp | sed -n 's/^127\.0\.0\.1:\([0-9]*\)$/\1/p'
 [ -n "$port" ] || { echo "FAIL: no published port" >&2; exit 1; }
 # Tests that replay the migration chain itself (services/hub/src/pg_tests_chain.rs, one test) run only where that file is.
 # Plus 8 adopt tests, which always use the baseline migrator (step 2.15).
-n=23
-[ ! -f services/hub/src/pg_tests_chain.rs ] || n=24
+# Without the chain (cfg `chain` from build.rs) the 8 adopt tests are not compiled.
+n=15
+[ ! -d services/hub/migrations ] || n=23
+[ ! -f services/hub/src/pg_tests_chain.rs ] || n=$((n + 1))
 (cd services && HUB_TEST_DB_URI="postgres://postgres:x@127.0.0.1:$port/hub_rs" \
   cargo test --locked -q -p hub pg_tests -- --ignored) >"$out2" 2>&1 || { cat "$out2" >&2; exit 1; }
 grep -q "test result: ok. $n passed" "$out2" || { echo "FAIL: pg_tests did not run $n tests" >&2; cat "$out2" >&2; exit 1; }
