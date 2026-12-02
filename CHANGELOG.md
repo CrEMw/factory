@@ -6,6 +6,14 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-02
+
+### Changed
+
+- A person who came through the entrance (Cloudflare Access, tailnet) without a hub session is the actor of ticket
+  forms (links, estimate, WSJF, components) through their Better Auth account, found by email or created on first
+  sight. Such an actor is never fresh: mailbox key decisions and login binding still need `/login/fresh`.
+
 ## [0.1.6] - 2026-12-02
 
 ### Security
