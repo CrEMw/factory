@@ -7,6 +7,7 @@ import { svelteKitHandler } from 'better-auth/svelte-kit';
 import { auth, hubName, identity } from '#lib/server/auth';
 import { addressMatcher, edgeIdentity, edgeProviders, openPath, trustedProxyCidrs } from '#lib/server/identity/index';
 import { locale } from '#lib/server/locale';
+import { unauthenticatedResponse } from '#lib/server/logins';
 
 // Better Auth: /api/auth/* and OAuth discovery (/.well-known/oauth-authorization-server/...,
 // /.well-known/oauth-protected-resource/mcp). Discovery lives at the root, outside basePath, so
@@ -52,9 +53,9 @@ const authHandle: Handle = async ({ event, resolve }) => {
   const session = needsSession ? await auth.api.getSession({ headers: event.request.headers }) : null;
   event.locals.user = session?.user ?? null;
   // A person on every request: a session, else the identity the entrance sent with this request (Access JWT, tailnet
-  // user headers). A request past the entrance (pod, tagged device) has neither and gets 401.
+  // user headers). Without either, an OIDC browser navigation can start sign-in.
   if (needsSession && !session && !openPath(path) && !(await edgeIdentity(event.request.headers, providers))) {
-    return new Response('Sign-in required', { status: 401 });
+    return unauthenticatedResponse(event.request, event.url, !!identity.oidc);
   }
   // Sign-in freshness: linking on /people and key decisions on /agents need a sign-in no older than 5 minutes.
   event.locals.sessionCreatedAt = session ? new Date(session.session.createdAt).getTime() : null;

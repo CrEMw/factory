@@ -49,14 +49,25 @@ keys come from `<issuer>/.well-known/openid-configuration`, and the identity onl
 | `AUTH_OIDC_CLIENT_SECRET_FILE` | none | File with the client secret, used when `AUTH_OIDC_CLIENT_SECRET` is unset. |
 | `AUTH_OIDC_SCOPES` | `openid profile email` | Scopes, space or comma separated. |
 | `AUTH_OIDC_NAME` | `OIDC` | Provider name shown on the sign-in pages. |
+| `AUTH_OIDC_ENTRA_TENANT_ID` | none | Tenant GUID for a single-user Microsoft Entra sign-in. |
+| `AUTH_OIDC_ENTRA_USER_ID` | none | Object GUID of the allowed user in that tenant. |
+| `AUTH_OIDC_ENTRA_USER_EMAIL` | none | Local hub email to associate with that user. |
 
 Register the redirect address `<ORIGIN>/api/auth/callback/oidc` at the provider.
 
-Every user the provider admits can sign in, and Better Auth links an OIDC account to an existing hub user with the
-same email when the provider reports the email as verified. Use only a provider whose user directory you control.
+With the optional Entra settings unset, the provider controls who can sign in. Better Auth links an OIDC account to
+an existing hub user with the same verified email. Use only a provider whose user directory you control.
 
-The code has no provider specific to GitHub or any other service. A service that offers a standard OpenID Connect
-issuer (or an OIDC broker in front of it) works through `oidc`.
+Set all three Entra settings to restrict sign-in to one user. The issuer must be
+`https://login.microsoftonline.com/<tenant-id>/v2.0` and the scopes must include `openid` and `profile`. The hub
+requires the verified ID token's `tid` and `oid` to match the configured GUIDs. It then uses the configured local email
+as that user's hub identity, independent of the token's email. To keep an existing verified hub identity when changing
+providers, set this to the email already associated with that identity.
+
+An anonymous browser navigation to a protected page goes to the sign-in form and returns to the requested hub path
+after sign-in. Anonymous API and other programmatic requests still receive HTTP 401.
+
+A service with a standard OpenID Connect issuer (or an OIDC broker in front of it) works through `oidc`.
 
 ### Cloudflare Access
 

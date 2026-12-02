@@ -208,6 +208,31 @@ test('oidc: off until issuer, client and secret are set', () => {
   assert.throws(() => oidcSettings({ AUTH_OIDC_ISSUER: 'http://idp.example', AUTH_OIDC_CLIENT_ID: 'c', AUTH_OIDC_CLIENT_SECRET: 's' }), /https/);
 });
 
+test('oidc: opt-in Entra pin must be complete, valid and refer to the issuer tenant', () => {
+  const tenantId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const userId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const generic = {
+    AUTH_OIDC_ISSUER: `https://login.microsoftonline.com/${tenantId}/v2.0`,
+    AUTH_OIDC_CLIENT_ID: 'client',
+    AUTH_OIDC_CLIENT_SECRET: 'secret'
+  };
+  const pin = {
+    AUTH_OIDC_ENTRA_TENANT_ID: tenantId,
+    AUTH_OIDC_ENTRA_USER_ID: userId,
+    AUTH_OIDC_ENTRA_USER_EMAIL: ' Alice@Example.ORG '
+  };
+  assert.throws(() => oidcSettings({ ...generic, AUTH_OIDC_ENTRA_USER_ID: userId }), /AUTH_OIDC_ENTRA/);
+  assert.throws(() => oidcSettings({ ...generic, AUTH_OIDC_ENTRA_USER_ID: '' }), /AUTH_OIDC_ENTRA/);
+  assert.throws(() => oidcSettings({ ...generic, ...pin, AUTH_OIDC_ENTRA_USER_EMAIL: 'not-an-email' }), /AUTH_OIDC_ENTRA/);
+  assert.throws(() => oidcSettings({ ...generic, ...pin, AUTH_OIDC_ENTRA_TENANT_ID: 'not-a-uuid' }), /AUTH_OIDC_ENTRA/);
+  assert.throws(() => oidcSettings({ ...generic, ...pin, AUTH_OIDC_ENTRA_USER_ID: 'not-a-uuid' }), /AUTH_OIDC_ENTRA/);
+  assert.throws(() => oidcSettings({ ...generic, ...pin, AUTH_OIDC_ISSUER: 'https://login.microsoftonline.com/common/v2.0' }), /tenant/i);
+  assert.throws(() => oidcSettings({ ...generic, ...pin, AUTH_OIDC_ISSUER: 'https://idp.example' }), /tenant/i);
+  assert.throws(() => oidcSettings({ ...pin }), /AUTH_OIDC/);
+  assert.throws(() => oidcSettings({ ...generic, ...pin, AUTH_OIDC_SCOPES: 'openid email' }), /AUTH_OIDC_SCOPES/);
+  assert.deepEqual(oidcSettings({ ...generic, ...pin })?.entraUser, { tenantId, userId, email: 'alice@example.org' });
+});
+
 test('TRUSTED_PROXY_CIDRS: k3s networks by default, addresses are checked by CIDR', () => {
   assert.deepEqual(DEFAULT_TRUSTED_PROXY_CIDRS, ['10.42.0.0/16', '10.43.0.0/16']);
   assert.deepEqual(trustedProxyCidrs({}), DEFAULT_TRUSTED_PROXY_CIDRS);

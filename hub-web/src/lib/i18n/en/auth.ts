@@ -17,6 +17,7 @@ export default {
   'auth.login.how': 'Sign in to the hub with {how}. Open the hub that way and connect again.',
   // routes/login/fresh
   'auth.fresh.title': 'Sign in again',
+  'auth.fresh.firstSignIn': 'Sign in with {how} to continue to',
   'auth.fresh.intro':
     'Linking a sign-in on People and approving mailbox keys require a sign-in no older than 5 minutes. The button creates a new session from your hub sign-in ({how}) and returns to',
   'auth.fresh.alreadyFresh': 'Your sign-in is already fresh: you can',

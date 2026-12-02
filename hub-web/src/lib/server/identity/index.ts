@@ -208,7 +208,7 @@ export function edgeLogin(providers: readonly EdgeProvider[]) {
 /**
  * Paths reachable without a person: health, machine endpoints with their own checks (/mcp token, mailbox path token,
  * Better Auth and OAuth discovery) and the sign-in pages themselves. Everything else needs a session or an identity
- * from the entrance on every request, so a request that reached hub-web past the entrance gets 401.
+ * from the entrance, with unauthenticated OIDC browser navigations redirected to sign-in by the request hook.
  */
 export function openPath(path: string): boolean {
   return (
