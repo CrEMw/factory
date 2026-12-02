@@ -111,9 +111,9 @@ export default {
   'tickets.links.submit': 'Link',
   'tickets.links.needSession': 'Changing links needs a hub session.',
   'tickets.error.needSession':
-    'Links are changed only by a person with a hub session: sign in to the hub (MCP sign-in in this browser) and retry.',
+    'Links are changed only by a person with a hub session: sign in to the hub and retry.',
   'tickets.error.needSessionPlan':
-    'Estimate and WSJF are set by a person with a hub session: sign in to the hub (MCP sign-in in this browser) and retry.',
+    'Estimate and WSJF are set by a person with a hub session: sign in to the hub and retry.',
   'tickets.error.rollingOut': 'This feature is still rolling out: hub does not have it yet.',
   'tickets.error.noTicket': 'No such ticket.',
   'tickets.error.cycle': 'Cycle: {path}',
