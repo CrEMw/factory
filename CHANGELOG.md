@@ -6,6 +6,15 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-02
+
+### Security
+
+- hub-web requires a person on every request: a Better Auth session or the identity the entrance sends with this
+  request (Cloudflare Access JWT, tailnet user headers). Other requests get 401; before, pages and form actions served
+  anyone who reached hub-web past the entrance. Health, `/mcp`, the mailbox, Better Auth, OAuth discovery and the
+  sign-in pages stay open. An install whose browsers come only through OIDC now needs a session for pages too.
+
 ## [0.1.5] - 2026-12-02
 
 ### Changed
