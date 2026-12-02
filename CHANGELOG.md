@@ -6,6 +6,14 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-02
+
+### Changed
+
+- The `hub-db` Cluster image is pinned by digest through the new value `db.image`, by default
+  `ghcr.io/cloudnative-pg/postgresql:18.7-standard-trixie` (the deprecated `system` flavour is no longer used; pgvector
+  is included). Upgrading restarts the database pod; with `db.instances: 1` the hub is briefly unavailable.
+
 ## [0.1.4] - 2026-11-28
 
 ### Added
