@@ -4,8 +4,8 @@ import type { Handle } from '@sveltejs/kit/hooks';
 import { sequence } from '@sveltejs/kit/hooks';
 import { building } from '$app/env';
 import { svelteKitHandler } from 'better-auth/svelte-kit';
-import { auth, hubName } from '#lib/server/auth';
-import { addressMatcher, trustedProxyCidrs } from '#lib/server/identity/index';
+import { auth, hubName, identity } from '#lib/server/auth';
+import { addressMatcher, edgeIdentity, edgeProviders, openPath, trustedProxyCidrs } from '#lib/server/identity/index';
 import { locale } from '#lib/server/locale';
 
 // Better Auth: /api/auth/* and OAuth discovery (/.well-known/oauth-authorization-server/...,
@@ -38,6 +38,8 @@ function logIpShape(event: Parameters<Handle>[0]['event']) {
   );
 }
 
+const providers = edgeProviders(identity, { nodeEnv: process.env.NODE_ENV });
+
 const authHandle: Handle = async ({ event, resolve }) => {
   if (event.url.pathname !== '/health') logIpShape(event);
   if (event.url.pathname.startsWith('/.well-known/oauth-') || event.url.pathname.startsWith('/.well-known/openid-')) {
@@ -49,6 +51,11 @@ const authHandle: Handle = async ({ event, resolve }) => {
     !building && path !== '/health' && path !== '/mcp' && !path.startsWith('/api/auth/') && !path.startsWith('/api/mailbox/');
   const session = needsSession ? await auth.api.getSession({ headers: event.request.headers }) : null;
   event.locals.user = session?.user ?? null;
+  // A person on every request: a session, else the identity the entrance sent with this request (Access JWT, tailnet
+  // user headers). A request past the entrance (pod, tagged device) has neither and gets 401.
+  if (needsSession && !session && !openPath(path) && !(await edgeIdentity(event.request.headers, providers))) {
+    return new Response('Sign-in required', { status: 401 });
+  }
   // Sign-in freshness: linking on /people and key decisions on /agents need a sign-in no older than 5 minutes.
   event.locals.sessionCreatedAt = session ? new Date(session.session.createdAt).getTime() : null;
   return svelteKitHandler({ event, resolve, auth, building });

@@ -204,3 +204,21 @@ export function edgeLogin(providers: readonly EdgeProvider[]) {
   );
   return { id: 'edge', endpoints: { signInEdge } } satisfies BetterAuthPlugin;
 }
+
+/**
+ * Paths reachable without a person: health, machine endpoints with their own checks (/mcp token, mailbox path token,
+ * Better Auth and OAuth discovery) and the sign-in pages themselves. Everything else needs a session or an identity
+ * from the entrance on every request, so a request that reached hub-web past the entrance gets 401.
+ */
+export function openPath(path: string): boolean {
+  return (
+    path === '/health' ||
+    path === '/mcp' ||
+    path === '/login' ||
+    path === '/login/fresh' ||
+    path === '/consent' ||
+    path.startsWith('/api/auth/') ||
+    path.startsWith('/api/mailbox/') ||
+    path.startsWith('/.well-known/')
+  );
+}
