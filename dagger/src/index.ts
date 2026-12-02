@@ -93,7 +93,7 @@ export class Factory {
   }
 
   /**
-   * Builds the three release images for one platform and pushes them as <registry>/factory-<component>:<tag>.
+   * Builds the selected release images for one platform and pushes them as <registry>/factory-<component>:<tag>.
    * Returns one "<component> <reference with digest>" line each. The release job runs it once per architecture on a
    * native runner (the tools image does not build under emulation) and joins the tags into one index.
    */
@@ -105,10 +105,11 @@ export class Factory {
     username: string,
     password: Secret,
     platform: string = "linux/amd64",
+    components: string[] = Object.keys(IMAGES),
   ): Promise<string> {
     const host = registry.split("/")[0]
     const lines: string[] = []
-    for (const component of Object.keys(IMAGES)) {
+    for (const component of components) {
       const ref = await this.image(source, component, platform)
         .withRegistryAuth(host, username, password)
         .publish(`${registry}/factory-${component}:${tag}`)

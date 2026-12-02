@@ -1,11 +1,12 @@
 # Release of a tag vX.Y.Z (docs/releasing.md): images hub, hub-web and tools for linux/amd64 and linux/arm64 in
 # ghcr.io/cremw/factory-hub, factory-hub-web and factory-tools, an SPDX SBOM and build provenance as attestations,
 # keyless cosign signatures, the chart in oci://ghcr.io/cremw/charts, and the digests in the GitHub Release. A tag
-# is created only with `gh release create`.
+# is created only with `gh release create`. CI also calls this workflow for DEV after a green push to main.
 name: release
 on:
   push:
     tags: ['v*']
+  workflow_call:
 permissions:
   contents: read
 concurrency:
@@ -17,9 +18,11 @@ env:
   COSIGN_VERSION: 3.1.4
   SYFT_VERSION: 1.57.0
   HELM_VERSION: 4.3.0
+  # On a failed-job rerun, completed architecture builds stay available under the same run-specific tag.
+  BUILD_TAG: ${{ github.ref == 'refs/heads/main' && format('0.0.0-dev.{0}.g{1}', github.run_id, github.sha) || github.ref_name }}
 jobs:
   images:
-    if: github.repository == 'CrEMw/factory'
+    if: github.repository == 'CrEMw/factory' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     strategy:
       matrix:
         include:
@@ -47,26 +50,42 @@ jobs:
         env:
           DAGGER_NO_NAG: "1"
           GHCR_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
           ACTOR: ${{ github.actor }}
         run: |
-          dagger call publish --source=. --registry="$REGISTRY" --tag="${TAG#v}-${{ matrix.arch }}" \
-            --username="$ACTOR" --password=env://GHCR_TOKEN --platform=linux/${{ matrix.arch }}
+          components=()
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            components=('--components=hub,hub-web')
+          fi
+          dagger call publish --source=. --registry="$REGISTRY" --tag="${BUILD_TAG#v}-${{ matrix.arch }}" \
+            --username="$ACTOR" --password=env://GHCR_TOKEN --platform=linux/${{ matrix.arch }} "${components[@]}"
 
   release:
     needs: images
-    if: github.repository == 'CrEMw/factory'
+    if: github.repository == 'CrEMw/factory' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
-      contents: write
+      contents: read
       packages: write
       id-token: write
       attestations: write
+    outputs:
+      hub: ${{ steps.images.outputs.hub }}
+      hub_web: ${{ steps.images.outputs.hub_web }}
+      tools: ${{ steps.images.outputs.tools }}
+      chart: ${{ steps.chart.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Artifact version
+        id: artifact
+        run: |
+          version="${BUILD_TAG#v}"
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            version="0.0.0-dev.$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT.g$GITHUB_SHA"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Install cosign, syft and helm (pinned, checksums verified)
         run: |
           b="$RUNNER_TEMP/bin"; mkdir -p "$b"; cd "$RUNNER_TEMP"
@@ -92,30 +111,34 @@ jobs:
       - name: Multi-arch index, SBOM and signatures
         id: images
         env:
-          TAG: ${{ github.ref_name }}
+          VERSION: ${{ steps.artifact.outputs.version }}
         run: |
-          v="${TAG#v}"
-          : >"$RUNNER_TEMP/digests.txt"
-          for c in hub hub-web tools; do
+          components=(hub hub-web)
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            components+=(tools)
+          fi
+          build_tag="${BUILD_TAG#v}"
+          for c in "${components[@]}"; do
             img="$REGISTRY/factory-$c"
-            docker buildx imagetools create -t "$img:$v" "$img:$v-amd64" "$img:$v-arm64"
-            digest="$(docker buildx imagetools inspect "$img:$v" --format '{{json .Manifest}}' | jq -r .digest)"
+            docker buildx imagetools create -t "$img:$VERSION" "$img:$build_tag-amd64" "$img:$build_tag-arm64"
+            digest="$(docker buildx imagetools inspect "$img:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)"
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
             syft "$img@$digest" -o spdx-json="$RUNNER_TEMP/sbom-$c.spdx.json"
             cosign sign --yes "$img@$digest"
             cosign attest --yes --type spdxjson --predicate "$RUNNER_TEMP/sbom-$c.spdx.json" "$img@$digest"
-            echo "$img@$digest" >>"$RUNNER_TEMP/digests.txt"
-            echo "$(echo "$c" | tr - _)=$digest" >>"$GITHUB_OUTPUT"
+            echo "${c//-/_}=$digest" >> "$GITHUB_OUTPUT"
           done
       - name: Chart
+        id: chart
         env:
-          TAG: ${{ github.ref_name }}
+          VERSION: ${{ steps.artifact.outputs.version }}
         run: |
-          v="${TAG#v}"
-          helm package deploy/chart --version "$v" --app-version "$v" -d "$RUNNER_TEMP"
-          out="$(helm push "$RUNNER_TEMP/factory-$v.tgz" "oci://$REGISTRY/charts" 2>&1)"; echo "$out"
+          helm package deploy/chart --version "$VERSION" --app-version "$VERSION" -d "$RUNNER_TEMP"
+          out="$(helm push "$RUNNER_TEMP/factory-$VERSION.tgz" "oci://$REGISTRY/charts" 2>&1)"; echo "$out"
           digest="$(echo "$out" | awk '/^Digest:/ {print $2}')"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           cosign sign --yes "$REGISTRY/charts/factory@$digest"
-          echo "$REGISTRY/charts/factory:$v@$digest" >>"$RUNNER_TEMP/digests.txt"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - name: Build provenance of factory-hub
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -129,15 +152,50 @@ jobs:
           subject-digest: ${{ steps.images.outputs.hub_web }}
           push-to-registry: true
       - name: Build provenance of factory-tools
+        if: github.ref_type == 'tag'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ env.REGISTRY }}/factory-tools
           subject-digest: ${{ steps.images.outputs.tools }}
           push-to-registry: true
+      - name: Build provenance of chart
+        if: github.ref == 'refs/heads/main'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/charts/factory
+          subject-digest: ${{ steps.chart.outputs.digest }}
+          push-to-registry: true
+      - name: Summarize DEV digests
+        if: github.ref == 'refs/heads/main'
+        env:
+          VERSION: ${{ steps.artifact.outputs.version }}
+          CHART_DIGEST: ${{ steps.chart.outputs.digest }}
+          HUB_DIGEST: ${{ steps.images.outputs.hub }}
+          HUB_WEB_DIGEST: ${{ steps.images.outputs.hub_web }}
+        run: |
+          printf '%s\n' "DEV $VERSION from $GITHUB_SHA" '' '```' \
+            "$REGISTRY/factory-hub@$HUB_DIGEST" "$REGISTRY/factory-hub-web@$HUB_WEB_DIGEST" \
+            "$REGISTRY/charts/factory:$VERSION@$CHART_DIGEST" '```' >> "$GITHUB_STEP_SUMMARY"
+
+  release-notes:
+    needs: release
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
       - name: GitHub Release notes
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+          HUB_DIGEST: ${{ needs.release.outputs.hub }}
+          HUB_WEB_DIGEST: ${{ needs.release.outputs.hub_web }}
+          TOOLS_DIGEST: ${{ needs.release.outputs.tools }}
+          CHART_DIGEST: ${{ needs.release.outputs.chart }}
         run: |
-          { echo "Images and chart, by digest:"; echo; echo '```'; cat "$RUNNER_TEMP/digests.txt"; echo '```'; } >"$RUNNER_TEMP/notes.md"
+          printf '%s\n' 'Images and chart, by digest:' '' '```' \
+            "$REGISTRY/factory-hub@$HUB_DIGEST" "$REGISTRY/factory-hub-web@$HUB_WEB_DIGEST" \
+            "$REGISTRY/factory-tools@$TOOLS_DIGEST" "$REGISTRY/charts/factory:${TAG#v}@$CHART_DIGEST" '```' \
+            > "$RUNNER_TEMP/notes.md"
           gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes-file "$RUNNER_TEMP/notes.md"

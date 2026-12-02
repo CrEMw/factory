@@ -11,6 +11,18 @@ Every pull request and every push to `main` run `.github/workflows/ci.yml`:
 - `leak`: gitleaks over the whole history with `.gitleaks.toml`, GitHub noreply addresses for authors and
   committers, no Cyrillic in the tree, a printable ASCII title and branch of the pull request.
 
+## Development builds
+
+After both checks pass on a push to `main`, `ci.yml` calls `release.yml` to publish a signed chart and the
+two signed deployment images (`factory-hub`, `factory-hub-web`). The version is
+`0.0.0-dev.<run_id>.<run_attempt>.g<source_sha>`. The image indexes are multi-arch, and each image has an
+SPDX SBOM. The chart and both image digests have GitHub build provenance.
+
+Read the ID, attempt and commit of a successful `ci.yml` push run on `main` to derive the version, then resolve
+that version in `ghcr.io/cremw/factory-hub`, `ghcr.io/cremw/factory-hub-web` and `ghcr.io/cremw/charts/factory`.
+Verify all three signatures and provenance against `release.yml@refs/heads/main` and that source commit before
+pinning the digests together. The run summary displays the published references.
+
 ## Cutting a release
 
 A maintainer creates the tag through the GitHub API, never with a local `git tag`:

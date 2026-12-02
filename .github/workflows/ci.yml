@@ -85,3 +85,14 @@ jobs:
             printf '%s' "$v" | LC_ALL=C grep -q '[^ -~]' && { echo "::error::pull request title or branch has non-ASCII characters"; exit 1; }
           done
           exit 0
+
+  publish-dev:
+    if: github.repository == 'CrEMw/factory' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [dagger, leak]
+    # The reusable workflow's tag-only release-notes job needs contents: write. Its DEV jobs use contents: read.
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/release.yml
