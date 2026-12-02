@@ -9,6 +9,7 @@ import {
   DEFAULT_TRUSTED_PROXY_CIDRS,
   edgeIdentity,
   edgeProviders,
+  openPath,
   entrances,
   readIdentityConfig,
   trustedOrigins,
@@ -219,4 +220,13 @@ test('TRUSTED_PROXY_CIDRS: k3s networks by default, addresses are checked by CID
   assert.equal(internal('203.0.113.7'), false);
   assert.equal(internal('garbage'), false);
   assert.equal(addressMatcher(['fd00::/8'])('fd00::1'), true);
+});
+
+test('openPath: only health, machine endpoints and sign-in pages skip the person check', () => {
+  for (const p of ['/health', '/mcp', '/login', '/login/fresh', '/consent', '/api/auth/get-session', '/api/mailbox/x', '/.well-known/oauth-authorization-server']) {
+    assert.equal(openPath(p), true, p);
+  }
+  for (const p of ['/', '/t/x', '/agents', '/graph', '/people', '/plan', '/d/x', '/loginx', '/mcp/x', '/api/other']) {
+    assert.equal(openPath(p), false, p);
+  }
 });
