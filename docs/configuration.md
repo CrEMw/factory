@@ -35,7 +35,7 @@ against that row at startup.
 | `HUB_ADOPT_CHECKSUMS` | none | `hub migrate --adopt` | Expected journal of the migration chain, one `<version> <sha384 hex>` per line, see [migrations.md](migrations.md). |
 | `HUB_CALLERS_DIR` | unset | `hub` | Directory of caller secrets: one file per caller, the file name is the caller name, the content its secret. Reread every 30 seconds. The chart mounts it at `/var/run/secrets/hub-callers`. |
 | `HUB_CALLERS_REQUIRED` | `false` | `hub` | `true` or `1`: refuse to start without caller secrets. Without secrets and without this flag, `/api` is open to anyone who reaches the port (local runs only). The chart sets `true`. |
-| `HUB_SEED_DIR` | unset | `hub` | Directory with seed files (`people.toml`, `components.toml`, `scopes.toml`, `repositories.toml`, `links/*.jsonl`), see `examples/seed`. |
+| `HUB_SEED_DIR` | unset | `hub` | Directory with seed files (`people.toml`, `components.toml`, `scopes.toml`, `repositories.toml`, `tickets/*.jsonl`, `links/*.jsonl`), see `examples/seed`. |
 | `HUB_SEED_REQUIRED` | `false` | `hub` | `true` or `1`: fail the start when the seed directory is missing or empty. |
 | `HUB_DEFAULT_DOCS_REPO` | unset | `hub` | `owner/name` used by `GET /api/documents/<path>` without `?repo=`. Unset: such a request answers 400 `repo_required`. A bad shape fails the start. |
 
@@ -184,7 +184,7 @@ Two optional entrances to hub-web.
 | `hub.instance.documentLinkLabels` | `null` | `HUB_DOCUMENT_LINK_LABELS`, as a YAML map rendered to JSON. |
 | `hub.migrations.source` | `baseline` | `HUB_MIGRATIONS` of the Job `hub-db-migrate` and of `hub`: `baseline` (one file, version 1000) or `chain` (the earlier migration chain, for a database that has not adopted the baseline yet). |
 | `hub.migrations.adoptChecksums` | `null` | Expected journal of the chain, one `<version> <sha384 hex>` line each. Set: the Job runs `hub migrate --adopt` (needs `source: baseline`), see `docs/migrations.md`. |
-| `hub.seed.files` | `null` | Installation seeds, `{<path>: <content>}`; a path is a file name or one directory and a file name (`people.toml`, `links/0001.jsonl`), see `examples/seed`. Set: ConfigMap `hub-seed` mounted at `HUB_SEED_DIR` with `HUB_SEED_REQUIRED` true, and a changed seed rolls hub. |
+| `hub.seed.files` | `null` | Installation seeds, `{<path>: <content>}`; a path is a file name or one directory and a file name (`people.toml`, `tickets/0001.jsonl`, `links/0001.jsonl`), see `examples/seed`. Set: ConfigMap `hub-seed` mounted at `HUB_SEED_DIR` with `HUB_SEED_REQUIRED` true, and a changed seed rolls hub. |
 | `hub.env` | `{}` | More hub env, for example `HUB_DEFAULT_DOCS_REPO`; `HUB_SEED_DIR` and `HUB_SEED_REQUIRED` here only without `hub.seed.files`. Not for secrets: a name with `SECRET`, `PASSWORD`, `TOKEN` or `PRIVATE_KEY` fails the render. |
 | `web.env` | `{}` | More hub-web env, for example `HUB_LOCALE`, `PUBLIC_HUB_NAME`. Not for secrets, as `hub.env`. |
 

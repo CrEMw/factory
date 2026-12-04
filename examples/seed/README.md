@@ -8,7 +8,14 @@ AppHost run seeds from it, and a new install can start from it.
 - `components.toml`: components, `graph.import_components`;
 - `scopes.toml`: plan scopes, `plan.import_scopes`;
 - `repositories.toml`: registry of document repositories, `public.import_document_repositories`;
-- `links/*.jsonl`: ticket links in ascending file name order, `graph.import_links`.
+- `tickets/*.jsonl` (optional): tickets of an outside tracker keyed by their external key `legacy_id`, in ascending
+  file name order, `graph.import_tickets`. One JSON object per line: `legacy_id`, `project` and `summary` are
+  required; `body` (markdown, best with the canonical external URL), `status` (`open`, `doing`, `done`,
+  `cancelled`), `priority` (`p0` to `p3`), `tags` and `url` (appended to the body when the body lacks it) are
+  optional. A new key creates a ticket and the hub assigns its code; a known key updates only the fields that differ,
+  and a field the row leaves out keeps its value in the hub. Actor `seed:tickets`;
+- `links/*.jsonl`: ticket links in ascending file name order, `graph.import_links`. An end (`src`, `dst`) is a hub
+  code or the `legacy_id` of a seeded ticket; the code is tried first.
 
 The import only adds and updates: a row removed from a file stays in the database. Without the directory, or with
 no seed file in it, hub starts without seeds; with `HUB_SEED_REQUIRED=true` it does not start.

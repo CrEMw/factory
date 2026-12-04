@@ -18,6 +18,7 @@ mod plan_seed;
 mod query;
 mod seed;
 mod telemetry;
+mod ticket_seed;
 mod tx;
 
 use std::net::SocketAddr;
@@ -648,6 +649,10 @@ async fn run() -> anyhow::Result<()> {
     documents::seed(&db, seeds.repositories.as_deref())
         .await
         .context("seed repositories")?;
+    // Tickets by external key: before components, so that a new component picks up the seeded tickets by tag.
+    ticket_seed::seed(&db, &seeds.tickets)
+        .await
+        .context("seed tickets")?;
     // People and components: ticket tags yield components.
     people::seed(&db, &seeds)
         .await

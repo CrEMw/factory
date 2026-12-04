@@ -252,7 +252,7 @@ mod source_tests {
                 .iter()
                 .map(|x| x.version)
                 .collect::<Vec<_>>(),
-            vec![1000, 1001]
+            vec![1000, 1001, 1002]
         );
     }
 }

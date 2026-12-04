@@ -91,6 +91,7 @@ examples/seed/links/0001-example.jsonl
 examples/seed/people.toml
 examples/seed/repositories.toml
 examples/seed/scopes.toml
+examples/seed/tickets/0001-example.jsonl
 examples/values/README.md
 examples/values/cloudflare-access.yaml
 examples/values/minimal.yaml
@@ -212,6 +213,7 @@ services/Dockerfile
 services/hub/Cargo.toml
 services/hub/baseline/1000_baseline.sql
 services/hub/baseline/1001_actor_meta.sql
+services/hub/baseline/1002_import_tickets.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/pg-schema.sql
@@ -255,6 +257,7 @@ services/hub/src/plan_seed.rs
 services/hub/src/query.rs
 services/hub/src/seed.rs
 services/hub/src/telemetry.rs
+services/hub/src/ticket_seed.rs
 services/hub/src/tx.rs
 services/rust-toolchain.toml
 tools/Dockerfile

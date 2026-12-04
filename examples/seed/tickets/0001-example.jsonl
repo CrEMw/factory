@@ -1,0 +1,5 @@
+# Tickets of an outside tracker, one JSON object per line, keyed by legacy_id (graph.import_tickets):
+# {"legacy_id": key, "project": slug, "summary": text, "body"?: markdown, "status"?: "open" | "doing" | "done" | "cancelled",
+#  "priority"?: "p0".."p3", "tags"?: [text], "url"?: canonical URL, appended to the body when the body lacks it}.
+{"legacy_id": "ACME-1", "project": "widgets", "summary": "Export widgets as CSV", "body": "Imported from https://tracker.example.com/browse/ACME-1", "status": "doing", "priority": "p2", "tags": ["export"]}
+{"legacy_id": "ACME-2", "project": "widgets", "summary": "Import widgets from CSV", "url": "https://tracker.example.com/browse/ACME-2"}

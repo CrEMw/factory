@@ -667,6 +667,129 @@ async fn seed_scopes_gives_the_scope_a_plan() {
     }
 }
 
+/// Ticket seed by external key (ticket_seed.rs, 1002_import_tickets.sql): the first import creates the tickets and the
+/// link seed links them by legacy_id; a repeat reports all unchanged and writes no journal row; an edited summary
+/// updates that one ticket; a row the database refuses is reported and skipped.
+#[tokio::test]
+#[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
+async fn seed_tickets_by_legacy_id() {
+    // 1002 is a baseline migration, like 1001: a database of the chain has no graph.import_tickets.
+    if !has_meta() {
+        return;
+    }
+    let db = db().await;
+    let file = |summary: &str| {
+        vec![(
+            "0001.jsonl".to_owned(),
+            format!(
+                "# test\n\
+                 {{\"legacy_id\": \"EXT-1\", \"project\": \"seeded\", \"summary\": \"{summary}\", \
+                   \"body\": \"https://tracker.example.com/EXT-1\", \"status\": \"doing\"}}\n\
+                 {{\"legacy_id\": \"EXT-2\", \"project\": \"seeded\", \"summary\": \"two\", \"tags\": [\"ext\"], \
+                   \"url\": \"https://tracker.example.com/EXT-2\"}}\n\
+                 {{\"legacy_id\": \"EXT-3\", \"project\": \"seeded\", \"summary\": \"three\", \"priority\": \"p1\"}}\n"
+            ),
+        )]
+    };
+    let links = vec![(
+        "0001.jsonl".to_owned(),
+        "{\"src\": \"EXT-1\", \"rel\": \"blocks\", \"dst\": \"EXT-2\", \"source\": \"EXT-2:body\"}\n\
+         {\"src\": \"EXT-2\", \"rel\": \"part_of\", \"dst\": \"EXT-3\", \"source\": \"EXT-3:body\"}\n"
+            .to_owned(),
+    )];
+    let report = |c: i64, u: i64, n: i64| {
+        Some(json!({"created": c, "updated": u, "unchanged": n, "errors": []}))
+    };
+    let journal = || async {
+        let (n,): (i64,) = sqlx::query_as(
+            "select count(*) from ticket_change c join tickets t on t.seq = c.ticket_seq where t.project = 'seeded'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        n
+    };
+    let seed = crate::ticket_seed::seed;
+
+    assert_eq!(seed(&db, &file("one")).await.unwrap(), report(3, 0, 0));
+    // Its own seed name: seed_links_and_graph_layout counts the edges of seed:links in parallel.
+    let links = serde_json::to_value(graph_view::parse_link_files(&links).unwrap()).unwrap();
+    let mut t = db.begin().await.unwrap();
+    let (r,): (Value,) = sqlx::query_as("select graph.import_links($1::jsonb, 'legacy')")
+        .bind(&links)
+        .fetch_one(&mut *t)
+        .await
+        .unwrap();
+    t.commit().await.unwrap();
+    assert_eq!(
+        (r["created"].clone(), r["unknown"].clone()),
+        (json!(2), json!([])),
+        "{r}"
+    );
+    let (live,): (i64,) = sqlx::query_as(
+        "select count(*) from graph.edge e join graph.ticket s on s.node_id = e.src \
+         join tickets t on t.seq = s.ticket_seq where t.legacy_id like 'EXT-%' and e.valid_to is null \
+         and e.rel in ('blocks', 'part_of')",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(live, 2, "links by legacy_id");
+    // The hub assigned the code (not the key) and stamped the import time.
+    let rows: Vec<(bool, String, Option<String>, Vec<String>)> = sqlx::query_as(
+        "select code <> lower(legacy_id) and imported_updated_at is not null, body, priority, tags \
+         from tickets where project = 'seeded' order by legacy_id",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert!(rows.iter().all(|r| r.0), "{rows:?}");
+    assert_eq!(
+        rows[1].1, "https://tracker.example.com/EXT-2",
+        "url fills an empty body"
+    );
+    assert_eq!(
+        (rows[1].3.clone(), rows[2].2.clone()),
+        (vec!["ext".to_owned()], Some("p1".to_owned()))
+    );
+
+    let before = journal().await;
+    assert_eq!(seed(&db, &file("one")).await.unwrap(), report(0, 0, 3));
+    assert_eq!(journal().await, before, "a repeat writes no journal row");
+
+    assert_eq!(
+        seed(&db, &file("one, edited")).await.unwrap(),
+        report(0, 1, 2)
+    );
+    let changes: Vec<(String, String, String)> = sqlx::query_as(
+        "select t.legacy_id, c.field, c.actor from ticket_change c join tickets t on t.seq = c.ticket_seq \
+         where t.project = 'seeded' order by c.id offset $1",
+    )
+    .bind(before)
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(
+        changes,
+        [("EXT-1".into(), "summary".into(), "seed:tickets".into())]
+    );
+
+    // The database refuses the row (the parser in hub would too): reported, the others still import.
+    let (r,): (Value,) = sqlx::query_as("select graph.import_tickets($1::jsonb)")
+        .bind(json!([
+            {"legacy_id": "EXT-9", "project": "seeded", "summary": "bad", "status": "closed"},
+            {"legacy_id": "EXT-10", "project": "seeded", "summary": "ten"}
+        ]))
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(
+        (r["created"].clone(), r["errors"][0]["legacy_id"].clone()),
+        (json!(1), json!("EXT-9")),
+        "{r}"
+    );
+}
+
 async fn plan_ticket(app: &Router, summary: &str, fields: Value) -> String {
     new_ticket(app, summary, fields).await
 }
@@ -2750,11 +2873,14 @@ mod adopt_tests {
                 .map(|m| (m.version, true))
                 .collect::<Vec<_>>()
         );
-        // The embedded catalog is that of 1000 alone (tools/test-pg-schema.sh); 1001_actor_meta.sql only adds.
+        // The embedded catalog is that of 1000 alone (tools/test-pg-schema.sh); 1001_actor_meta.sql only adds,
+        // 1002_import_tickets.sql adds graph.import_tickets and replaces graph.import_links.
         let diff = s.catalog_diff().await;
         assert!(
             diff.iter()
-                .all(|l| l.starts_with("+ ") && l.contains("meta")),
+                .all(|l| (l.starts_with("+ ") && l.contains("meta"))
+                    || l.contains("graph.import_tickets(")
+                    || l.contains("graph.import_links(")),
             "{diff:?}"
         );
         assert_eq!(s.adopt(&expected()).await.unwrap(), Outcome::AlreadyAdopted);

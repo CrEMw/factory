@@ -1,2 +1,4 @@
-# Ticket links: {"src": code, "rel": "blocks" | "part_of", "dst": code, "source": "<code>:body" | "<code>:summary"}.
+# Ticket links: {"src": end, "rel": "blocks" | "part_of", "dst": end, "source": "<end>:body" | "<end>:summary"};
+# an end is a hub code or the legacy_id of a seeded ticket (tickets/*.jsonl), the code is tried first.
 {"src": "w2", "rel": "blocks", "dst": "w3", "source": "w3:body"}
+{"src": "ACME-1", "rel": "blocks", "dst": "ACME-2", "source": "ACME-2:body"}
