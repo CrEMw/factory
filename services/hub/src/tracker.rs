@@ -1916,6 +1916,43 @@ mod pg_tests {
 
     #[tokio::test]
     #[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
+    async fn a_new_project_forgets_edits_made_before_the_tracker() {
+        let db = crate::pg_tests::db().await;
+        let (t, fake) = tracker("trk-fresh", "live").await;
+        fake.lock().unwrap().issues.insert(
+            "WID-30".into(),
+            issue("WID-30", "newer in jira", "To Do", &[]),
+        );
+        let a = ticket(&db, "trk-fresh", "trk-fresh-a", Some("WID-30")).await;
+        write(
+            &db,
+            "agent",
+            "update tickets set summary = 'old hub edit' where code = $1",
+            &["trk-fresh-a"],
+        )
+        .await;
+        t.prepare(&db).await.unwrap();
+        let (m, d, fields, _, _) = row(&db, a).await;
+        assert!(m > d, "still due, for the label");
+        assert!(fields.is_empty());
+        t.process(&db, a).await.unwrap();
+        let f = fake.lock().unwrap().issues["WID-30"]["fields"].clone();
+        assert_eq!(f["summary"], "newer in jira");
+        assert_eq!(f["labels"], json!(["hub-ref-demo-trk-fresh-a"]));
+        // Once the project was handled, a later edit is kept and pushed.
+        write(
+            &db,
+            "agent",
+            "update tickets set summary = 'new hub edit' where code = $1",
+            &["trk-fresh-a"],
+        )
+        .await;
+        t.prepare(&db).await.unwrap();
+        assert_eq!(row(&db, a).await.2, ["summary"]);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
     async fn dry_run_writes_nothing_and_keeps_the_row() {
         let db = crate::pg_tests::db().await;
         let (t, fake) = tracker("trk-dry", "dry_run").await;
