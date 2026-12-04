@@ -220,7 +220,7 @@ export function edgeLogin(providers: readonly EdgeProvider[]) {
 
 /**
  * Paths reachable without a person: health, machine endpoints with their own checks (/mcp token, mailbox path token,
- * Better Auth and OAuth discovery) and the sign-in pages themselves. Everything else needs a session or an identity
+ * the Forge Invocation Token of /api/jira/forge/* checked in hub, Better Auth and OAuth discovery) and the sign-in pages themselves. Everything else needs a session or an identity
  * from the entrance, with unauthenticated OIDC browser navigations redirected to sign-in by the request hook.
  */
 export function openPath(path: string): boolean {
@@ -232,6 +232,7 @@ export function openPath(path: string): boolean {
     path === '/consent' ||
     path.startsWith('/api/auth/') ||
     path.startsWith('/api/mailbox/') ||
+    path.startsWith('/api/jira/forge/') ||
     path.startsWith('/.well-known/')
   );
 }

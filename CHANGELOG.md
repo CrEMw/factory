@@ -6,6 +6,18 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+### Added
+
+- Two-way tracker sync with Jira Cloud, off unless the seed directory has `tracker.toml` (docs/configuration.md,
+  "Tracker sync"). The baseline migration `1003_tracker_sync.sql` adds the outbox `sync.dirty`: every journal row marks
+  its ticket, except rows of the seed, `service:tracker` and `service:jira`. A worker pushes summary, status (a
+  transition by target status name), mapped links, the labels `hub-ref-<account>-<code>` and `hub-cancelled` and the
+  issue property `factory-hub` with the write's provenance, and creates an issue for a hub ticket of a mapped project
+  (adopting one with its hub-ref label first) and writes the key to `legacy_id`; `mode = "dry_run"` only logs. Forge
+  Remote calls `POST /api/jira/forge/events` and `/tick` on hub-web (no session), hub checks the Forge Invocation
+  Token and applies the current issue as `service:jira` when it is newer and the ticket has no pending push. The app
+  system token from those calls is the only Jira credential and lives in memory.
+
 ## [0.3.0] - 2026-12-04
 
 ### Added

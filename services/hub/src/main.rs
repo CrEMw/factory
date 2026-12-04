@@ -19,6 +19,7 @@ mod query;
 mod seed;
 mod telemetry;
 mod ticket_seed;
+mod tracker;
 mod tx;
 
 use std::net::SocketAddr;
@@ -566,6 +567,9 @@ fn app(db: PgPool, callers: callers::Callers) -> Router {
         .route("/api/mailbox/keys", get(mailbox::list_keys))
         .route("/api/mailbox/keys/{id}", patch(mailbox::set_key_status))
         .route("/api/mailbox/feed", get(mailbox::feed))
+        // Forge calls through hub-web (tracker.rs): 404 without tracker.toml, 401 without a valid invocation token.
+        .route("/api/jira/events", post(tracker::events))
+        .route("/api/jira/tick", post(tracker::tick))
         .route_layer(axum::middleware::from_fn_with_state(
             callers,
             callers::require,
@@ -668,13 +672,16 @@ async fn run() -> anyhow::Result<()> {
         .context("seed scopes")?;
     // Scope plans are recomputed every 5 s from the plan.dirty queue and at 00:05 installation local time.
     plan::spawn(db.clone());
+    // Tracker sync, only with tracker.toml in the seed directory.
+    let tracker =
+        tracker::start(&db, seeds.tracker.as_deref(), &config.account).context("tracker sync")?;
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("bind {addr}"))?;
     tracing::info!(%addr, version = env!("CARGO_PKG_VERSION"), "hub listening");
-    axum::serve(listener, app(db, callers))
+    axum::serve(listener, app(db, callers).layer(axum::Extension(tracker)))
         .with_graceful_shutdown(shutdown())
         .await
         .context("serve")

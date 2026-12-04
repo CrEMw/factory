@@ -46,10 +46,16 @@ const authHandle: Handle = async ({ event, resolve }) => {
   if (event.url.pathname.startsWith('/.well-known/oauth-') || event.url.pathname.startsWith('/.well-known/openid-')) {
     return auth.handler(event.request);
   }
-  // /health answers without the database; /mcp checks the token itself; the agent mailbox admits by path token and approved key.
+  // /health answers without the database; /mcp checks the token itself; the agent mailbox admits by path token and approved key;
+  // hub checks the Forge Invocation Token of /api/jira/forge/*.
   const path = event.url.pathname;
   const needsSession =
-    !building && path !== '/health' && path !== '/mcp' && !path.startsWith('/api/auth/') && !path.startsWith('/api/mailbox/');
+    !building &&
+    path !== '/health' &&
+    path !== '/mcp' &&
+    !path.startsWith('/api/auth/') &&
+    !path.startsWith('/api/mailbox/') &&
+    !path.startsWith('/api/jira/forge/');
   const session = needsSession ? await auth.api.getSession({ headers: event.request.headers }) : null;
   event.locals.user = session?.user ?? null;
   // A person on every request: a session, else the identity the entrance sent with this request (Access JWT, tailnet

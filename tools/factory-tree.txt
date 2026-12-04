@@ -174,6 +174,7 @@ hub-web/src/routes/+page.server.ts
 hub-web/src/routes/+page.svelte
 hub-web/src/routes/agents/+page.server.ts
 hub-web/src/routes/agents/+page.svelte
+hub-web/src/routes/api/jira/forge/[op]/+server.ts
 hub-web/src/routes/api/mailbox/[gate]/+server.ts
 hub-web/src/routes/backlog/+page.server.ts
 hub-web/src/routes/backlog/+page.svelte
@@ -214,6 +215,7 @@ services/hub/Cargo.toml
 services/hub/baseline/1000_baseline.sql
 services/hub/baseline/1001_actor_meta.sql
 services/hub/baseline/1002_import_tickets.sql
+services/hub/baseline/1003_tracker_sync.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/pg-schema.sql
@@ -258,6 +260,7 @@ services/hub/src/query.rs
 services/hub/src/seed.rs
 services/hub/src/telemetry.rs
 services/hub/src/ticket_seed.rs
+services/hub/src/tracker.rs
 services/hub/src/tx.rs
 services/rust-toolchain.toml
 tools/Dockerfile
