@@ -208,7 +208,15 @@ export async function hubFetch(
 // Freshness (shared memory spec "Human identity"): fresh for a person whose session was created at
 // most FRESH_MS ago (session.createdAt); header x-hub-fresh: 1. Only hub-web knows the session, so it sets the flag;
 // hub requires it to link a sign-in on /people and for mailbox key decisions on /agents, other forms work as before.
-export type Actor = { kind: 'human' | 'agent'; id: string; fresh?: boolean };
+// Provenance: an MCP write adds meta { client, claim } (header x-hub-actor-meta); hub adds the owner, the person bound to
+// the sign-in, and keeps it with every journal row (services/hub/src/tx.rs). Forms send no meta.
+export type Actor = { kind: 'human' | 'agent'; id: string; fresh?: boolean; meta?: ActorMeta };
+/** What the agent states about itself and the write; hub cannot verify it. */
+export type Claim = { why: string; model?: string; effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max'; ultracode?: boolean; session?: string };
+/** Provenance of a write: client and claim from hub-web, owner and owner_unbound from hub. */
+export type ActorMeta = { client?: string; claim?: Claim; owner?: string | null; owner_unbound?: boolean };
+/** A row of GET /api/tickets/{code}/history: a journal row (field, created, edge:<rel>) or an estimate or WSJF version. */
+export type HistoryRow = { at: string; field: string; old: unknown; new: unknown; actor: string; actor_kind: string; meta: ActorMeta | null };
 
 export const FRESH_MS = 5 * 60_000;
 
@@ -226,6 +234,8 @@ export function actorHeaders(actor?: Actor): Record<string, string> {
   if (!actor) return {};
   const headers: Record<string, string> = { 'x-hub-actor-kind': actor.kind, 'x-hub-actor': actor.id };
   if (actor.kind === 'human' && actor.fresh) headers['x-hub-fresh'] = '1';
+  // A header value is visible ASCII: non-ASCII text goes as JSON \u escapes.
+  if (actor.meta) headers['x-hub-actor-meta'] = JSON.stringify(actor.meta).replace(/[^\x20-\x7e]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
   return headers;
 }
 

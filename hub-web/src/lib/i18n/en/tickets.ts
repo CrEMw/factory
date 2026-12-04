@@ -110,6 +110,18 @@ export default {
   'tickets.links.code': 'Ticket code',
   'tickets.links.submit': 'Link',
   'tickets.links.needSession': 'Changing links needs a hub session.',
+  'tickets.history.title': 'History',
+  'tickets.history.failed': 'History failed to load: hub returned an error. Reload the page later.',
+  'tickets.history.missing': 'History will appear once it is rolled out in hub.',
+  'tickets.history.none': 'No changes recorded.',
+  'tickets.history.human': 'human',
+  'tickets.history.agent': 'agent',
+  'tickets.history.unbound': 'owner not bound',
+  'tickets.history.client': 'Agent client {client}',
+  'tickets.history.created': 'created',
+  'tickets.history.bodyChanged': 'text changed',
+  'tickets.history.link': 'link {rel}',
+  'tickets.history.stated': 'as stated by the agent',
   'tickets.error.needSession':
     'Links are changed only by a person with a hub session: sign in to the hub and retry.',
   'tickets.error.needSessionPlan':

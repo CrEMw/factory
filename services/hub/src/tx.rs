@@ -10,16 +10,32 @@
 //! `agent` (403): their kind is `service:<name>` and the actor is their name. hub-web without headers (a form without a session) writes as
 //! `service:hub-web`. In open mode (local run without secrets, caller `unauthenticated`) the headers
 //! are trusted the same way as from hub-web: there is nobody to verify.
+//!
+//! Write provenance: with `human` or `agent` hub-web may add [`ACTOR_META_HEADER`], a JSON object (for an agent its OAuth
+//! client and the `claim` the agent states: model, effort, ultracode, session, why). The first command also sets
+//! `hub.actor_meta`, which the `meta` column of `ticket_change`, `plan.ticket_estimate` and `plan.ticket_wsjf` takes as
+//! its default (1001_actor_meta.sql). The hub adds `owner`: the person handle bound to the actor's login
+//! (`graph.person_login`, actor `user:<id>`), stamped at write time; an agent without a bound owner gets `owner: null`
+//! and `owner_unbound: true`.
 
 use anyhow::Context;
 use axum::{extract::FromRequestParts, http::StatusCode, http::request::Parts};
 use sqlx::{PgPool, Postgres, Transaction};
 use tracing::Instrument;
 
+use serde_json::Value;
+
 use crate::{AppError, callers::Caller, callers::UNAUTHENTICATED, telemetry};
 
 pub const ACTOR_HEADER: &str = "x-hub-actor";
 pub const ACTOR_KIND_HEADER: &str = "x-hub-actor-kind";
+pub const ACTOR_META_HEADER: &str = "x-hub-actor-meta";
+/// Stored meta (the CHECK of 1001_actor_meta.sql): at most this many bytes of jsonb text.
+const META_MAX: usize = 4096;
+/// Room the hub keeps in [`META_MAX`] for what it adds: `, "owner": "<handle of 40>"` or the unbound flag.
+const OWNER_ROOM: usize = 80;
+/// Header bytes parsed at most: non-ASCII text arrives `\u`-escaped, so the header is longer than what is stored.
+const META_HEADER_MAX: usize = 16 * 1024;
 /// Fresh sign-in: hub-web sets `x-hub-fresh: 1` with the `human` actor if the form session is no older than
 /// 5 minutes (`session.createdAt`). Only hub-web knows the session, so hub trusts the header only together with
 /// `human`, which only hub-web claims anyway. Login binding and mailbox key decisions require it.
@@ -31,6 +47,8 @@ const HUB_WEB: &str = "hub-web";
 pub(crate) struct Actor {
     pub id: String,
     pub kind: String,
+    /// [`ACTOR_META_HEADER`] as validated, without the keys the hub sets itself.
+    pub meta: Option<Value>,
 }
 
 impl Actor {
@@ -40,6 +58,7 @@ impl Actor {
         Self {
             id: id.to_owned(),
             kind: "seed".to_owned(),
+            meta: None,
         }
     }
 
@@ -97,6 +116,7 @@ pub fn resolve(
                 Ok(Actor {
                     id: caller.to_owned(),
                     kind,
+                    meta: None,
                 })
             } else {
                 Err((
@@ -110,6 +130,7 @@ pub fn resolve(
                 Ok(Actor {
                     id: id.to_owned(),
                     kind: k.to_owned(),
+                    meta: None,
                 })
             } else {
                 Err((
@@ -133,6 +154,50 @@ pub fn resolve(
     }
 }
 
+/// [`ACTOR_META_HEADER`]: only with a `human` or `agent` actor, which only the trusted caller can claim (403 otherwise);
+/// a JSON object of visible ASCII that fits [`META_MAX`] with the owner (400 otherwise). `owner` and `owner_unbound`
+/// are the hub's: a claimed value is dropped.
+fn parse_meta(kind: &str, raw: Option<&str>) -> Result<Value, (StatusCode, &'static str)> {
+    if !matches!(kind, "human" | "agent") {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "x-hub-actor-meta: only with a human or agent actor from hub-web",
+        ));
+    }
+    const BAD: (StatusCode, &str) = (
+        StatusCode::BAD_REQUEST,
+        "x-hub-actor-meta: a JSON object of visible ASCII, at most 4096 bytes stored",
+    );
+    let raw = raw.filter(|r| r.len() <= META_HEADER_MAX).ok_or(BAD)?;
+    let Ok(Value::Object(mut m)) = serde_json::from_str::<Value>(raw) else {
+        return Err(BAD);
+    };
+    m.remove("owner");
+    m.remove("owner_unbound");
+    let v = Value::Object(m);
+    if jsonb_len(&v) > META_MAX - OWNER_ROOM {
+        return Err(BAD);
+    }
+    Ok(v)
+}
+
+/// Bytes of the text Postgres prints for this value as jsonb (`{"a": 1, "b": [1, 2]}`), what the CHECK measures.
+fn jsonb_len(v: &Value) -> usize {
+    let str_len = |s: &str| serde_json::to_string(s).map_or(0, |s| s.len());
+    let seps = |n: usize| 2 + 2 * n.saturating_sub(1);
+    match v {
+        Value::Object(m) => {
+            seps(m.len())
+                + m.iter()
+                    .map(|(k, v)| str_len(k) + 2 + jsonb_len(v))
+                    .sum::<usize>()
+        }
+        Value::Array(a) => seps(a.len()) + a.iter().map(jsonb_len).sum::<usize>(),
+        Value::String(s) => str_len(s),
+        other => other.to_string().len(),
+    }
+}
+
 impl<S: Send + Sync> FromRequestParts<S> for Actor {
     type Rejection = AppError;
 
@@ -143,8 +208,14 @@ impl<S: Send + Sync> FromRequestParts<S> for Actor {
             .map_or(UNAUTHENTICATED, |c| c.0.as_str())
             .to_owned();
         let header = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
-        let actor = resolve(&caller, header(ACTOR_KIND_HEADER), header(ACTOR_HEADER))
+        let mut actor = resolve(&caller, header(ACTOR_KIND_HEADER), header(ACTOR_HEADER))
             .map_err(|(status, msg)| AppError::Client(status, msg))?;
+        if let Some(v) = parts.headers.get(ACTOR_META_HEADER) {
+            actor.meta = Some(
+                parse_meta(&actor.kind, v.to_str().ok())
+                    .map_err(|(status, msg)| AppError::Client(status, msg))?,
+            );
+        }
         tracing::Span::current().record("hub.actor_kind", actor.kind.as_str());
         Ok(actor)
     }
@@ -185,19 +256,38 @@ pub async fn begin(db: &PgPool, actor: &Actor) -> Result<Transaction<'static, Po
         .instrument(telemetry::db_span("begin"))
         .await
         .context("begin")?;
-    set_actor(&mut tx, actor).await?;
+    let owner = set_actor(&mut tx, actor).await?;
+    if owner.is_none() && actor.kind == "agent" {
+        // shortcut: unbound agents are only flagged, enforce after every installation shows bound owners
+        // (then: return Err(AppError::Json(StatusCode::FORBIDDEN, serde_json::json!({"error": "agent_owner_unbound"}))))
+        tracing::warn!(actor = %actor.id, "agent write without a bound owner");
+    }
     Ok(tx)
 }
 
-pub async fn set_actor(tx: &mut Transaction<'_, Postgres>, actor: &Actor) -> anyhow::Result<()> {
-    sqlx::query("select set_config('hub.actor', $1, true), set_config('hub.actor_kind', $2, true)")
-        .bind(&actor.id)
-        .bind(&actor.kind)
-        .execute(&mut **tx)
-        .instrument(telemetry::db_span("set actor"))
-        .await
-        .context("set actor")?;
-    Ok(())
+/// Sets actor, kind and meta in one command; returns the owner: the live person handle bound to a `human` or `agent`
+/// actor `user:<id>` (other kinds have none).
+pub async fn set_actor(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &Actor,
+) -> anyhow::Result<Option<String>> {
+    sqlx::query_scalar(
+        "with o as (select case when $2 in ('human', 'agent') then \
+           (select l.handle from graph.person_login l where l.account = public.instance_account() \
+              and $1 like 'user:%' and l.user_id = substr($1, 6) and l.retired_at is null) end as handle) \
+         select o.handle from o, lateral (select set_config('hub.actor', $1, true), set_config('hub.actor_kind', $2, true), \
+           set_config('hub.actor_meta', case when $2 in ('human', 'agent') then coalesce(nullif( \
+             coalesce($3::text::jsonb, '{}') || case when o.handle is not null then jsonb_build_object('owner', o.handle) \
+               when $2 = 'agent' then '{\"owner\": null, \"owner_unbound\": true}' else '{}' end, \
+             '{}')::text, '') else '' end, true)) s",
+    )
+    .bind(&actor.id)
+    .bind(&actor.kind)
+    .bind(actor.meta.as_ref().map(Value::to_string))
+    .fetch_one(&mut **tx)
+    .instrument(telemetry::db_span("set actor"))
+    .await
+    .context("set actor")
 }
 
 #[cfg(test)]
@@ -302,5 +392,34 @@ mod tests {
                 .0,
             StatusCode::BAD_REQUEST
         );
+    }
+
+    #[test]
+    fn meta_goes_only_with_human_or_agent_and_fits_the_column() {
+        let v = parse_meta(
+            "agent",
+            Some(r#"{"client":"c","owner":"x","owner_unbound":false}"#),
+        )
+        .unwrap();
+        assert_eq!(v, serde_json::json!({"client": "c"}));
+        assert!(parse_meta("human", Some("{}")).is_ok());
+        for kind in ["service:ingest", "seed"] {
+            assert_eq!(
+                parse_meta(kind, Some("{}")).unwrap_err().0,
+                StatusCode::FORBIDDEN
+            );
+        }
+        let long = format!(r#"{{"why":"{}"}}"#, "x".repeat(4096));
+        for bad in [None, Some("[]"), Some("1"), Some("{"), Some(long.as_str())] {
+            assert_eq!(
+                parse_meta("agent", bad).unwrap_err().0,
+                StatusCode::BAD_REQUEST,
+                "{bad:?}"
+            );
+        }
+        // The text Postgres prints for jsonb, which the CHECK measures.
+        let v: Value = serde_json::from_str(r#"{"a":1,"b":[1,2],"c":"\u00e9"}"#).unwrap();
+        assert_eq!(jsonb_len(&v), r#"{"a": 1, "b": [1, 2], "c": "é"}"#.len());
+        assert_eq!(jsonb_len(&serde_json::json!({})), 2);
     }
 }

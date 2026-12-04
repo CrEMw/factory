@@ -378,7 +378,9 @@ mod tests {
     fn baseline_is_version_1000_and_the_catalog_is_embedded() {
         let m = baseline();
         let v: Vec<i64> = m.iter().map(|x| x.version).collect();
-        assert_eq!(v, vec![BASELINE_VERSION]);
+        // Later baseline migrations (1001 on) run after adopt; the catalog describes 1000 alone.
+        assert_eq!(v[0], BASELINE_VERSION);
+        assert!(v.iter().all(|&x| x >= BASELINE_VERSION));
         assert_eq!(&*m.iter().next().unwrap().description, "baseline");
         assert!(EXPECTED_CATALOG.lines().count() > 1000);
         assert!(CATALOG_SQL.contains("pg_temp.schema_catalog()"));
