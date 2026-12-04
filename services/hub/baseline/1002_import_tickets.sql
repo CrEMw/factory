@@ -2,6 +2,7 @@
 -- ticket for a legacy_id the hub does not know (the hub assigns the code from the seq, like POST /api/tickets) and
 -- updates only the fields that differ on a ticket with the same legacy_id; it never deletes. graph.import_links resolves
 -- a src or dst that is no hub code by tickets.legacy_id, so a link seed can name tickets by their external key.
+-- The seed owns the fields a row carries: a hub edit to such a field is set back on the next start.
 -- A baseline migration after 1001 (docs/migrations.md): catalog.txt stays the catalog of version 1000.
 
 CREATE FUNCTION graph.import_tickets(p_tickets jsonb) RETURNS jsonb
@@ -65,6 +66,8 @@ BEGIN
                         v_n := v_n / 32;
                         EXIT WHEN v_n = 0;
                     END LOOP;
+                    -- shortcut: a code typed by hand in POST /api/tickets between this check and the insert makes the
+                    -- row an error (unique_violation); the next start creates it. Retry here if that ever shows up.
                     EXIT WHEN NOT EXISTS (SELECT 1 FROM public.tickets WHERE code = v_code);
                 END LOOP;
                 INSERT INTO public.tickets(seq, project, code, summary, body, status, priority, tags, legacy_id,
@@ -95,7 +98,8 @@ $$;
 REVOKE ALL ON FUNCTION graph.import_tickets(p_tickets jsonb) FROM PUBLIC;
 GRANT ALL ON FUNCTION graph.import_tickets(p_tickets jsonb) TO hub;
 
--- The same function as in 1000 with one change: an endpoint that is no hub code is looked up by tickets.legacy_id.
+-- The same function as in 1000 with one change: an endpoint that is no hub code is looked up by tickets.legacy_id, and
+-- an endpoint that is a hub code of one ticket and the legacy_id of another is reported as ambiguous_src/ambiguous_dst.
 CREATE OR REPLACE FUNCTION graph.import_links(p_links jsonb, p_seed text DEFAULT 'links'::text) RETURNS jsonb
     LANGUAGE plpgsql
     SET search_path TO 'pg_catalog', 'pg_temp'
@@ -115,6 +119,10 @@ DECLARE
     v_constraint text;
     v_src_retired boolean;
     v_dst_retired boolean;
+    v_src_key bigint;
+    v_dst_key bigint;
+    v_src_key_retired boolean;
+    v_dst_key_retired boolean;
     v_account text := public.instance_account();
 BEGIN
     IF jsonb_typeof(p_links) IS DISTINCT FROM 'array' THEN
@@ -130,32 +138,36 @@ BEGIN
     BEGIN
         FOR r IN SELECT value FROM jsonb_array_elements(p_links) LOOP
             v_rel := coalesce(r ->> 'rel', 'blocks');
-            -- A hub code first, then the external key. The node is looked up without a retirement filter: a retired
-            -- ticket gets its own reason, not unknown.
-            v_src := NULL; v_dst := NULL; v_src_retired := false; v_dst_retired := false;
+            -- By the hub code and by the external key; an end the two resolve to different tickets is ambiguous and
+            -- skipped. The node is looked up without a retirement filter: a retired ticket gets its own reason, not
+            -- unknown.
             SELECT gt.node_id, n.retired_at IS NOT NULL INTO v_src, v_src_retired FROM public.tickets t
             JOIN graph.ticket gt ON gt.ticket_seq = t.seq AND gt.account = v_account
             JOIN graph.node n ON n.id = gt.node_id
             WHERE t.code = lower(r ->> 'src');
+            SELECT gt.node_id, n.retired_at IS NOT NULL INTO v_src_key, v_src_key_retired FROM public.tickets t
+            JOIN graph.ticket gt ON gt.ticket_seq = t.seq AND gt.account = v_account
+            JOIN graph.node n ON n.id = gt.node_id
+            WHERE t.legacy_id = r ->> 'src';
             IF v_src IS NULL THEN
-                SELECT gt.node_id, n.retired_at IS NOT NULL INTO v_src, v_src_retired FROM public.tickets t
-                JOIN graph.ticket gt ON gt.ticket_seq = t.seq AND gt.account = v_account
-                JOIN graph.node n ON n.id = gt.node_id
-                WHERE t.legacy_id = r ->> 'src';
+                v_src := v_src_key; v_src_retired := v_src_key_retired;
             END IF;
             SELECT gt.node_id, n.retired_at IS NOT NULL INTO v_dst, v_dst_retired FROM public.tickets t
             JOIN graph.ticket gt ON gt.ticket_seq = t.seq AND gt.account = v_account
             JOIN graph.node n ON n.id = gt.node_id
             WHERE t.code = lower(r ->> 'dst');
+            SELECT gt.node_id, n.retired_at IS NOT NULL INTO v_dst_key, v_dst_key_retired FROM public.tickets t
+            JOIN graph.ticket gt ON gt.ticket_seq = t.seq AND gt.account = v_account
+            JOIN graph.node n ON n.id = gt.node_id
+            WHERE t.legacy_id = r ->> 'dst';
             IF v_dst IS NULL THEN
-                SELECT gt.node_id, n.retired_at IS NOT NULL INTO v_dst, v_dst_retired FROM public.tickets t
-                JOIN graph.ticket gt ON gt.ticket_seq = t.seq AND gt.account = v_account
-                JOIN graph.node n ON n.id = gt.node_id
-                WHERE t.legacy_id = r ->> 'dst';
+                v_dst := v_dst_key; v_dst_retired := v_dst_key_retired;
             END IF;
             v_reason := CASE
                 WHEN v_src IS NULL THEN 'unknown_src'
                 WHEN v_dst IS NULL THEN 'unknown_dst'
+                WHEN v_src <> v_src_key THEN 'ambiguous_src'
+                WHEN v_dst <> v_dst_key THEN 'ambiguous_dst'
                 WHEN v_src_retired THEN 'retired_src'
                 WHEN v_dst_retired THEN 'retired_dst'
                 WHEN v_src = v_dst THEN 'self_link'

@@ -12,12 +12,14 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
   tickets of an outside tracker by `legacy_id`; the new baseline migration `1002_import_tickets.sql` adds
   `graph.import_tickets`, which creates a ticket for a new key (the hub assigns the code), updates only the fields
   that differ for a known key, never deletes, sets `imported_updated_at` and reports created, updated, unchanged and
-  errors. A repeated import writes no journal row.
+  errors. A repeated import writes no journal row. The seed owns the fields a row carries: a hub edit to one of them is
+  set back on the next start. Rows the database refuses count in the metric `hub.seed.tickets.errors`.
 
 ### Changed
 
 - `graph.import_links` resolves a link end that is not a hub code by `tickets.legacy_id`, so `links/*.jsonl` can name
-  seeded tickets by their external key. The hub code is tried first.
+  seeded tickets by their external key. An end that is the hub code of one ticket and the `legacy_id` of another is
+  skipped with reason `ambiguous_src` or `ambiguous_dst`.
 
 ## [0.2.0] - 2026-12-04
 

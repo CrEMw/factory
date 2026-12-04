@@ -788,6 +788,41 @@ async fn seed_tickets_by_legacy_id() {
         (json!(1), json!("EXT-9")),
         "{r}"
     );
+
+    // A key that is also the hub code of another ticket (an issue number like "12"): the link end is ambiguous and
+    // skipped, not linked to the ticket that has that code. Upper case: the code lookup lowers the end.
+    let (code,): (String,) = sqlx::query_as("select code from tickets where legacy_id = 'EXT-3'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let key = code.to_uppercase();
+    let (r,): (Value,) = sqlx::query_as("select graph.import_tickets($1::jsonb)")
+        .bind(json!([{"legacy_id": key, "project": "seeded", "summary": "collides"}]))
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(r["created"], json!(1), "{r}");
+    let mut t = db.begin().await.unwrap();
+    let (r,): (Value,) = sqlx::query_as("select graph.import_links($1::jsonb, 'legacy')")
+        .bind(json!([
+            {"src": key, "rel": "blocks", "dst": "EXT-10"},
+            {"src": "EXT-10", "rel": "blocks", "dst": key}
+        ]))
+        .fetch_one(&mut *t)
+        .await
+        .unwrap();
+    t.commit().await.unwrap();
+    assert_eq!(
+        (r["created"].clone(), r["unknown"].clone()),
+        (
+            json!(0),
+            json!([
+                {"src": key, "rel": "blocks", "dst": "EXT-10", "reason": "ambiguous_src"},
+                {"src": "EXT-10", "rel": "blocks", "dst": key, "reason": "ambiguous_dst"}
+            ])
+        ),
+        "{r}"
+    );
 }
 
 async fn plan_ticket(app: &Router, summary: &str, fields: Value) -> String {

@@ -13,9 +13,15 @@ AppHost run seeds from it, and a new install can start from it.
   required; `body` (markdown, best with the canonical external URL), `status` (`open`, `doing`, `done`,
   `cancelled`), `priority` (`p0` to `p3`), `tags` and `url` (appended to the body when the body lacks it) are
   optional. A new key creates a ticket and the hub assigns its code; a known key updates only the fields that differ,
-  and a field the row leaves out keeps its value in the hub. Actor `seed:tickets`;
+  and a field the row leaves out keeps its value in the hub. The seed owns every field a row carries: a hub edit to
+  such a field (closing the ticket, say) is set back on the next start, so leave out of the row the fields people
+  change in the hub. Actor `seed:tickets`;
 - `links/*.jsonl`: ticket links in ascending file name order, `graph.import_links`. An end (`src`, `dst`) is a hub
-  code or the `legacy_id` of a seeded ticket; the code is tried first.
+  code or the `legacy_id` of a seeded ticket. An end that is the code of one ticket and the `legacy_id` of another
+  (an issue number such as `12`) is skipped with reason `ambiguous_src` or `ambiguous_dst`.
 
 The import only adds and updates: a row removed from a file stays in the database. Without the directory, or with
 no seed file in it, hub starts without seeds; with `HUB_SEED_REQUIRED=true` it does not start.
+
+`hub.seed.files` in the chart becomes the ConfigMap `hub-seed`, and a ConfigMap holds at most 1 MiB: a large ticket
+import (thousands of tickets with bodies) may not fit there.

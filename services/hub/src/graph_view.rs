@@ -82,7 +82,7 @@ pub(crate) fn valid_code(c: &str) -> bool {
 }
 
 /// A link end in a seed: a hub code or a ticket's external key (`tickets.legacy_id`, ticket_seed.rs), 1..200 bytes
-/// without spaces or control characters. The import tries the code first.
+/// without spaces or control characters. An end that is the code of one ticket and the key of another is skipped as ambiguous.
 pub(crate) fn valid_key(c: &str) -> bool {
     (1..=200).contains(&c.len()) && !c.chars().any(|ch| ch.is_whitespace() || ch.is_control())
 }
