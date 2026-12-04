@@ -49,7 +49,7 @@ pub struct SeedLink {
     pub source: Option<String>,
 }
 
-/// Seed JSONL parsing: lines with `#` and empty lines are skipped; ends are ticket codes or external keys, rel only blocks and part_of.
+/// Seed JSONL parsing: lines with `#` and empty lines are skipped; ends are ticket codes or external keys, rel is blocks, part_of, relates_to or duplicates.
 pub fn parse_links(text: &str) -> anyhow::Result<Vec<SeedLink>> {
     let mut out = Vec::new();
     for (i, line) in text.lines().enumerate() {
@@ -65,7 +65,10 @@ pub fn parse_links(text: &str) -> anyhow::Result<Vec<SeedLink>> {
             i + 1
         );
         anyhow::ensure!(
-            matches!(l.rel.as_str(), "blocks" | "part_of" | "relates_to" | "duplicates"),
+            matches!(
+                l.rel.as_str(),
+                "blocks" | "part_of" | "relates_to" | "duplicates"
+            ),
             "seed links line {}: rel is blocks, part_of, relates_to or duplicates",
             i + 1
         );
