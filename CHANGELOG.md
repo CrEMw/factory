@@ -6,6 +6,8 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-04
+
 ### Added
 
 - Ticket seed keyed by an external key. `tickets/*.jsonl` in `HUB_SEED_DIR` (and so in `hub.seed.files`) lists
