@@ -27,14 +27,14 @@ export type OidcSettings = {
 };
 
 function pinnedEntraUser(env: Env): EntraUser | undefined {
-  const tenantId = env.AUTH_OIDC_ENTRA_TENANT_ID;
-  const userId = env.AUTH_OIDC_ENTRA_USER_ID;
-  const email = env.AUTH_OIDC_ENTRA_USER_EMAIL;
-  if (tenantId === undefined && userId === undefined && email === undefined) return undefined;
+  const tenantId = envValue(env, 'AUTH_OIDC_ENTRA_TENANT_ID');
+  const userId = envValue(env, 'AUTH_OIDC_ENTRA_USER_ID');
+  const email = envValue(env, 'AUTH_OIDC_ENTRA_USER_EMAIL');
+  if (!tenantId && !userId && !email) return undefined;
   const parsed = entraUserSchema.safeParse({
-    tenantId: tenantId?.trim().toLowerCase(),
-    userId: userId?.trim().toLowerCase(),
-    email: email?.trim().toLowerCase()
+    tenantId: tenantId?.toLowerCase(),
+    userId: userId?.toLowerCase(),
+    email: email?.toLowerCase()
   });
   if (!parsed.success) throw new Error('AUTH_OIDC_ENTRA_TENANT_ID, AUTH_OIDC_ENTRA_USER_ID and AUTH_OIDC_ENTRA_USER_EMAIL require two GUIDs and a valid email');
   return parsed.data;
@@ -48,7 +48,7 @@ export function oidcSettings(env: Env): OidcSettings | undefined {
   const clientSecret = envValue(env, 'AUTH_OIDC_CLIENT_SECRET') ?? (file ? readFileSync(file, 'utf8').trim() : undefined);
   if (entraUser) {
     if (!clientId || !clientSecret) throw new Error('An AUTH_OIDC_ENTRA user pin requires AUTH_OIDC_CLIENT_ID and a client secret');
-    if (issuer !== `https://login.microsoftonline.com/${entraUser.tenantId}/v2.0`) {
+    if (issuer?.toLowerCase() !== `https://login.microsoftonline.com/${entraUser.tenantId}/v2.0`) {
       throw new Error('An AUTH_OIDC_ENTRA user pin requires the matching tenant-specific AUTH_OIDC_ISSUER');
     }
   }
@@ -63,7 +63,7 @@ export function oidcSettings(env: Env): OidcSettings | undefined {
 
 function entraUserInfo(idToken: string | undefined, user: EntraUser) {
   if (!idToken) return null;
-  // Generic OAuth verifies the ID token against discovery before asking for user info.
+  // requireIdTokenVerification makes Generic OAuth verify the ID token against discovery before asking for user info.
   const { tid, oid, sub, name } = decodeJwt(idToken);
   if (typeof tid !== 'string' || tid.toLowerCase() !== user.tenantId
       || typeof oid !== 'string' || oid.toLowerCase() !== user.userId

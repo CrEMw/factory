@@ -18,6 +18,12 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
   returns to the requested path after sign-in. API and other non-document requests without a session or entrance
   identity still get 401.
 
+### Security
+
+- Better Auth no longer accepts an ID token posted by the client to `/api/auth/sign-in/social` or
+  `/api/auth/link-social`; OIDC sign-in only goes through the provider redirect. A captured ID token could otherwise
+  be exchanged for a 30-day, fresh session.
+
 ## [0.2.0] - 2026-12-04
 
 ### Added

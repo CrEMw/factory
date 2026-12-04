@@ -223,7 +223,8 @@ test('oidc: opt-in Entra pin must be complete, valid and refer to the issuer ten
     AUTH_OIDC_ENTRA_USER_EMAIL: ' Alice@Example.ORG '
   };
   assert.throws(() => oidcSettings({ ...generic, AUTH_OIDC_ENTRA_USER_ID: userId }), /AUTH_OIDC_ENTRA/);
-  assert.throws(() => oidcSettings({ ...generic, AUTH_OIDC_ENTRA_USER_ID: '' }), /AUTH_OIDC_ENTRA/);
+  assert.throws(() => oidcSettings({ ...generic, ...pin, AUTH_OIDC_ENTRA_USER_ID: ' ' }), /AUTH_OIDC_ENTRA/);
+  assert.equal(oidcSettings({ ...generic, AUTH_OIDC_ENTRA_TENANT_ID: '', AUTH_OIDC_ENTRA_USER_ID: ' ' })?.entraUser, undefined);
   assert.throws(() => oidcSettings({ ...generic, ...pin, AUTH_OIDC_ENTRA_USER_EMAIL: 'not-an-email' }), /AUTH_OIDC_ENTRA/);
   assert.throws(() => oidcSettings({ ...generic, ...pin, AUTH_OIDC_ENTRA_TENANT_ID: 'not-a-uuid' }), /AUTH_OIDC_ENTRA/);
   assert.throws(() => oidcSettings({ ...generic, ...pin, AUTH_OIDC_ENTRA_USER_ID: 'not-a-uuid' }), /AUTH_OIDC_ENTRA/);
@@ -232,6 +233,7 @@ test('oidc: opt-in Entra pin must be complete, valid and refer to the issuer ten
   assert.throws(() => oidcSettings({ ...pin }), /AUTH_OIDC/);
   assert.throws(() => oidcSettings({ ...generic, ...pin, AUTH_OIDC_SCOPES: 'openid email' }), /AUTH_OIDC_SCOPES/);
   assert.deepEqual(oidcSettings({ ...generic, ...pin })?.entraUser, { tenantId, userId, email: 'alice@example.org' });
+  assert.ok(oidcSettings({ ...generic, ...pin, AUTH_OIDC_ISSUER: `https://login.microsoftonline.com/${tenantId.toUpperCase()}/v2.0` })?.entraUser);
 });
 
 test('TRUSTED_PROXY_CIDRS: k3s networks by default, addresses are checked by CIDR', () => {

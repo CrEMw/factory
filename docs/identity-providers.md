@@ -58,11 +58,19 @@ Register the redirect address `<ORIGIN>/api/auth/callback/oidc` at the provider.
 With the optional Entra settings unset, the provider controls who can sign in. Better Auth links an OIDC account to
 an existing hub user with the same verified email. Use only a provider whose user directory you control.
 
-Set all three Entra settings to restrict sign-in to one user. The issuer must be
-`https://login.microsoftonline.com/<tenant-id>/v2.0` and the scopes must include `openid` and `profile`. The hub
-requires the verified ID token's `tid` and `oid` to match the configured GUIDs. It then uses the configured local email
-as that user's hub identity, independent of the token's email. To keep an existing verified hub identity when changing
-providers, set this to the email already associated with that identity.
+Set all three Entra settings to restrict OIDC sign-in to one user. Other entrances (Cloudflare Access, Tailscale,
+dev) still admit whom they admit. Empty values count as unset. Only the Microsoft public cloud is supported: the
+issuer must be `https://login.microsoftonline.com/<tenant-id>/v2.0` and the scopes must include `openid` and
+`profile`. The hub requires the verified ID token's `tid` and `oid` to match the configured GUIDs. It then uses the
+configured local email as that user's hub identity, independent of the token's email. To keep an existing verified hub
+identity when changing providers, set this to the email already associated with that identity.
+
+An `oidc` account already linked to that user's `sub` (for example from earlier sign-ins without the pin) takes
+precedence over the configured email: sign-in keeps landing on the hub user who owns that account. Remove that account
+row first if it belongs to another hub user.
+
+OIDC sign-in only goes through the provider redirect: hub-web refuses an ID token posted by the client to
+`/api/auth/sign-in/social` or `/api/auth/link-social`.
 
 An anonymous browser navigation to a protected page goes to the sign-in form and returns to the requested hub path
 after sign-in. Anonymous API and other programmatic requests still receive HTTP 401.

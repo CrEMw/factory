@@ -39,6 +39,7 @@ async function fakeIdp() {
   return {
     issuer,
     close: () => server.close(),
+    lastIdToken: () => tokenReply!.id_token,
     async issue(claims: JWTPayload, nonce: string, signed = true) {
       const idToken = await new SignJWT({ ...claims, nonce })
         .setProtectedHeader({ alg: 'RS256', kid: 'k1' })
@@ -114,6 +115,17 @@ test('pinned Entra callback links the allowed identity to the existing hub user 
       const denied = await callback(claims, signed);
       assert.equal(denied.headers.getSetCookie().some((cookie) => cookie.includes('session_token=')), false);
       assert.ok(new URL(denied.headers.get('location')!, BASE).searchParams.has('error'));
+    }
+    // A client-posted ID token of the allowed user does not sign in: only the redirect does.
+    await idp.issue({ tid: tenantId, oid: userId }, 'client-nonce');
+    for (const path of ['sign-in/social', 'link-social']) {
+      const posted = await auth.handler(new Request(`${BASE}/api/auth/${path}`, {
+        method: 'POST',
+        headers: { origin: BASE, 'content-type': 'application/json' },
+        body: JSON.stringify({ provider: 'oidc', idToken: { token: idp.lastIdToken(), nonce: 'client-nonce' } })
+      }));
+      assert.equal(posted.status, 400);
+      assert.equal(posted.headers.getSetCookie().some((cookie) => cookie.includes('session_token=')), false);
     }
     assert.equal(tables.session.length, 1);
     assert.equal(tables.user.length, 1);
