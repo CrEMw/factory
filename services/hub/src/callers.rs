@@ -50,12 +50,14 @@ pub struct Caller(pub String);
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CallerSet(Vec<(String, [u8; 32])>);
 
-/// Caller name: lowercase Latin letters, digits and hyphens, up to 40 characters.
+/// Caller name: lowercase Latin letters, digits and hyphens, up to 40 characters; not `tracker` or `jira`.
 fn valid_name(name: &str) -> bool {
     let b = name.as_bytes();
     !b.is_empty()
         && b.len() <= 40
         && b[0].is_ascii_lowercase()
+        // Their writes would journal as service:tracker and service:jira, the kinds the tracker sync skips.
+        && !matches!(name, "tracker" | "jira")
         && b.iter()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }

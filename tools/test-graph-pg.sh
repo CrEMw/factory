@@ -102,10 +102,10 @@ port="$(docker port "$name" 5432/tcp | sed -n 's/^127\.0\.0\.1:\([0-9]*\)$/\1/p'
 [ -n "$port" ] || { echo "FAIL: no published port" >&2; exit 1; }
 # Tests that replay the migration chain itself (services/hub/src/pg_tests_chain.rs, one test) run only where that file is.
 # Plus 8 adopt tests, which always use the baseline migrator (step 2.15).
-# Without the chain (cfg `chain` from build.rs) the 8 adopt tests are not compiled. 7 of them are the tracker sync with
+# Without the chain (cfg `chain` from build.rs) the 8 adopt tests are not compiled. 8 of them are the tracker sync with
 # a fake Jira (services/hub/src/tracker.rs).
-n=26
-[ ! -d services/hub/migrations ] || n=34
+n=27
+[ ! -d services/hub/migrations ] || n=35
 [ ! -f services/hub/src/pg_tests_chain.rs ] || n=$((n + 1))
 (cd services && HUB_TEST_DB_URI="postgres://postgres:x@127.0.0.1:$port/hub_rs" \
   cargo test --locked -q -p hub pg_tests -- --ignored) >"$out2" 2>&1 || { cat "$out2" >&2; exit 1; }

@@ -673,8 +673,9 @@ async fn run() -> anyhow::Result<()> {
     // Scope plans are recomputed every 5 s from the plan.dirty queue and at 00:05 installation local time.
     plan::spawn(db.clone());
     // Tracker sync, only with tracker.toml in the seed directory.
-    let tracker =
-        tracker::start(&db, seeds.tracker.as_deref(), &config.account).context("tracker sync")?;
+    let tracker = tracker::start(&db, seeds.tracker.as_deref(), &config.account)
+        .await
+        .context("tracker sync")?;
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     let listener = tokio::net::TcpListener::bind(addr)

@@ -8,7 +8,8 @@
 //! the issue property `factory-hub` with the provenance of the last write from the journal. A ticket without `legacy_id`
 //! gets an issue: the hub-ref label is searched first (a push that died before the write-back adopts its issue), then
 //! the issue is created and its key written to `legacy_id` as `service:tracker`. Errors back off (5 s doubling, at most
-//! 10 min; `Retry-After` of a 429 pauses all calls). `mode = "dry_run"` reads Jira and logs every write instead.
+//! 10 min; `Retry-After` of a 429 pauses all calls); a push Jira will never take closes its row (`Rejected`), and a
+//! push queues its issue for a pull. `mode = "dry_run"` reads Jira and logs every write instead.
 //!
 //! Jira to hub: Forge Remote calls `POST /api/jira/events` (product events) and `POST /api/jira/tick` (scheduled) through
 //! hub-web. Each call carries a Forge Invocation Token (FIT), checked here against the Forge JWKS (RS256, issuer, the app
@@ -16,8 +17,9 @@
 //! (`x-forge-oauth-system`), the only credential of the Jira calls: kept in memory, so after a restart pushes wait for
 //! the next Forge call. An event only queues the issue key; the worker reads the issue and applies summary and status
 //! as `service:jira` when `fields.updated` is newer than `imported_updated_at` and the ticket has no pending push (the hub
-//! wins). A created issue in a mapped project becomes a hub ticket; other unknown keys are ignored; a deleted issue
-//! cancels its ticket. A tick re-reads every issue of the mapped projects updated since the newest
+//! wins). Only keys of mapped projects, only tickets of the mapped hub project. A created issue in a mapped project
+//! becomes a hub ticket unless it carries this install's hub-ref label; other unknown keys are ignored; a deletion
+//! event cancels its ticket. A tick re-reads every issue of the mapped projects updated since the newest
 //! `imported_updated_at` minus 10 minutes, which covers lost events.
 //!
 //! shortcut: one worker per hub, no row lease (SKIP LOCKED); add one if the hub ever runs more than one replica.
@@ -198,6 +200,20 @@ impl std::fmt::Display for RateLimited {
 
 impl std::error::Error for RateLimited {}
 
+/// A push Jira will never take as it is: a 400 (a summary over 255 characters, a required field on the transition
+/// screen), no transition to the target status, an issue gone or out of the app's sight. Retrying would keep the row
+/// pending forever, and a pending row blocks every pull of the ticket: the row is closed, its error kept.
+#[derive(Debug)]
+struct Rejected(String);
+
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Rejected {}
+
 /// code, project, summary, status, body, legacy_id and the journal fields of a pending push.
 type PushRow = (
     String,
@@ -217,20 +233,29 @@ type PullRow = (
     bool,
 );
 
+/// What the events of one queued key said.
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+struct Seen {
+    created: bool,
+    /// Only a deletion event cancels: Jira answers 404 for an issue the app cannot see as well.
+    deleted: bool,
+}
+
 pub struct Tracker {
     cfg: Config,
     account: String,
     http: reqwest::Client,
     token: Mutex<Option<String>>,
-    /// Issue keys from events; `true` if one of them was a creation.
-    inbox: Mutex<BTreeMap<String, bool>>,
+    /// Issue keys to read, from events, the reconcile and pushes.
+    inbox: Mutex<BTreeMap<String, Seen>>,
     reconcile: AtomicBool,
     pause_until: Mutex<Option<Instant>>,
     jwks: Mutex<(Option<Instant>, Vec<Jwk>)>,
 }
 
-/// The tracker of `tracker.toml`, its worker spawned; `None` without the file.
-pub fn start(
+/// The tracker of `tracker.toml`, its worker spawned; `None` without the file. Refuses a database without the outbox
+/// (`HUB_MIGRATIONS=chain` has no 1003).
+pub async fn start(
     db: &PgPool,
     text: Option<&str>,
     account: &str,
@@ -239,6 +264,14 @@ pub fn start(
         return Ok(None);
     };
     let t = Arc::new(Tracker::new(Config::parse(text)?, account)?);
+    let outbox: Option<String> = sqlx::query_scalar("select to_regclass('sync.dirty')::text")
+        .fetch_one(db)
+        .await
+        .context("look for sync.dirty")?;
+    ensure!(
+        outbox.is_some(),
+        "tracker.toml needs the table sync.dirty (baseline migration 1003); HUB_MIGRATIONS=chain does not have it"
+    );
     tracing::info!(mode = ?t.cfg.mode, projects = ?t.cfg.hub_projects(), "tracker sync on");
     let (worker, db) = (t.clone(), db.clone());
     tokio::spawn(async move { worker.run(db).await });
@@ -284,9 +317,22 @@ impl Tracker {
         }
     }
 
-    /// Every ticket of a mapped project gets a row once, so the first push labels the issues a seed brought in. Live
-    /// after a dry run: the rows the dry run left pending are due now.
+    /// Every ticket of a mapped project gets a row once, so the first push labels the issues a seed brought in. A
+    /// project the worker never handled before forgets the fields its rows collected while no tracker ran: its first push
+    /// writes labels and the property, not months-old summaries and statuses over newer Jira values. Live after a dry
+    /// run: the rows the dry run left pending are due now.
     async fn prepare(&self, db: &PgPool) -> anyhow::Result<()> {
+        sqlx::query(
+            "update sync.dirty d set fields = '{}' from tickets t \
+             where t.seq = d.ticket_seq and d.account = public.instance_account() and t.project = any($1) \
+               and d.fields <> '{}' and not exists (select 1 from sync.dirty prev join tickets pt on pt.seq = prev.ticket_seq \
+                 where prev.account = d.account and pt.project = t.project and (prev.done > 0 or prev.last_error is not null))",
+        )
+        .bind(self.cfg.hub_projects())
+        .execute(db)
+        .instrument(telemetry::db_span("forget the backlog of new projects"))
+        .await
+        .context("forget the backlog of new projects")?;
         sqlx::query(
             "insert into sync.dirty (ticket_seq) select seq from tickets where project = any($1) \
              on conflict do nothing",
@@ -314,6 +360,11 @@ impl Tracker {
         if self.paused() {
             return Ok(());
         }
+        // Every Jira call needs the app token; after a restart it comes with the next Forge call.
+        if self.token.lock().unwrap().is_none() {
+            tracing::debug!("tracker waits for the app system token");
+            return Ok(());
+        }
         if self.reconcile.swap(false, Ordering::Relaxed)
             && let Err(e) = self.reconcile(db).await
         {
@@ -321,28 +372,22 @@ impl Tracker {
             tracing::warn!(error = format!("{e:#}"), "tracker reconcile failed");
         }
         let inbox = std::mem::take(&mut *self.inbox.lock().unwrap());
-        for (key, created) in inbox {
-            if let Err(e) = self.pull(db, &key, created).await {
+        for (key, seen) in inbox {
+            if let Err(e) = self.pull(db, &key, seen).await {
                 tracing::warn!(key, error = format!("{e:#}"), "tracker pull failed");
                 // Not lost: the next tick reads it again.
                 self.reconcile.store(true, Ordering::Relaxed);
             }
         }
-        // Tickets outside the mapped projects have nothing to push.
-        sqlx::query(
-            "update sync.dirty d set done = d.marked, fields = '{}' from tickets t \
-             where t.seq = d.ticket_seq and d.marked > d.done and not t.project = any($1)",
-        )
-        .bind(self.cfg.hub_projects())
-        .execute(db)
-        .instrument(telemetry::db_span("skip unmapped sync rows"))
-        .await
-        .context("skip unmapped sync rows")?;
+        // Rows of unmapped projects stay pending, as on an install without a tracker: updating them here would lock
+        // against the hub's own writes.
         let due: Vec<i64> = sqlx::query_scalar(
-            "select ticket_seq from sync.dirty where account = public.instance_account() and marked > done \
-             and next_try <= now() order by next_try limit $1",
+            "select d.ticket_seq from sync.dirty d join tickets t on t.seq = d.ticket_seq \
+             where d.account = public.instance_account() and d.marked > d.done and d.next_try <= now() \
+               and t.project = any($2) order by d.next_try limit $1",
         )
         .bind(BATCH)
+        .bind(self.cfg.hub_projects())
         .fetch_all(db)
         .instrument(telemetry::db_span("select due sync rows"))
         .await
@@ -393,6 +438,26 @@ impl Tracker {
             )
             .bind(seq)
             .bind(marked),
+            Err(e) if e.chain().any(|c| c.is::<Rejected>()) => {
+                tracing::warn!(
+                    seq,
+                    error = format!("{e:#}"),
+                    "tracker push rejected, given up"
+                );
+                opentelemetry::global::meter("hub")
+                    .u64_counter("hub.tracker.push.rejected")
+                    .build()
+                    .add(1, &[]);
+                sqlx::query(
+                    "update sync.dirty set done = greatest(done, $2), \
+                       fields = case when marked = $2 then '{}' else fields end, \
+                       attempts = attempts + 1, last_error = left($3, 500), next_try = now() \
+                     where account = public.instance_account() and ticket_seq = $1",
+                )
+                .bind(seq)
+                .bind(marked)
+                .bind(format!("rejected: {e:#}"))
+            }
             Err(e) => {
                 let wait = e
                     .downcast_ref::<RateLimited>()
@@ -460,7 +525,7 @@ impl Tracker {
             )
             .await?
         else {
-            bail!("{key}: no such issue");
+            return Err(Rejected(format!("{key}: no such issue, or the app cannot see it")).into());
         };
         let f = &issue["fields"];
         let labels: Vec<String> = serde_json::from_value(f["labels"].clone()).unwrap_or_default();
@@ -507,6 +572,10 @@ impl Tracker {
                 true,
             )
             .await?;
+        }
+        if !self.dry() {
+            // A Jira edit skipped as pending while this push waited: read the issue once more.
+            self.inbox.lock().unwrap().entry(key).or_default();
         }
         Ok(())
     }
@@ -573,7 +642,8 @@ impl Tracker {
              join graph.edge e on e.dst = gd.node_id and e.account = gd.account and e.valid_to is null \
                and e.state = 'confirmed' and e.rel = any($2) \
              join graph.ticket gs on gs.node_id = e.src and gs.account = e.account \
-             where gd.account = public.instance_account() and gd.ticket_seq = $1",
+             where gd.account = public.instance_account() and gd.ticket_seq = $1 \
+             order by gs.ticket_seq",
         )
         .bind(seq)
         .bind(self.cfg.links.keys().cloned().collect::<Vec<_>>())
@@ -600,7 +670,7 @@ impl Tracker {
                     .is_some_and(|n| n.eq_ignore_ascii_case(target))
             })
             .and_then(|t| t["id"].as_str())
-            .with_context(|| format!("{key}: no transition to {target:?}"))?;
+            .ok_or_else(|| Rejected(format!("{key}: no transition to {target:?}")))?;
         self.send(
             Method::POST,
             &path,
@@ -611,16 +681,16 @@ impl Tracker {
         Ok(())
     }
 
-    /// Outward links of the mapped types: the hub's live confirmed edges whose other end has a key. A Jira link of a mapped
-    /// type to an issue the hub knows and the hub does not have is removed; links to other issues are left alone.
+    /// Outward links of the mapped types: the hub's live confirmed edges whose other end has a key. A Jira link is removed
+    /// only where the hub had that edge and closed it: Jira links are not pulled, so any other link is a person's.
     async fn push_links(&self, db: &PgPool, seq: i64, key: &str, f: &Value) -> anyhow::Result<()> {
         if self.cfg.links.is_empty() {
             return Ok(());
         }
-        let edges: Vec<(String, String)> = sqlx::query_as(
-            "select e.rel, t.legacy_id from graph.ticket gs \
-             join graph.edge e on e.src = gs.node_id and e.account = gs.account and e.valid_to is null \
-               and e.state = 'confirmed' and e.rel = any($2) \
+        let edges: Vec<(String, String, bool)> = sqlx::query_as(
+            "select e.rel, t.legacy_id, e.valid_to is null from graph.ticket gs \
+             join graph.edge e on e.src = gs.node_id and e.account = gs.account and e.rel = any($2) \
+               and (e.valid_to is not null or e.state = 'confirmed') \
              join graph.ticket gd on gd.node_id = e.dst and gd.account = e.account \
              join tickets t on t.seq = gd.ticket_seq \
              where gs.account = public.instance_account() and gs.ticket_seq = $1 and t.legacy_id is not null",
@@ -630,10 +700,13 @@ impl Tracker {
         .fetch_all(db)
         .await
         .context("select edges to push")?;
-        let want: BTreeSet<(String, String)> = edges
-            .into_iter()
-            .map(|(rel, k)| (self.cfg.links[&rel].clone(), k))
-            .collect();
+        let (live, closed): (Vec<_>, Vec<_>) = edges.into_iter().partition(|e| e.2);
+        let pairs = |v: Vec<(String, String, bool)>| -> BTreeSet<(String, String)> {
+            v.into_iter()
+                .map(|(rel, k, _)| (self.cfg.links[&rel].clone(), k))
+                .collect()
+        };
+        let (want, gone) = (pairs(live), pairs(closed));
         let types: BTreeSet<&String> = self.cfg.links.values().collect();
         let have: Vec<(String, String, String)> = f["issuelinks"]
             .as_array()
@@ -658,15 +731,9 @@ impl Tracker {
                 .await?;
             }
         }
-        let others: Vec<String> = have.iter().map(|h| h.1.clone()).collect();
-        let known: Vec<String> =
-            sqlx::query_scalar("select legacy_id from tickets where legacy_id = any($1)")
-                .bind(&others)
-                .fetch_all(db)
-                .await
-                .context("select linked keys")?;
         for (ty, other, id) in &have {
-            if known.contains(other) && !want.contains(&(ty.clone(), other.clone())) {
+            let pair = (ty.clone(), other.clone());
+            if gone.contains(&pair) && !want.contains(&pair) {
                 self.send(
                     Method::DELETE,
                     &format!("/rest/api/3/issueLink/{id}"),
@@ -704,8 +771,15 @@ impl Tracker {
     // -----------------------------------------------------------------------------------------------------------
     // Jira to hub
 
-    /// Applies the current state of one issue (events and reconcile alike).
-    async fn pull(&self, db: &PgPool, key: &str, created: bool) -> anyhow::Result<()> {
+    /// Applies the current state of one issue (events and reconcile alike) to the ticket of that key in the mapped hub
+    /// project.
+    async fn pull(&self, db: &PgPool, key: &str, seen: Seen) -> anyhow::Result<()> {
+        let Some(mapped) = key
+            .split_once('-')
+            .and_then(|(prefix, _)| self.cfg.by_jira(prefix))
+        else {
+            return Ok(());
+        };
         let issue = self
             .send(
                 Method::GET,
@@ -719,15 +793,18 @@ impl Tracker {
             "select t.seq, t.summary, t.status, t.imported_updated_at, \
                    exists (select 1 from sync.dirty d where d.account = public.instance_account() \
                            and d.ticket_seq = t.seq and d.marked > d.done) \
-                 from tickets t where t.legacy_id = $1 for update",
+                 from tickets t where t.legacy_id = $1 and t.project = $2 for update",
         )
         .bind(key)
+        .bind(&mapped.hub)
         .fetch_optional(&mut *tx)
         .await
         .context("select ticket by key")?;
         let Some(issue) = issue else {
-            // Deleted in Jira: the ticket is cancelled, unless the hub has a pending write.
+            // Deleted in Jira (the event says so: a 404 alone may be a permission): the ticket is cancelled, unless the
+            // hub has a pending write.
             if let Some((seq, _, status, _, false)) = row
+                && seen.deleted
                 && status != "cancelled"
             {
                 if self.dry() {
@@ -761,10 +838,12 @@ impl Tracker {
                 let project = f["project"]["key"]
                     .as_str()
                     .and_then(|k| self.cfg.by_jira(k));
-                let (true, Some(p)) = (created, project) else {
+                let (true, Some(p)) = (seen.created, project) else {
                     return Ok(());
                 };
-                if summary.is_empty() {
+                // The hub's own issue whose key did not reach legacy_id yet: the next push adopts it by this label.
+                let own = format!("hub-ref-{}-", self.account);
+                if summary.is_empty() || labels.iter().any(|l| l.starts_with(&own)) {
                     return Ok(());
                 }
                 if self.dry() {
@@ -867,7 +946,7 @@ impl Tracker {
         for (key, created) in found {
             let new = created.is_some_and(|c| c >= since);
             if known.contains(&key) || new {
-                *inbox.entry(key).or_default() |= new;
+                inbox.entry(key).or_default().created |= new;
             }
         }
         Ok(())
@@ -959,6 +1038,14 @@ impl Tracker {
             return Ok(None);
         }
         let text = res.text().await.unwrap_or_default();
+        // 401 and 403 are not here: an expired token or a permission fixed later.
+        if status == StatusCode::BAD_REQUEST {
+            return Err(Rejected(format!(
+                "{method} {path}: {status}: {}",
+                text.chars().take(300).collect::<String>()
+            ))
+            .into());
+        }
         if !status.is_success() {
             bail!(
                 "{method} {path}: {status}: {}",
@@ -1162,8 +1249,17 @@ pub async fn events(
     let Some(key) = v["issue"]["key"].as_str().filter(|k| valid_issue_key(k)) else {
         return StatusCode::BAD_REQUEST;
     };
-    let created = v["eventType"] == "avi:jira:created:issue";
-    *t.inbox.lock().unwrap().entry(key.to_owned()).or_default() |= created;
+    // Only the mapped projects: a hub ticket elsewhere may carry an equal legacy_id from an old import.
+    if t.cfg
+        .by_jira(key.split('-').next().unwrap_or_default())
+        .is_none()
+    {
+        return StatusCode::OK;
+    }
+    let mut inbox = t.inbox.lock().unwrap();
+    let seen = inbox.entry(key.to_owned()).or_default();
+    seen.created |= v["eventType"] == "avi:jira:created:issue";
+    seen.deleted |= v["eventType"] == "avi:jira:deleted:issue";
     StatusCode::OK
 }
 
@@ -1252,8 +1348,8 @@ duplicates = "Duplicate"
         let db = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://x@127.0.0.1:1/x")
             .unwrap();
-        assert!(start(&db, None, "acme").unwrap().is_none());
-        assert!(start(&db, Some("kind = \"jira\""), "acme").is_err());
+        assert!(start(&db, None, "acme").await.unwrap().is_none());
+        assert!(start(&db, Some("kind = \"jira\""), "acme").await.is_err());
     }
 
     /// A test signer: an RSA key, its JWK and FITs with given claims.
@@ -1772,6 +1868,54 @@ mod pg_tests {
 
     #[tokio::test]
     #[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
+    async fn links_go_only_where_the_hub_closed_its_edge_and_a_rejected_push_closes_the_row() {
+        let db = crate::pg_tests::db().await;
+        let (t, fake) = tracker("trk-link", "live").await;
+        let mut a_issue = issue("WID-20", "first", "To Do", &[]);
+        a_issue["fields"]["issuelinks"] = json!([
+            {"id": "1", "type": {"name": "Blocks"}, "outwardIssue": {"key": "WID-21"}},
+            {"id": "2", "type": {"name": "Blocks"}, "outwardIssue": {"key": "WID-22"}}]);
+        fake.lock().unwrap().issues.insert("WID-20".into(), a_issue);
+        let a = ticket(&db, "trk-link", "trk-link-a", Some("WID-20")).await;
+        ticket(&db, "trk-link", "trk-link-b", Some("WID-21")).await;
+        ticket(&db, "trk-link", "trk-link-c", Some("WID-22")).await;
+        let edge = "graph.edge e set valid_to = now(), close_reason = 'removed' from graph.ticket s, graph.ticket d, tickets ts, tickets td \
+             where e.src = s.node_id and e.dst = d.node_id and s.ticket_seq = ts.seq and d.ticket_seq = td.seq \
+               and ts.code = $1 and td.code = $2";
+        write(
+            &db,
+            "human",
+            "insert into graph.edge (src, src_kind, rel, dst, dst_kind) \
+             select s.node_id, 'ticket', 'blocks', d.node_id, 'ticket' from graph.ticket s, graph.ticket d, tickets ts, tickets td \
+             where s.ticket_seq = ts.seq and d.ticket_seq = td.seq and ts.code = $1 and td.code = $2",
+            &["trk-link-a", "trk-link-c"],
+        )
+        .await;
+        write(
+            &db,
+            "human",
+            &format!("update {edge}"),
+            &["trk-link-a", "trk-link-c"],
+        )
+        .await;
+        t.process(&db, a).await.unwrap();
+        let writes = fake.lock().unwrap().writes.clone();
+        let unlinks: Vec<&String> = writes.iter().filter(|w| w.starts_with("UNLINK")).collect();
+        assert_eq!(
+            unlinks,
+            ["UNLINK 2"],
+            "the person's link 1 stays: {writes:?}"
+        );
+        // An issue Jira does not show: the row closes with its error instead of blocking pulls forever.
+        let gone = ticket(&db, "trk-link", "trk-link-d", Some("WID-404")).await;
+        t.process(&db, gone).await.unwrap();
+        let (m, d, fields, _, err) = row(&db, gone).await;
+        assert_eq!((d, fields), (m, vec![]));
+        assert!(err.unwrap().starts_with("rejected: WID-404"));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
     async fn dry_run_writes_nothing_and_keeps_the_row() {
         let db = crate::pg_tests::db().await;
         let (t, fake) = tracker("trk-dry", "dry_run").await;
@@ -1845,7 +1989,7 @@ mod pg_tests {
         );
         let seq = ticket(&db, "trk-pull", "trk-pull-a", Some("WID-4")).await;
         // Pending push (the creation marked it): the hub wins.
-        t.pull(&db, "WID-4", false).await.unwrap();
+        t.pull(&db, "WID-4", Seen::default()).await.unwrap();
         let get = || {
             let db = db.clone();
             async move {
@@ -1865,7 +2009,7 @@ mod pg_tests {
             .await
             .unwrap();
         let before = row(&db, seq).await;
-        t.pull(&db, "WID-4", false).await.unwrap();
+        t.pull(&db, "WID-4", Seen::default()).await.unwrap();
         assert_eq!(get().await, ("from jira".into(), "doing".into()));
         assert_eq!(
             row(&db, seq).await.0,
@@ -1882,18 +2026,24 @@ mod pg_tests {
         assert_eq!(kind, "service:jira");
         // Not newer than the last import: skipped.
         fake.lock().unwrap().issues.get_mut("WID-4").unwrap()["fields"]["summary"] = json!("stale");
-        t.pull(&db, "WID-4", false).await.unwrap();
+        t.pull(&db, "WID-4", Seen::default()).await.unwrap();
         assert_eq!(get().await.0, "from jira");
-        // Deleted: cancelled.
+        // A 404 alone (maybe a permission) keeps the ticket; a deletion event cancels it.
         fake.lock().unwrap().issues.remove("WID-4");
-        t.pull(&db, "WID-4", false).await.unwrap();
+        t.pull(&db, "WID-4", Seen::default()).await.unwrap();
+        assert_eq!(get().await.1, "doing");
+        let deleted = Seen {
+            deleted: true,
+            ..Seen::default()
+        };
+        t.pull(&db, "WID-4", deleted).await.unwrap();
         assert_eq!(get().await.1, "cancelled");
         // A created issue in the mapped project becomes a ticket; an unknown key on update does not.
         fake.lock()
             .unwrap()
             .issues
             .insert("WID-5".into(), issue("WID-5", "born in jira", "To Do", &[]));
-        t.pull(&db, "WID-5", false).await.unwrap();
+        t.pull(&db, "WID-5", Seen::default()).await.unwrap();
         let count = || {
             let db = db.clone();
             async move {
@@ -1906,7 +2056,22 @@ mod pg_tests {
             }
         };
         assert_eq!(count().await, 0);
-        t.pull(&db, "WID-5", true).await.unwrap();
+        let created = Seen {
+            created: true,
+            ..Seen::default()
+        };
+        // The hub's own issue (its hub-ref label) never becomes a second ticket.
+        fake.lock().unwrap().issues.insert(
+            "WID-6".into(),
+            issue("WID-6", "hub born", "To Do", &["hub-ref-demo-trk-pull-x"]),
+        );
+        t.pull(&db, "WID-6", created).await.unwrap();
+        let own: i64 = sqlx::query_scalar("select count(*) from tickets where legacy_id = 'WID-6'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(own, 0);
+        t.pull(&db, "WID-5", created).await.unwrap();
         assert_eq!(count().await, 1);
     }
 
@@ -1962,7 +2127,7 @@ mod pg_tests {
             StatusCode::OK
         );
         assert_eq!(t.token.lock().unwrap().as_deref(), Some("fresh-token"));
-        assert_eq!(t.inbox.lock().unwrap().get("WID-9"), Some(&true));
+        assert!(t.inbox.lock().unwrap()["WID-9"].created);
         // No tracker: 404.
         let off = crate::app(db, crate::callers::Callers::default())
             .layer(Extension(None::<Arc<Tracker>>));

@@ -78,13 +78,20 @@ duplicates = "Duplicate"
 **Hub to Jira.** Every journal row of a ticket (field edits, creation, links as `edge:<rel>`) marks it in `sync.dirty`,
 except rows of the seed and of the sync itself (`service:tracker`, `service:jira`), the loop guard; marks coalesce per
 ticket. Every 2 s up to 20 due tickets of the mapped projects are pushed: summary and status when the marks name them,
-mapped links when a link changed (an outward link of a mapped type to an issue the hub knows and the hub does not have
-is removed; links to other issues are left alone), the label `hub-ref-<account>-<code>`, the label `hub-cancelled`
+mapped links when a link changed (a Jira link is removed only where the hub had that edge and closed it; Jira links
+are not pulled, so any other link is left alone), the label `hub-ref-<account>-<code>`, the label `hub-cancelled`
 with status cancelled, and the issue property `factory-hub` = `{install, hub_code, change_id, actor, actor_kind, owner,
 claim}` from the last journal row. A ticket without `legacy_id` gets an issue: an issue with its hub-ref label is
 adopted first, else one is created (summary, body as description, labels); the key is written to `legacy_id` as
 `service:tracker`. At start every ticket of a mapped project is marked once, so issues a seed brought in get their
-label and property. Failures back off from 5 s to 10 min, a 429 waits for `Retry-After`; the row keeps `last_error`.
+label and property; a project the worker never handled before first forgets the fields its marks collected, so the
+first push does not write old hub values over newer Jira ones. Failures back off from 5 s to 10 min, a 429 waits for
+`Retry-After`; the row keeps `last_error`. A push Jira will never take (a 400, no transition to the target status, an
+issue gone or hidden from the app) closes the row with `last_error` starting `rejected:` and counts in the metric
+`hub.tracker.push.rejected`. After a push the worker reads the issue once more, which picks up a Jira edit skipped while
+the push was pending. Rows of unmapped projects stay pending and are never read. The tracker needs the baseline
+migrations (`sync.dirty`, 1003): hub refuses to start with `tracker.toml` on `HUB_MIGRATIONS=chain`. The caller names
+`tracker` and `jira` are reserved: their writes would carry the sync's own actor kinds.
 A dry run leaves its rows pending and looks again every hour; `mode = "live"` takes them at once.
 
 **Jira to hub.** A Forge app built with Forge Remote calls hub-web `POST /api/jira/forge/events` (issue created,
@@ -95,8 +102,11 @@ updated, deleted) and `POST /api/jira/forge/tick` (scheduled); hub-web passes th
 `x-forge-oauth-system` is the only Jira credential: hub keeps it in memory, never in a secret, so after a restart
 pushes wait for the next Forge call (at most one tick). An event only queues the issue key; the worker reads the issue
 and writes summary and status as `service:jira` when `fields.updated` is newer than `imported_updated_at` and the
-ticket has no pending push (the hub wins). A created issue in a mapped project becomes a hub ticket with `legacy_id`;
-an update of an issue the hub does not know is ignored; a deleted issue cancels its ticket. A tick re-reads the issues
+ticket has no pending push (the hub wins). Only keys of the mapped Jira projects are read, and only tickets of the
+mapped hub project are written. A created issue in a mapped project becomes a hub ticket with `legacy_id`, unless it
+carries a hub-ref label of this install (the hub's own issue, adopted by the next push); an update of an issue the hub
+does not know is ignored; a deletion event cancels its ticket (a 404 alone does not: Jira answers it for an issue the
+app cannot see, too). A tick re-reads the issues
 of the mapped projects updated since the newest `imported_updated_at` minus 10 minutes, which covers lost events.
 Links made in Jira are not pulled.
 
