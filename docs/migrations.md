@@ -7,7 +7,7 @@ Steps 2.12 and 2.15 of the factory plan. Code: `services/hub/src/migrations.rs`,
 - **Chain** (`HUB_MIGRATIONS` unset, empty or `chain`, in a build that has the chain): `services/hub/migrations/NNNN_*.sql`, versions 1-14 and 17-29 (15 and 16 were never
   merged). Files are frozen: sqlx stores a SHA-384 checksum of each file in `public._sqlx_migrations`, and the
   service refuses to start when a checksum differs (`migrations::verify`).
-- **Baseline** (`HUB_MIGRATIONS=baseline`; unset or empty in a build without the chain): `services/hub/baseline/1000_baseline.sql`, one file, version 1000. It
+- **Baseline** (`HUB_MIGRATIONS=baseline`; unset or empty in a build without the chain): `services/hub/baseline/1000_baseline.sql`, version 1000, and the schema changes after it (below). It
   gives the same catalog as the whole chain (`sh tools/test-pg-schema.sh`). It carries the schema and its
   dictionaries, not the rows of installation registries: those come from the seed directory (`HUB_SEED_DIR`).
 
@@ -30,6 +30,19 @@ chain needs `hub migrate --adopt` once; plain `hub migrate` with `HUB_MIGRATIONS
 running the baseline over it. An adopted database may go back to `HUB_MIGRATIONS=chain` (its journal still has the chain versions). A database
 built by the baseline alone must not: the chain would try to run 0001 over the existing schema (it fails and rolls
 back).
+
+## Schema changes after the baseline
+
+The chain is frozen, and `1000_baseline.sql` and `catalog.txt` stay the schema of version 1000: adopt compares a
+database built by the chain with that catalog, and `tools/test-pg-schema.sh` compares the chain with 1000 alone. A
+later schema change is a new file `services/hub/baseline/NNNN_<name>.sql` with NNNN above 1000 (the first is
+`1001_actor_meta.sql`). The baseline migrator runs it after 1000, on a new database and after adopt alike: `hub migrate
+--adopt` records 1000 and checks the catalog first, then continues as `hub migrate` and runs the later versions. Do not
+regenerate `catalog.txt` for such a change.
+
+The chain migrator never sees these files: an installation on `HUB_MIGRATIONS=chain` has to adopt the baseline to get
+them, and a hub of a tree with the chain that reads a new column needs the baseline too (the Rust Postgres tests that
+need one skip themselves on the chain).
 
 ## `hub migrate --adopt`
 
@@ -66,8 +79,8 @@ done
 
 ### The expected catalog
 
-`services/hub/baseline/catalog.txt` is the output of `services/hub/pg-schema.sql` on an empty database with only the
-baseline applied; `hub` embeds it at build time. Regenerate it with the baseline:
+`services/hub/baseline/catalog.txt` is the output of `services/hub/pg-schema.sql` on an empty database with only
+`1000_baseline.sql` applied; `hub` embeds it at build time. Regenerate it with the baseline:
 
 ```sh
 sh tools/test-pg-schema.sh --write-catalog

@@ -287,6 +287,43 @@ async fn get_ticket(
     }))
 }
 
+/// Write history of a ticket, newest first, at most 200 rows: the `ticket_change` journal (fields, creation, links
+/// as `edge:<rel>`) and the estimate and WSJF versions (`estimate`, `wsjf`, `new` is the version), each with its
+/// actor and the provenance `meta` of its transaction (tx.rs).
+async fn ticket_history(
+    State(db): State<PgPool>,
+    Path(code): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let version = |table: &str, field: &str| {
+        format!(
+            "select valid_from, '{field}', null::jsonb, to_jsonb(v) - 'id' - 'account' - 'ticket_seq' - 'valid_from' \
+             - 'valid_to' - 'actor' - 'actor_kind' - 'closed_by' - 'meta', actor, actor_kind, meta \
+             from {table} v where v.ticket_seq = t.seq"
+        )
+    };
+    let rows: Option<String> = sqlx::query_scalar(&format!(
+        "select coalesce((select json_agg(h order by h.at desc) from ( \
+           select * from ( \
+             select c.at, c.field, c.old, c.new, c.actor, c.actor_kind, c.meta from ticket_change c where c.ticket_seq = t.seq \
+             union all {} union all {}) h(at, field, old, new, actor, actor_kind, meta) \
+           order by h.at desc limit 200) h), '[]')::text \
+         from tickets t where t.code = $1",
+        version("plan.ticket_estimate", "estimate"),
+        version("plan.ticket_wsjf", "wsjf"),
+    ))
+    .bind(&code)
+    .fetch_optional(&db)
+    .instrument(telemetry::db_span("select ticket history"))
+    .await
+    .context("select ticket history")?;
+    let Some(rows) = rows else {
+        return Err(AppError::Client(StatusCode::NOT_FOUND, "no such ticket"));
+    };
+    Ok(Json(
+        serde_json::from_str(&rows).context("parse ticket history")?,
+    ))
+}
+
 async fn list_projects(State(db): State<PgPool>) -> Result<Json<Vec<ProjectCount>>, AppError> {
     let rows = sqlx::query_as(
         "select project, count(*) as tickets from tickets group by project order by project",
@@ -477,6 +514,7 @@ fn app(db: PgPool, callers: callers::Callers) -> Router {
         .route("/api/tickets", get(list_tickets).post(create_ticket))
         .route("/api/tickets/{code}", get(get_ticket).patch(update_ticket))
         .route("/api/tickets/{code}/links", get(graph::ticket_links))
+        .route("/api/tickets/{code}/history", get(ticket_history))
         .route("/api/tickets/{code}/fields", post(people::set_fields))
         .route("/api/tickets/{code}/estimate", put(plan::put_estimate))
         .route("/api/tickets/{code}/wsjf", put(plan::put_wsjf))

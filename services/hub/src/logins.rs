@@ -212,6 +212,7 @@ mod tests {
         Actor {
             id: id.into(),
             kind: kind.into(),
+            meta: None,
         }
     }
 

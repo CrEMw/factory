@@ -6,6 +6,26 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+### Added
+
+- Write provenance. Every journal row (`ticket_change`) and every estimate and WSJF version has a `meta` column
+  (migration `1001_actor_meta.sql`, the first after the baseline). hub fills it from the new header
+  `x-hub-actor-meta`, which only hub-web may send with a human or agent actor (403 from other callers, 400 when it is
+  not a JSON object of at most 4096 bytes). hub adds the owner: the person bound on `/people` to the sign-in behind the
+  actor. An agent whose sign-in is bound to no person still writes; its rows carry `owner: null` and
+  `owner_unbound: true`, and hub logs a warning. Enforcing the binding comes later.
+- `GET /api/tickets/{code}/history`: the journal rows and the estimate and WSJF versions of a ticket, newest first, at
+  most 200, each with its actor and meta. The ticket page shows them in a new History section, and the MCP tool
+  `get_ticket` returns them with `history: true`.
+
+### Changed
+
+- The MCP write tools (`create_ticket`, `update_ticket`, `set_ticket_fields`, `link_tickets`, `unlink`,
+  `set_estimate`, `set_wsjf`) require `claim.why`, the reason for the write (1 to 1000 characters, so a non-ASCII reason still fits the 4 KiB meta limit). `claim.model`,
+  `claim.effort`, `claim.ultracode` and `claim.session` are optional. hub-web sends the claim with the OAuth client id
+  of the agent. The page labels these fields as stated by the agent. MCP clients that do not send `claim` get a
+  validation error.
+
 ## [0.1.7] - 2026-12-02
 
 ### Changed
