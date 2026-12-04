@@ -768,7 +768,9 @@ name = "hub"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "axum",
+ "base64 0.22.1",
  "chrono",
  "opentelemetry",
  "opentelemetry-appender-tracing",
@@ -776,6 +778,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "proptest",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",

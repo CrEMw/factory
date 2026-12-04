@@ -3,7 +3,8 @@
 //! `graph.import_tickets` (baseline 1002_import_tickets.sql) at startup with actor `seed:tickets`: a new key creates a
 //! ticket (the hub assigns the code), a known key updates only the fields that differ, nothing is deleted. A field a
 //! row leaves out keeps its value in the hub, and the seed owns a field a row carries: a hub edit to it is set back on
-//! the next start. A link seed (`links/*.jsonl`) may name these tickets by `legacy_id`.
+//! the next start. A link seed (`links/*.jsonl`) may name these tickets by `legacy_id`. So an install that syncs a
+//! tracker (`tracker.toml`, tracker.rs) must not seed that tracker's project: the seed would set the synced fields back.
 //!
 //! A parse error fails the start (the example is checked by the test below). A row the database refuses (a CHECK) is
 //! skipped and listed in the report under `errors`, which hub logs as a warning and counts in the metric

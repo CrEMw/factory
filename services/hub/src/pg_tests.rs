@@ -25,7 +25,7 @@ const IGNORE: &str = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh";
 
 /// Migrations as the owner (the container superuser, app in the cluster), queries and seeds as role hub:
 /// every route test also checks that role hub has enough privileges from 0021_db_roles.sql.
-async fn db() -> PgPool {
+pub(crate) async fn db() -> PgPool {
     let owner = owner().await;
     // Tests call migrations and seeds in parallel: migrations have their own advisory lock, seeds have theirs. The migrator of
     // HUB_MIGRATIONS: the chain, or with `baseline` the baseline (tools/test-graph-pg.sh runs the tests both ways).
@@ -2909,13 +2909,15 @@ mod adopt_tests {
                 .collect::<Vec<_>>()
         );
         // The embedded catalog is that of 1000 alone (tools/test-pg-schema.sh); 1001_actor_meta.sql only adds,
-        // 1002_import_tickets.sql adds graph.import_tickets and replaces graph.import_links.
+        // 1002_import_tickets.sql adds graph.import_tickets and replaces graph.import_links, 1003_tracker_sync.sql adds
+        // the schema sync and a trigger on public.ticket_change.
         let diff = s.catalog_diff().await;
         assert!(
             diff.iter()
                 .all(|l| (l.starts_with("+ ") && l.contains("meta"))
                     || l.contains("graph.import_tickets(")
-                    || l.contains("graph.import_links(")),
+                    || l.contains("graph.import_links(")
+                    || (l.starts_with("+ ") && l.contains("sync"))),
             "{diff:?}"
         );
         assert_eq!(s.adopt(&expected()).await.unwrap(), Outcome::AlreadyAdopted);

@@ -1,5 +1,5 @@
 //! Hub seeds from a directory (step 2.6 of the factory plan): `people.toml`, `components.toml`, `scopes.toml`,
-//! `repositories.toml`, `tickets/*.jsonl` and `links/*.jsonl` (by file name) are read at startup from `HUB_SEED_DIR` instead of being embedded in the binary.
+//! `repositories.toml`, `tracker.toml` (src/tracker.rs), `tickets/*.jsonl` and `links/*.jsonl` (by file name) are read at startup from `HUB_SEED_DIR` instead of being embedded in the binary.
 //! That way an installation carries its data next to the image, not inside it.
 //!
 //! No directory (the variable is unset or the path does not exist) or not a single seed file in it: with `HUB_SEED_REQUIRED=true`
@@ -22,6 +22,8 @@ pub struct Seeds {
     pub components: Option<String>,
     pub scopes: Option<String>,
     pub repositories: Option<String>,
+    /// `tracker.toml`: the tracker sync is on only with this file.
+    pub tracker: Option<String>,
     /// `tickets/*.jsonl`: file name and text, in ascending name order.
     pub tickets: Vec<(String, String)>,
     /// `links/*.jsonl`: file name and text, in ascending name order.
@@ -73,6 +75,7 @@ impl Seeds {
             components: file("components.toml")?,
             scopes: file("scopes.toml")?,
             repositories: file("repositories.toml")?,
+            tracker: file("tracker.toml")?,
             tickets: jsonl(&dir.join("tickets"))?,
             links: jsonl(&dir.join("links"))?,
         })
@@ -85,6 +88,7 @@ impl Seeds {
             ("components.toml", &self.components),
             ("scopes.toml", &self.scopes),
             ("repositories.toml", &self.repositories),
+            ("tracker.toml", &self.tracker),
         ]
         .into_iter()
         .filter(|(_, t)| t.is_some())
@@ -228,7 +232,7 @@ mod tests {
         assert!(Seeds::read(&tmp.0).is_err());
     }
 
-    // The ticket seed is optional for an install (tickets usually come from the hub itself); the example has one.
+    // The ticket seed and the tracker are optional for an install (tickets usually come from the hub itself); the example has one.
     #[test]
     fn tree_seed_dirs_have_every_file() {
         for dir in tree_dirs() {
@@ -236,7 +240,7 @@ mod tests {
             let n = s
                 .files()
                 .iter()
-                .filter(|f| !f.starts_with("tickets/"))
+                .filter(|f| !f.starts_with("tickets/") && *f != "tracker.toml")
                 .count();
             assert_eq!(n, 5, "{}: {:?}", dir.display(), s.files());
         }

@@ -15,7 +15,9 @@ AppHost run seeds from it, and a new install can start from it.
   optional. A new key creates a ticket and the hub assigns its code; a known key updates only the fields that differ,
   and a field the row leaves out keeps its value in the hub. The seed owns every field a row carries: a hub edit to
   such a field (closing the ticket, say) is set back on the next start, so leave out of the row the fields people
-  change in the hub. Actor `seed:tickets`;
+  change in the hub. Actor `seed:tickets`. An install that syncs a tracker (`tracker.toml`) must not seed that
+  tracker's project here: the seed would set the synced fields back on every start;
+- `tracker.toml` (optional, not in this example): the tracker sync, docs/configuration.md "Tracker sync";
 - `links/*.jsonl`: ticket links in ascending file name order, `graph.import_links`. An end (`src`, `dst`) is a hub
   code or the `legacy_id` of a seeded ticket. An end that is the code of one ticket and the `legacy_id` of another
   (an issue number such as `12`) is skipped with reason `ambiguous_src` or `ambiguous_dst`. `rel` is `blocks`,

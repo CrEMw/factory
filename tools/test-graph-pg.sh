@@ -10,7 +10,7 @@
 #   3. TRUNCATE of every table that forbids DELETE (and with CASCADE) is refused (GRFRB);
 #   4. ticket fields, link seed and /api/graph, end-to-end scope plan computation,
 #      scope seed and its plan, the ticket seed by external key, skipping deferred scopes in the queue, document sync with the caller bound to a repo and the sqlx migration order,
-#      schema verification at service start, login binding and mailbox keys, the instance row (step 2.3), the installation time zone in plan and queue (step 2.5), the plan input hash across one migration of the chain (step 2.4, only with pg_tests_chain.rs) through the hub routes: services/hub/src/pg_tests.rs (cargo test --ignored) on a separate database hub_rs
+#      the tracker sync outbox, push and pull against a fake Jira, schema verification at service start, login binding and mailbox keys, the instance row (step 2.3), the installation time zone in plan and queue (step 2.5), the plan input hash across one migration of the chain (step 2.4, only with pg_tests_chain.rs) through the hub routes: services/hub/src/pg_tests.rs (cargo test --ignored) on a separate database hub_rs
 #      of the same container, port on 127.0.0.1 only. The queries of these tests run as role hub, a separate
 #      test checks the boundaries of roles hub and hub_web;
 #   4b. the same tests with HUB_MIGRATIONS=baseline (steps 2.12c, 2.15) on database hub_rs_base: the baseline
@@ -102,9 +102,10 @@ port="$(docker port "$name" 5432/tcp | sed -n 's/^127\.0\.0\.1:\([0-9]*\)$/\1/p'
 [ -n "$port" ] || { echo "FAIL: no published port" >&2; exit 1; }
 # Tests that replay the migration chain itself (services/hub/src/pg_tests_chain.rs, one test) run only where that file is.
 # Plus 8 adopt tests, which always use the baseline migrator (step 2.15).
-# Without the chain (cfg `chain` from build.rs) the 8 adopt tests are not compiled.
-n=19
-[ ! -d services/hub/migrations ] || n=27
+# Without the chain (cfg `chain` from build.rs) the 8 adopt tests are not compiled. 9 of them are the tracker sync with
+# a fake Jira (services/hub/src/tracker.rs).
+n=28
+[ ! -d services/hub/migrations ] || n=36
 [ ! -f services/hub/src/pg_tests_chain.rs ] || n=$((n + 1))
 (cd services && HUB_TEST_DB_URI="postgres://postgres:x@127.0.0.1:$port/hub_rs" \
   cargo test --locked -q -p hub pg_tests -- --ignored) >"$out2" 2>&1 || { cat "$out2" >&2; exit 1; }

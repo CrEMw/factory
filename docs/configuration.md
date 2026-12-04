@@ -35,9 +35,136 @@ against that row at startup.
 | `HUB_ADOPT_CHECKSUMS` | none | `hub migrate --adopt` | Expected journal of the migration chain, one `<version> <sha384 hex>` per line, see [migrations.md](migrations.md). |
 | `HUB_CALLERS_DIR` | unset | `hub` | Directory of caller secrets: one file per caller, the file name is the caller name, the content its secret. Reread every 30 seconds. The chart mounts it at `/var/run/secrets/hub-callers`. |
 | `HUB_CALLERS_REQUIRED` | `false` | `hub` | `true` or `1`: refuse to start without caller secrets. Without secrets and without this flag, `/api` is open to anyone who reaches the port (local runs only). The chart sets `true`. |
-| `HUB_SEED_DIR` | unset | `hub` | Directory with seed files (`people.toml`, `components.toml`, `scopes.toml`, `repositories.toml`, `tickets/*.jsonl`, `links/*.jsonl`), see `examples/seed`. |
+| `HUB_SEED_DIR` | unset | `hub` | Directory with seed files (`people.toml`, `components.toml`, `scopes.toml`, `repositories.toml`, `tracker.toml`, `tickets/*.jsonl`, `links/*.jsonl`), see `examples/seed` and [Tracker sync](#tracker-sync). |
 | `HUB_SEED_REQUIRED` | `false` | `hub` | `true` or `1`: fail the start when the seed directory is missing or empty. |
 | `HUB_DEFAULT_DOCS_REPO` | unset | `hub` | `owner/name` used by `GET /api/documents/<path>` without `?repo=`. Unset: such a request answers 400 `repo_required`. A bad shape fails the start. |
+
+### Tracker sync
+
+Two-way sync of hub tickets with the issues of an outside tracker; Jira Cloud is the only kind so far. It is off unless
+the seed directory has `tracker.toml` (in the chart: `hub.seed.files`); without the file no worker runs and the routes
+answer 404, so other installs are unaffected. Code: `services/hub/src/tracker.rs`, the outbox in
+`services/hub/baseline/1003_tracker_sync.sql`.
+
+```toml
+kind = "jira"
+# dry_run: read Jira and log every write instead of doing it (also the writes to the hub). live: write.
+mode = "dry_run"
+# The Jira Cloud site id: the API base https://api.atlassian.com/ex/jira/<cloud_id> and the site of the invocation token.
+cloud_id = "00000000-0000-4000-8000-000000000001"
+# The Forge app id: the audience of the invocation token.
+app_id = "ari:cloud:ecosystem::app/00000000-0000-4000-8000-0000000000aa"
+
+# A hub project and its Jira project; a hub ticket of the project without legacy_id becomes an issue of issue_type.
+[[project]]
+hub = "widgets"
+jira = "WID"
+issue_type = "Task"
+
+# Hub status to Jira status (all four). The hub moves an issue by the transition whose target status has this name.
+# Two hub statuses on one Jira status: cancelled is told apart by the label hub-cancelled.
+[status]
+open = "To Do"
+doing = "In Progress"
+done = "Done"
+cancelled = "Done"
+
+# Hub relation to Jira link type; other relations stay in the hub.
+[links]
+blocks = "Blocks"
+duplicates = "Duplicate"
+```
+
+**Hub to Jira.** Every journal row of a ticket (field edits, creation, links as `edge:<rel>`) marks it in `sync.dirty`,
+except rows of the seed and of the sync itself (`service:tracker`, `service:jira`), the loop guard; marks coalesce per
+ticket. Every 2 s up to 20 due tickets of the mapped projects are pushed: summary and status when the marks name them,
+mapped links when a link changed (a Jira link is removed only where the hub had that edge and closed it; Jira links
+are not pulled, so any other link is left alone), the label `hub-ref-<account>-<code>`, the label `hub-cancelled`
+with status cancelled, and the issue property `factory-hub` = `{install, hub_code, change_id, actor, actor_kind, owner,
+claim}` from the last journal row. A ticket without `legacy_id` gets an issue: an issue with its hub-ref label is
+adopted first, else one is created (summary, body as description, labels); the key is written to `legacy_id` as
+`service:tracker`. At start every ticket of a mapped project is marked once, so issues a seed brought in get their
+label and property; a project the worker never handled before first forgets the fields its marks collected, so the
+first push does not write old hub values over newer Jira ones. Failures back off from 5 s to 10 min, a 429 waits for
+`Retry-After`; the row keeps `last_error`. A push Jira will never take (a 400, no transition to the target status, an
+issue gone or hidden from the app) closes the row with `last_error` starting `rejected:` and counts in the metric
+`hub.tracker.push.rejected`. After a push the worker reads the issue once more, which picks up a Jira edit skipped while
+the push was pending. Rows of unmapped projects stay pending and are never read. The tracker needs the baseline
+migrations (`sync.dirty`, 1003): hub refuses to start with `tracker.toml` on `HUB_MIGRATIONS=chain`. The caller names
+`tracker` and `jira` are reserved: their writes would carry the sync's own actor kinds.
+A dry run leaves its rows pending and looks again every hour; `mode = "live"` takes them at once.
+
+**Jira to hub.** A Forge app built with Forge Remote calls hub-web `POST /api/jira/forge/events` (issue created,
+updated, deleted) and `POST /api/jira/forge/tick` (scheduled); hub-web passes the body and the two Forge headers to hub
+(`/api/jira/events`, `/api/jira/tick`) without a session. hub verifies the Forge Invocation Token against
+`https://forge.cdn.prod.atlassian-dev.net/.well-known/jwks.json` (RS256, issuer `forge/invocation-token`, audience and
+`app.id` = `app_id`, not expired, cloud id = `cloud_id`) and answers 401 otherwise. The app system token in
+`x-forge-oauth-system` is the only Jira credential: hub keeps it in memory, never in a secret, so after a restart
+pushes wait for the next Forge call (at most one tick). An event only queues the issue key; the worker reads the issue
+and writes summary and status as `service:jira` when `fields.updated` is newer than `imported_updated_at` and the
+ticket has no pending push (the hub wins). Only keys of the mapped Jira projects are read, and only tickets of the
+mapped hub project are written. A created issue in a mapped project becomes a hub ticket with `legacy_id`, unless it
+carries a hub-ref label of this install (the hub's own issue, adopted by the next push); an update of an issue the hub
+does not know is ignored; a deletion event cancels its ticket (a 404 alone does not: Jira answers it for an issue the
+app cannot see, too). A tick re-reads the issues
+of the mapped projects updated since the newest `imported_updated_at` minus 10 minutes, which covers lost events.
+Links made in Jira are not pulled.
+
+An install with a tracker must not also seed that tracker's project with `tickets/*.jsonl`: the seed owns the fields
+of its rows and would set the synced values back on every start.
+
+The hub pod needs egress to `api.atlassian.com` and `forge.cdn.prod.atlassian-dev.net` on 443, and the entrance must let
+`/api/jira/forge/*` through without a person. A Forge manifest for such an app (check the keys against the Forge
+manifest reference of the Forge CLI you deploy with):
+
+```yaml
+app:
+  id: ari:cloud:ecosystem::app/00000000-0000-4000-8000-0000000000aa
+  runtime:
+    name: nodejs22.x
+modules:
+  trigger:
+    - key: hub-issue-events
+      endpoint: hub-events
+      events:
+        - avi:jira:created:issue
+        - avi:jira:updated:issue
+        - avi:jira:deleted:issue
+      filter:
+        ignoreSelf: true
+        expression: event.issue.fields?.project?.key == 'WID'
+  scheduledTrigger:
+    - key: hub-tick
+      endpoint: hub-tick
+      interval: fiveMinute
+  endpoint:
+    - key: hub-events
+      remote: hub
+      route:
+        path: /api/jira/forge/events
+      auth:
+        appSystemToken:
+          enabled: true
+    - key: hub-tick
+      remote: hub
+      route:
+        path: /api/jira/forge/tick
+      auth:
+        appSystemToken:
+          enabled: true
+remotes:
+  - key: hub
+    baseUrl: https://hub.example.com
+    operations:
+      - compute
+permissions:
+  scopes:
+    - read:jira-work
+    - write:jira-work
+    - read:app-system-token
+```
+
+Changing scopes or `remotes` later needs the site admin to consent again; declare them all in the first version.
 
 ### Telemetry
 
