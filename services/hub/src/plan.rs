@@ -535,6 +535,7 @@ fn plan_actor() -> Actor {
     Actor {
         id: "hub-plan".to_owned(),
         kind: "service:plan".to_owned(),
+        meta: None,
     }
 }
 

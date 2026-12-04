@@ -109,6 +109,8 @@ hub-web/src/instrumentation.server.ts
 hub-web/src/lib/agents-seen.test.ts
 hub-web/src/lib/agents-seen.ts
 hub-web/src/lib/document-url.ts
+hub-web/src/lib/history.test.ts
+hub-web/src/lib/history.ts
 hub-web/src/lib/i18n/en.ts
 hub-web/src/lib/i18n/en/agents.ts
 hub-web/src/lib/i18n/en/auth.ts
@@ -209,6 +211,7 @@ services/Cargo.toml
 services/Dockerfile
 services/hub/Cargo.toml
 services/hub/baseline/1000_baseline.sql
+services/hub/baseline/1001_actor_meta.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/pg-schema.sql

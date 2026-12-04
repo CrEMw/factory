@@ -4,6 +4,7 @@
   import { FIB } from '#lib/plan/forms';
   import { wsjfText } from '#lib/plan/flags';
   import { dateFormat, t } from '#lib/i18n/index';
+  import { changeText, groupHistory } from '#lib/history';
 
   let { data, form } = $props();
 
@@ -26,6 +27,9 @@
   const est = $derived(data.planFields?.estimate ?? null);
   const wsjfCur = $derived(data.planFields?.wsjf ?? null);
   type WsjfKey = 'business_value' | 'time_criticality' | 'risk_opportunity';
+  const history = $derived(groupHistory(data.history ?? []));
+  const stated = (c: NonNullable<NonNullable<(typeof history)[number]['meta']>['claim']>) =>
+    [c.model, c.effort, c.ultracode ? 'ultracode' : undefined, c.session].filter(Boolean).join(' · ');
   const keep = () => ({ update }: { update: (o?: { reset?: boolean }) => Promise<void> }) => update({ reset: false });
 </script>
 
@@ -48,9 +52,41 @@
   {/if}
 
   <div class="layout">
-    <article class="card prose">
-      {#if ticket.body}{@html data.html}{:else}<p class="muted">{t('tickets.ticket.noBody')}</p>{/if}
-    </article>
+    <div class="main">
+      <article class="card prose">
+        {#if ticket.body}{@html data.html}{:else}<p class="muted">{t('tickets.ticket.noBody')}</p>{/if}
+      </article>
+
+      <section class="card history">
+        <h2>{t('tickets.history.title')}</h2>
+        {#if data.historyFailed}
+          <p class="muted small" role="alert">{t('tickets.history.failed')}</p>
+        {:else if data.history === null}
+          <p class="muted small">{t('tickets.history.missing')}</p>
+        {:else}
+          <ol>
+            {#each history as e, i (i)}
+              <li>
+                <p class="meta small">
+                  <time datetime={e.at}>{when.format(new Date(e.at))}</time>
+                  <span>{e.meta?.owner ? `@${e.meta.owner}` : e.actor}</span>
+                  {#if e.actor_kind === 'human' || e.actor_kind === 'agent'}<span class="tag">{t(e.actor_kind === 'human' ? 'tickets.history.human' : 'tickets.history.agent')}</span>{:else}<span class="tag">{e.actor_kind}</span>{/if}
+                  {#if e.meta?.owner_unbound}<span class="tag">{t('tickets.history.unbound')}</span>{/if}
+                  {#if e.meta?.client}<code title={t('tickets.history.client', { client: e.meta.client })}>{e.meta.client.slice(0, 8)}</code>{/if}
+                </p>
+                <ul class="small">
+                  {#each e.rows as r, j (j)}<li>{changeText(r)}</li>{/each}
+                </ul>
+                {#if e.meta?.claim?.why}<p class="small">{e.meta.claim.why}</p>{/if}
+                {#if e.meta?.claim && stated(e.meta.claim)}<p class="muted small">{t('tickets.history.stated')}: {stated(e.meta.claim)}</p>{/if}
+              </li>
+            {:else}
+              <li class="muted small">{t('tickets.history.none')}</li>
+            {/each}
+          </ol>
+        {/if}
+      </section>
+    </div>
 
     <aside>
       <form class="card" method="POST" action="?/update" use:enhance={() => ({ update }) => update({ reset: false })}>
@@ -248,6 +284,33 @@
   }
   article {
     padding: 20px 24px;
+  }
+  .main {
+    display: grid;
+    gap: 16px;
+    min-width: 0;
+  }
+  .history {
+    padding: 12px 16px;
+  }
+  .history h2 {
+    margin: 0 0 8px;
+    font-size: 15px;
+  }
+  .history ol {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    display: grid;
+    gap: 10px;
+  }
+  .history ul {
+    margin: 0;
+    padding-left: 18px;
+  }
+  .history p {
+    margin: 2px 0;
+    overflow-wrap: anywhere;
   }
   aside {
     display: grid;

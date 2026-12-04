@@ -2,7 +2,7 @@
 // MCP calls into HTTP requests to it. Access by a Better Auth OAuth token (routes/mcp/+server.ts).
 import { createMcpHandler, McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
-import { actorHeaders, hubFetch, type Actor } from '#lib/server/hub';
+import { actorHeaders, hubFetch, type Actor, type Claim } from '#lib/server/hub';
 
 /**
  * Document repo owner/name by the hub rule (services/hub/src/query.rs, valid_repo). hub-web keeps no repo list:
@@ -82,12 +82,31 @@ export async function call(method: 'GET' | 'POST' | 'PATCH' | 'PUT', path: strin
 // log as one anonymous agent.
 export const NO_USER = 'cannot write without a user in the token: sign in to the hub with your own account';
 
-/** Write on behalf of an MCP agent: actor user:<sub>; without sub, refuse without calling hub. Exported for mcp.test.ts. */
-export function agentWriter(userId?: string) {
-  const actor: Actor | undefined = userId ? { kind: 'agent', id: `user:${userId}` } : undefined;
-  return (method: 'POST' | 'PATCH' | 'PUT', path: string, body: Json): Promise<ToolResult> =>
-    actor ? call(method, path, body, actor) : Promise.resolve(fail(NO_USER));
+/**
+ * Write on behalf of an MCP agent: actor user:<sub>, meta { client: the OAuth client id, claim }; without sub, refuse
+ * without calling hub. Exported for mcp.test.ts.
+ */
+export function agentWriter(userId?: string, clientId?: string) {
+  return (method: 'POST' | 'PATCH' | 'PUT', path: string, body: Json, claim: Claim): Promise<ToolResult> =>
+    userId
+      ? call(method, path, body, { kind: 'agent', id: `user:${userId}`, meta: { client: clientId || undefined, claim } })
+      : Promise.resolve(fail(NO_USER));
 }
+
+// Every write states why it is made and, optionally, who made it; the hub keeps it with the journal row for good.
+export const claim = z
+  .object({
+    // 1000: two-byte scripts (Cyrillic) must still fit the 4096-byte meta CHECK with the other fields.
+    why: z.string().min(1).max(1000).describe('why this write: the reason or the request behind it, in one or two sentences'),
+    model: z.string().max(100).optional().describe('your model id'),
+    effort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).optional().describe('your reasoning effort'),
+    ultracode: z.boolean().optional().describe('whether ultracode is on'),
+    session: z.string().max(100).optional().describe('your session id, e.g. $CLAUDE_CODE_SESSION_ID')
+  })
+  .describe('who writes and why, as you state it; shown on the ticket history as stated by the agent');
+const CLAIM_NOTE =
+  ' claim is required: claim.why says why you make this write. The journal is permanent and cannot be edited: ' +
+  'no secrets, tokens or personal data in why.';
 
 function qs(params: Record<string, string | number | boolean | undefined>): string {
   const q = new URLSearchParams();
@@ -151,9 +170,20 @@ export async function getGraph({ project, root, depth }: { project?: string; roo
   return { content: [{ type: 'text', text: JSON.stringify(slim) }] };
 }
 
-export function hubMcpServer(userId?: string, repos: string[] = knownDocRepos()): McpServer {
+/** MCP get_ticket: the ticket, with history: true also its write history. Exported for mcp.test.ts. */
+export async function getTicket(code: string, history?: boolean): Promise<ToolResult> {
+  const path = `/api/tickets/${encodeURIComponent(code.toLowerCase())}`;
+  const res = await call('GET', path);
+  if (res.isError || !history) return res;
+  const rows = await call('GET', `${path}/history`);
+  if (rows.isError) return rows;
+  const text = JSON.stringify({ ...JSON.parse(res.content[0].text), history: JSON.parse(rows.content[0].text) });
+  return { content: [{ type: 'text', text }] };
+}
+
+export function hubMcpServer(userId?: string, repos: string[] = knownDocRepos(), clientId?: string): McpServer {
   const s = new McpServer({ name: mcpServerName(), version: '0.4.0' });
-  const write = agentWriter(userId);
+  const write = agentWriter(userId, clientId);
 
   s.registerTool(
     'list_tickets',
@@ -182,15 +212,22 @@ export function hubMcpServer(userId?: string, repos: string[] = knownDocRepos())
 
   s.registerTool(
     'get_ticket',
-    { description: 'Ticket by code: summary, body (Markdown), status, priority, tags, assignee, components, linked documents.', inputSchema: z.object({ code: z.string().min(1).max(20) }) },
-    async ({ code }) => call('GET', `/api/tickets/${encodeURIComponent(code.toLowerCase())}`)
+    {
+      description:
+        'Ticket by code: summary, body (Markdown), status, priority, tags, assignee, components, linked documents. ' +
+        'history: true adds history, the writes newest first (at most 200): at, field, old, new, actor, actor_kind, meta ' +
+        '(owner and client verified by the hub; claim as stated by the agent).',
+      inputSchema: z.object({ code: z.string().min(1).max(20), history: z.boolean().optional() })
+    },
+    async ({ code, history }) => getTicket(code, history)
   );
 
   s.registerTool(
     'create_ticket',
     {
-      description: 'New ticket. The hub assigns the code from a sequence number. Returns the ticket with its code.' + FIELDS_NOTE,
+      description: 'New ticket. The hub assigns the code from a sequence number. Returns the ticket with its code.' + FIELDS_NOTE + CLAIM_NOTE,
       inputSchema: z.object({
+        claim,
         project,
         summary: z.string().min(1).max(300),
         body: z.string().max(200_000).optional().describe('Markdown'),
@@ -200,8 +237,8 @@ export function hubMcpServer(userId?: string, repos: string[] = knownDocRepos())
         components: components.optional()
       })
     },
-    async (a) => {
-      const res = await write('POST', '/api/tickets', a);
+    async ({ claim, ...a }) => {
+      const res = await write('POST', '/api/tickets', a, claim);
       return fieldsRollingOut(a, res) ?? res;
     }
   );
@@ -211,8 +248,10 @@ export function hubMcpServer(userId?: string, repos: string[] = knownDocRepos())
     {
       description:
         'Edit a ticket: only the passed fields change. priority: null clears the priority. There is no deletion: a mistaken or unneeded ticket is moved to status cancelled and can be restored by a status change.' +
-        FIELDS_NOTE,
+        FIELDS_NOTE +
+        CLAIM_NOTE,
       inputSchema: z.object({
+        claim,
         code: z.string().min(1).max(20),
         status: status.optional(),
         priority: priority.nullable().optional(),
@@ -224,8 +263,8 @@ export function hubMcpServer(userId?: string, repos: string[] = knownDocRepos())
         components: components.optional()
       })
     },
-    async ({ code, ...patch }) => {
-      const res = await write('PATCH', `/api/tickets/${encodeURIComponent(code.toLowerCase())}`, patch);
+    async ({ claim, code, ...patch }) => {
+      const res = await write('PATCH', `/api/tickets/${encodeURIComponent(code.toLowerCase())}`, patch, claim);
       return fieldsRollingOut(patch, res) ?? res;
     }
   );
@@ -236,12 +275,13 @@ export function hubMcpServer(userId?: string, repos: string[] = knownDocRepos())
       description:
         'Ticket assignee and business components (graph edges assigned_to and in_component). Pass assignee, components or both.' +
         FIELDS_NOTE +
-        ' A new assignee closes the previous one (superseded). Response: { code, assignee, components }.',
-      inputSchema: z.object({ code, assignee: handle.nullable().optional(), components: components.optional() })
+        ' A new assignee closes the previous one (superseded). Response: { code, assignee, components }.' +
+        CLAIM_NOTE,
+      inputSchema: z.object({ claim, code, assignee: handle.nullable().optional(), components: components.optional() })
     },
-    async ({ code, assignee, components }) => {
+    async ({ claim, code, assignee, components }) => {
       if (assignee === undefined && components === undefined) return fail('assignee, components or both are required');
-      return write('POST', `/api/tickets/${encodeURIComponent(code.toLowerCase())}/fields`, { assignee, components });
+      return write('POST', `/api/tickets/${encodeURIComponent(code.toLowerCase())}/fields`, { assignee, components }, claim);
     }
   );
 
@@ -263,21 +303,23 @@ export function hubMcpServer(userId?: string, repos: string[] = knownDocRepos())
       description:
         'Link two tickets in the hub graph: from rel to. blocks: from blocks to (to waits for from); part_of: from is a subtask of umbrella to; ' +
         'relates_to: just related; duplicates: from is a duplicate of to. A blocks, part_of or duplicates cycle is rejected (response cycle with the code path); ' +
-        'a second part_of parent or a second duplicate: single_violation. state proposed leaves the link for a human to confirm on the ticket page.',
+        'a second part_of parent or a second duplicate: single_violation. state proposed leaves the link for a human to confirm on the ticket page.' +
+        CLAIM_NOTE,
       inputSchema: z.object({
+        claim,
         from: code,
         rel: z.enum(['blocks', 'relates_to', 'duplicates', 'part_of']),
         to: code,
         state: z.enum(['proposed', 'confirmed']).optional()
       })
     },
-    async ({ from, rel, to, state }) =>
-      write('POST', '/api/edges', {
-        src: { kind: 'ticket', key: from.toLowerCase() },
-        rel,
-        dst: { kind: 'ticket', key: to.toLowerCase() },
-        state
-      })
+    async ({ claim, from, rel, to, state }) =>
+      write(
+        'POST',
+        '/api/edges',
+        { src: { kind: 'ticket', key: from.toLowerCase() }, rel, dst: { kind: 'ticket', key: to.toLowerCase() }, state },
+        claim
+      )
   );
 
   s.registerTool(
@@ -285,10 +327,11 @@ export function hubMcpServer(userId?: string, repos: string[] = knownDocRepos())
     {
       description:
         'Close a link by id (from get_links): removed if the link is no longer needed; rejected if a proposed one is declined. The link is not deleted but gets a close date. ' +
-        'A link confirmed by a human can be closed only by a human on the ticket page (response close_requires_human).',
-      inputSchema: z.object({ edge_id: z.number().int().positive(), reason: z.enum(['removed', 'rejected']) })
+        'A link confirmed by a human can be closed only by a human on the ticket page (response close_requires_human).' +
+        CLAIM_NOTE,
+      inputSchema: z.object({ claim, edge_id: z.number().int().positive(), reason: z.enum(['removed', 'rejected']) })
     },
-    async ({ edge_id, reason }) => write('POST', `/api/edges/${edge_id}/close`, { reason })
+    async ({ claim, edge_id, reason }) => write('POST', `/api/edges/${edge_id}/close`, { reason }, claim)
   );
 
   s.registerTool(
@@ -344,8 +387,10 @@ export function hubMcpServer(userId?: string, repos: string[] = knownDocRepos())
       description:
         'Ticket estimate as a new version (the previous one is closed, history is visible): effort_sp, effort in Fibonacci points (1, 2, 3, 5, 8, 13, 21); ' +
         'optionally aggressive_hd (half-days, 50%; without it from points, 1 point = 1 half-day), safe_hd (90%; without it 2 x aggressive), ' +
-        'remaining_hd (remaining for doing), start_not_before (YYYY-MM-DD). PUT sets the whole estimate: whatever is missing is empty.',
+        'remaining_hd (remaining for doing), start_not_before (YYYY-MM-DD). PUT sets the whole estimate: whatever is missing is empty.' +
+        CLAIM_NOTE,
       inputSchema: z.object({
+        claim,
         code,
         effort_sp: fib,
         aggressive_hd: halfDays.min(1).max(1000).optional(),
@@ -354,7 +399,7 @@ export function hubMcpServer(userId?: string, repos: string[] = knownDocRepos())
         start_not_before: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional()
       })
     },
-    async ({ code, ...estimate }) => write('PUT', `/api/tickets/${encodeURIComponent(code.toLowerCase())}/estimate`, estimate)
+    async ({ claim, code, ...estimate }) => write('PUT', `/api/tickets/${encodeURIComponent(code.toLowerCase())}/estimate`, estimate, claim)
   );
 
   s.registerTool(
@@ -363,10 +408,11 @@ export function hubMcpServer(userId?: string, repos: string[] = knownDocRepos())
       description:
         'Ticket WSJF as a new version: business_value, time_criticality, risk_opportunity, each a Fibonacci number; cost of delay = their sum, ' +
         'WSJF = cost of delay / effort_sp of the live estimate (in hundredths in the response). A heuristic modelled on Smith\'s rule (WSPT): relative scores, ' +
-        'not an optimum; without an estimate WSJF is empty.',
-      inputSchema: z.object({ code, business_value: fib, time_criticality: fib, risk_opportunity: fib })
+        'not an optimum; without an estimate WSJF is empty.' +
+        CLAIM_NOTE,
+      inputSchema: z.object({ claim, code, business_value: fib, time_criticality: fib, risk_opportunity: fib })
     },
-    async ({ code, ...wsjf }) => write('PUT', `/api/tickets/${encodeURIComponent(code.toLowerCase())}/wsjf`, wsjf)
+    async ({ claim, code, ...wsjf }) => write('PUT', `/api/tickets/${encodeURIComponent(code.toLowerCase())}/wsjf`, wsjf, claim)
   );
 
   s.registerTool(
@@ -472,7 +518,7 @@ export function hubMcpServer(userId?: string, repos: string[] = knownDocRepos())
 // (without the newer protocol envelope) are served the same way.
 export const mcpHandler = createMcpHandler((ctx) => {
   void refreshDocRepos();
-  return hubMcpServer(ctx.authInfo?.extra?.sub as string | undefined);
+  return hubMcpServer(ctx.authInfo?.extra?.sub as string | undefined, knownDocRepos(), ctx.authInfo?.clientId);
 }, {
   legacy: 'stateless',
   responseMode: 'json',

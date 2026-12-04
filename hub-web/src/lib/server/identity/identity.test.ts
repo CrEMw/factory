@@ -9,6 +9,7 @@ import {
   DEFAULT_TRUSTED_PROXY_CIDRS,
   edgeIdentity,
   edgeProviders,
+  edgeUser,
   openPath,
   entrances,
   readIdentityConfig,
@@ -254,4 +255,37 @@ test('openPath: only health, machine endpoints and sign-in pages skip the person
   for (const p of ['/', '/t/x', '/agents', '/graph', '/people', '/plan', '/d/x', '/loginx', '/mcp/x', '/api/other']) {
     assert.equal(openPath(p), false, p);
   }
+});
+
+test('edgeUser: the entrance person gets one account, created on first sight, also when two first requests race', async () => {
+  const users = new Map<string, { id: string; email: string; name: string }>();
+  let raced = false;
+  const fake = {
+    async findUserByEmail(email: string) {
+      const user = users.get(email);
+      return user ? { user } : null;
+    },
+    async createUser(u: { email: string; name: string }) {
+      if (raced) {
+        users.set(u.email, { id: 'other', email: u.email, name: u.name });
+        throw new Error('duplicate key');
+      }
+      const user = { id: `u${users.size + 1}`, email: u.email, name: u.name };
+      users.set(u.email, user);
+      return user;
+    },
+    async updateUser(id: string, d: { name: string }) {
+      const user = [...users.values()].find((x) => x.id === id)!;
+      user.name = d.name;
+      return user;
+    }
+  };
+  // Only the three methods edgeUser calls.
+  const adapter = fake as unknown as Parameters<typeof edgeUser>[0];
+  const who = { email: 'a@example.org', name: 'A', named: true, provider: 'tailscale' as const };
+  assert.equal((await edgeUser(adapter, who)).id, 'u1');
+  assert.equal((await edgeUser(adapter, { ...who, name: 'A B' })).name, 'A B');
+  assert.equal(users.size, 1);
+  raced = true;
+  assert.equal((await edgeUser(adapter, { ...who, email: 'b@example.org' })).id, 'other');
 });

@@ -1,7 +1,7 @@
 // MCP over hub: actor agent in the headers, an empty 404 from hub = "feature is still rolling out".
 import { mock, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { agentWriter, call, docRepo, docReposOf, fieldsRollingOut, filterRollingOut, getGraph, knownDocRepos, mcpServerName, NO_USER, refreshDocRepos, ROLLING_OUT } from '#lib/server/mcp';
+import { agentWriter, call, claim, docRepo, docReposOf, fieldsRollingOut, filterRollingOut, getGraph, getTicket, knownDocRepos, mcpServerName, NO_USER, refreshDocRepos, ROLLING_OUT } from '#lib/server/mcp';
 
 test('call: agent actor goes to hub; empty 404 is rolling out, 404 with a body is passed on', async () => {
   process.env.HUB_HTTP = 'http://hub.test';
@@ -36,7 +36,7 @@ test('call: agent actor goes to hub; empty 404 is rolling out, 404 with a body i
   }
 });
 
-test('agentWriter: without sub in the token a write is refused before hub; with sub it goes as user:<sub>', async () => {
+test('agentWriter: without sub in the token a write is refused before hub; with sub it goes as user:<sub> with client and claim', async () => {
   process.env.HUB_HTTP = 'http://hub.test';
   delete process.env.HUB_CALLER_SECRET_FILE;
   const warn = mock.method(console, 'warn', () => {});
@@ -46,14 +46,21 @@ test('agentWriter: without sub in the token a write is refused before hub; with 
     return new Response('{}', { status: 201 });
   });
   try {
-    const res = await agentWriter(undefined)('POST', '/api/edges', {});
+    const why = { why: 'link the blocker' };
+    const res = await agentWriter(undefined, 'c1')('POST', '/api/edges', {}, why);
     assert.equal(res.isError, true);
     assert.equal(res.content[0].text, NO_USER);
     assert.equal(NO_USER, 'cannot write without a user in the token: sign in to the hub with your own account');
     assert.equal(seen.length, 0, 'hub is not called');
-    assert.equal((await agentWriter('u1')('POST', '/api/edges', {})).isError, undefined);
+    assert.equal((await agentWriter('u1', 'c1')('POST', '/api/edges', {}, why)).isError, undefined);
     assert.equal(seen[0]['x-hub-actor'], 'user:u1');
     assert.equal(seen[0]['x-hub-actor-kind'], 'agent');
+    assert.equal(seen[0]['x-hub-actor-meta'], '{"client":"c1","claim":{"why":"link the blocker"}}');
+    // A header is visible ASCII: other text goes as JSON escapes and parses back the same.
+    const text = 'naïve 😀 \u007f';
+    await agentWriter('u1')('POST', '/api/edges', {}, { why: text, effort: 'high' });
+    assert.match(seen[1]['x-hub-actor-meta'], /^[\x20-\x7e]+$/);
+    assert.deepEqual(JSON.parse(seen[1]['x-hub-actor-meta']), { claim: { why: text, effort: 'high' } });
   } finally {
     fetchMock.mock.restore();
     warn.mock.restore();
@@ -138,7 +145,7 @@ test('set_estimate and set_wsjf go as PUT with the agent; get_plan and next_task
     return new Response('{}', { status: 200 });
   });
   try {
-    await agentWriter('u1')('PUT', '/api/tickets/a/estimate', { effort_sp: 3 });
+    await agentWriter('u1')('PUT', '/api/tickets/a/estimate', { effort_sp: 3 }, { why: 'sized' });
     assert.equal(seen[0].method, 'PUT');
     assert.equal(seen[0].headers['x-hub-actor-kind'], 'agent');
     assert.equal(seen[0].body, '{"effort_sp":3}');
@@ -199,4 +206,30 @@ test('docRepo: a repo from the hub response passes the schema, garbage does not;
 test('mcpServerName: MCP_SERVER_NAME, factory-hub by default', () => {
   assert.equal(mcpServerName({}), 'factory-hub');
   assert.equal(mcpServerName({ MCP_SERVER_NAME: 'demo-hub' }), 'demo-hub');
+});
+
+test('claim: why is required, 1 to 1000 characters; the rest is optional and bounded', () => {
+  assert.equal(claim.safeParse({ why: 'x' }).success, true);
+  assert.equal(claim.safeParse({ why: 'x', model: 'm', effort: 'xhigh', ultracode: true, session: 's' }).success, true);
+  for (const bad of [{}, { why: '' }, { why: 'x'.repeat(1001) }, { why: 'x', effort: 'huge' }, { why: 'x', model: 'm'.repeat(101) }, { why: 'x', session: 's'.repeat(101) }]) {
+    assert.equal(claim.safeParse(bad).success, false, JSON.stringify(bad));
+  }
+});
+
+test('getTicket: history true adds the history rows, without it hub is called once', async () => {
+  process.env.HUB_HTTP = 'http://hub.test';
+  delete process.env.HUB_CALLER_SECRET_FILE;
+  const urls: string[] = [];
+  const fetchMock = mock.method(globalThis, 'fetch', async (url: string) => {
+    urls.push(String(url));
+    return new Response(String(url).endsWith('/history') ? '[{"field":"created"}]' : '{"code":"a"}', { status: 200 });
+  });
+  try {
+    assert.deepEqual(JSON.parse((await getTicket('A')).content[0].text), { code: 'a' });
+    assert.deepEqual(urls, ['http://hub.test/api/tickets/a']);
+    assert.deepEqual(JSON.parse((await getTicket('A', true)).content[0].text), { code: 'a', history: [{ field: 'created' }] });
+    assert.equal(urls[2], 'http://hub.test/api/tickets/a/history');
+  } finally {
+    fetchMock.mock.restore();
+  }
 });

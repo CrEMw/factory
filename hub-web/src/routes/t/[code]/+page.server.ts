@@ -8,6 +8,7 @@ import {
   refused,
   sendJson,
   type Component,
+  type HistoryRow,
   type Person,
   type ProjectCount,
   type Ticket,
@@ -20,7 +21,7 @@ import { t } from '#lib/i18n/index';
 
 export const load: PageServerLoad = async ({ fetch, params, locals }) => {
   const code = encodeURIComponent(params.code);
-  const [ticket, projects, got, people, components, planGot] = await Promise.all([
+  const [ticket, projects, got, people, components, planGot, historyGot] = await Promise.all([
     getJson<Ticket>(fetch, `/api/tickets/${code}`),
     getJson<ProjectCount[]>(fetch, '/api/projects'),
     // Links are optional: hub without the graph yet (rollout) or a graph failure does not break the ticket page.
@@ -29,7 +30,9 @@ export const load: PageServerLoad = async ({ fetch, params, locals }) => {
     getOptionalJson<Person[]>(fetch, '/api/people'),
     getOptionalJson<Component[]>(fetch, '/api/components'),
     // Current estimate and WSJF for the forms; without them the forms are empty.
-    getOptionalJson<TicketPlanFields>(fetch, `/api/tickets/${code}/plan`)
+    getOptionalJson<TicketPlanFields>(fetch, `/api/tickets/${code}/plan`),
+    // Write history: optional too (a hub before it, or a database without its column).
+    getOptionalJson<HistoryRow[]>(fetch, `/api/tickets/${code}/history`)
   ]);
   const links = typeof got === 'string' ? null : got;
   const fields =
@@ -44,6 +47,8 @@ export const load: PageServerLoad = async ({ fetch, params, locals }) => {
     fields,
     fieldsFailed: people === 'failed' || components === 'failed',
     planFields: typeof planGot === 'string' ? null : planGot,
+    history: typeof historyGot === 'string' ? null : historyGot,
+    historyFailed: historyGot === 'failed',
     html: renderMarkdown(ticket.body),
     signedIn: !!locals.user
   };

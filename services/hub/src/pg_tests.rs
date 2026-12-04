@@ -311,6 +311,7 @@ async fn fields_full_set_noop_errors_rollback_and_retired() {
         &tx::Actor {
             id: "test:human".into(),
             kind: "human".into(),
+            meta: None,
         },
     )
     .await
@@ -420,6 +421,7 @@ async fn race(
         &tx::Actor {
             id: "test:agent".into(),
             kind: "agent".into(),
+            meta: None,
         },
     )
     .await
@@ -1110,6 +1112,7 @@ async fn opposite_scope_writes_do_not_deadlock() {
     let agent = tx::Actor {
         id: "test:agent".into(),
         kind: "agent".into(),
+        meta: None,
     };
     async fn set_done(t: &mut sqlx::Transaction<'static, sqlx::Postgres>, code: &str) {
         sqlx::query("update tickets set status = 'done' where code = $1")
@@ -2249,6 +2252,253 @@ async fn logins_own_mailbox_keys() {
     assert_eq!(logins, json!([]));
 }
 
+/// A write with an `x-hub-actor-meta` header, as the account `user:<user>` of `kind` when given.
+async fn with_meta(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    kind: Option<&str>,
+    user: &str,
+    meta: &str,
+    body: Value,
+) -> (StatusCode, Value) {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json")
+        .header(tx::ACTOR_META_HEADER, meta);
+    if let Some(kind) = kind {
+        req = req
+            .header(tx::ACTOR_KIND_HEADER, kind)
+            .header(tx::ACTOR_HEADER, format!("user:{user}"));
+    }
+    let res = app
+        .clone()
+        .oneshot(req.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// The meta column comes with 1001_actor_meta.sql, a baseline migration: a database of the chain has none.
+fn has_meta() -> bool {
+    migrations::Source::from_env().unwrap() == migrations::Source::Baseline
+}
+
+/// The meta of the journal rows of a ticket, oldest first.
+async fn journal_meta(db: &PgPool, code: &str) -> Vec<(String, Option<String>)> {
+    sqlx::query_as(
+        "select c.field, c.meta::text from ticket_change c join tickets t on t.seq = c.ticket_seq \
+         where t.code = $1 order by c.id",
+    )
+    .bind(code)
+    .fetch_all(db)
+    .await
+    .unwrap()
+}
+
+/// Write provenance (tx.rs, 1001_actor_meta.sql): the meta of hub-web lands in the journal and the estimate version
+/// with the owner the hub looks up; a claimed owner is dropped; the history route returns the rows newest first.
+#[tokio::test]
+#[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
+async fn actor_meta_lands_in_the_journal_with_the_owner() {
+    if !has_meta() {
+        return;
+    }
+    let db = db().await;
+    let app = app(db.clone(), callers::Callers::default());
+    let pid = std::process::id();
+    let (h, u) = (format!("pm{pid}"), format!("um{pid}"));
+    new_person(&app, &h).await;
+    let r = bind(&app, &u, "human", true, &h).await;
+    assert_eq!(r.0, StatusCode::CREATED, "{}", r.1);
+
+    let meta =
+        r#"{"client":"c1","claim":{"why":"split the work","model":"m"},"owner":"someone-else"}"#;
+    let (status, t) = with_meta(
+        &app,
+        "POST",
+        "/api/tickets",
+        Some("agent"),
+        &u,
+        meta,
+        json!({"project": "widgets", "summary": "pg meta"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{t}");
+    let code = t["code"].as_str().unwrap().to_owned();
+    let want =
+        json!({"client": "c1", "claim": {"why": "split the work", "model": "m"}, "owner": h});
+    let rows = journal_meta(&db, &code).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, "created");
+    let got: Value = serde_json::from_str(rows[0].1.as_deref().unwrap()).unwrap();
+    assert_eq!(got, want);
+
+    let (status, e) = with_meta(
+        &app,
+        "PUT",
+        &format!("/api/tickets/{code}/estimate"),
+        Some("agent"),
+        &u,
+        r#"{"client":"c1","claim":{"why":"sized"}}"#,
+        json!({"effort_sp": 3}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{e}");
+    // A human form without meta still gets the owner; a write without an actor header gets no meta.
+    let (status, _) = as_user(
+        &app,
+        "PATCH",
+        &format!("/api/tickets/{code}"),
+        "human",
+        &u,
+        false,
+        json!({"status": "doing"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, history) = call(
+        &app,
+        "GET",
+        &format!("/api/tickets/{code}/history"),
+        "human",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    let fields: Vec<&str> = history
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["field"].as_str().unwrap())
+        .collect();
+    assert_eq!(fields, vec!["status", "estimate", "created"]);
+    let h0 = &history[0];
+    assert_eq!(
+        (
+            &h0["old"],
+            &h0["new"],
+            &h0["actor"],
+            &h0["actor_kind"],
+            &h0["meta"]
+        ),
+        (
+            &json!("open"),
+            &json!("doing"),
+            &json!(format!("user:{u}")),
+            &json!("human"),
+            &json!({"owner": h})
+        )
+    );
+    assert_eq!(history[1]["new"]["effort_sp"], json!(3));
+    assert_eq!(
+        history[1]["meta"],
+        json!({"client": "c1", "claim": {"why": "sized"}, "owner": h})
+    );
+    assert_eq!(history[2]["meta"], want);
+    assert!(history[2]["at"].is_string());
+
+    let (status, _) = call(
+        &app,
+        "GET",
+        "/api/tickets/zzzzzzzz/history",
+        "human",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// An agent whose sign-in is bound to no person still writes, flagged `owner_unbound` (observation before enforcement);
+/// a bad meta header is 400 before the database.
+#[tokio::test]
+#[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
+async fn unbound_agent_is_flagged_owner_unbound() {
+    if !has_meta() {
+        return;
+    }
+    let db = db().await;
+    let app = app(db.clone(), callers::Callers::default());
+    let u = format!("un{}", std::process::id());
+    let (status, t) = with_meta(
+        &app,
+        "POST",
+        "/api/tickets",
+        Some("agent"),
+        &u,
+        r#"{"client":"c2","owner_unbound":false}"#,
+        json!({"project": "widgets", "summary": "pg unbound"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{t}");
+    let rows = journal_meta(&db, t["code"].as_str().unwrap()).await;
+    let got: Value = serde_json::from_str(rows[0].1.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        got,
+        json!({"client": "c2", "owner": null, "owner_unbound": true})
+    );
+    for bad in [
+        "[1]",
+        "not json",
+        &format!(r#"{{"why":"{}"}}"#, "x".repeat(4100)),
+    ] {
+        let (status, _) = with_meta(
+            &app,
+            "POST",
+            "/api/tickets",
+            Some("agent"),
+            &u,
+            bad,
+            json!({"project": "widgets", "summary": "pg bad meta"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+}
+
+/// Only the caller that may claim a human or an agent may send meta: from any other caller it is 403.
+#[tokio::test]
+#[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
+async fn actor_meta_from_an_untrusted_caller_is_403() {
+    let db = db().await;
+    let secret = "i".repeat(40);
+    let app = app(
+        db.clone(),
+        callers::Callers::from_set(
+            callers::CallerSet::new([("hub-ingest", &secret), ("hub-web", &"w".repeat(40))])
+                .unwrap(),
+        ),
+    );
+    for kind in [None, Some("agent")] {
+        let mut req = Request::post("/api/tickets")
+            .header("content-type", "application/json")
+            .header(crate::callers::CALLER_HEADER, "hub-ingest")
+            .header("authorization", format!("Bearer {secret}"))
+            .header(tx::ACTOR_META_HEADER, r#"{"client":"c3"}"#);
+        if let Some(kind) = kind {
+            req = req
+                .header(tx::ACTOR_KIND_HEADER, kind)
+                .header(tx::ACTOR_HEADER, "user:x");
+        }
+        let body = json!({"project": "widgets", "summary": "pg untrusted meta"});
+        let res = app
+            .clone()
+            .oneshot(req.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{kind:?}");
+    }
+}
+
 /// Tests that replay the migration chain itself (pg_tests_chain.rs, cfg `chain_tests` from build.rs): they exist only where the
 /// chain and its history do.
 #[cfg(chain_tests)]
@@ -2379,13 +2629,15 @@ mod adopt_tests {
             (1000, "baseline", true, &*base.checksum)
         );
         assert_eq!(rows.len(), j.len() + 1);
-        // After adopt the baseline migrator has nothing to do, and the service check passes.
+        // After adopt the baseline migrator runs only the versions after 1000, and the service check passes.
         adopt::refuse_unadopted(&s.db).await.unwrap();
         migrations::baseline().run(&s.db).await.unwrap();
         migrations::verify(&s.db, &migrations::baseline())
             .await
             .unwrap();
-        assert_eq!(s.journal().await, rows);
+        let rows = s.journal().await;
+        assert_eq!(rows.len(), j.len() + migrations::baseline().iter().count());
+        assert!(rows.iter().all(|r| r.2), "{rows:?}");
 
         assert_eq!(s.adopt(&j).await.unwrap(), Outcome::AlreadyAdopted);
         assert_eq!(s.journal().await, rows);
@@ -2493,9 +2745,18 @@ mod adopt_tests {
         let rows = s.journal().await;
         assert_eq!(
             rows.iter().map(|r| (r.0, r.2)).collect::<Vec<_>>(),
-            vec![(1000, true)]
+            migrations::baseline()
+                .iter()
+                .map(|m| (m.version, true))
+                .collect::<Vec<_>>()
         );
-        assert_eq!(s.catalog_diff().await, Vec::<String>::new());
+        // The embedded catalog is that of 1000 alone (tools/test-pg-schema.sh); 1001_actor_meta.sql only adds.
+        let diff = s.catalog_diff().await;
+        assert!(
+            diff.iter()
+                .all(|l| l.starts_with("+ ") && l.contains("meta")),
+            "{diff:?}"
+        );
         assert_eq!(s.adopt(&expected()).await.unwrap(), Outcome::AlreadyAdopted);
         assert_eq!(s.journal().await, rows);
         s.drop().await;
