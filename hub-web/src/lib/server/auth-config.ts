@@ -1,6 +1,7 @@
 // Better Auth configuration without SvelteKit imports: read both by the server (auth.ts) and by the `auth generate` CLI,
 // which produces the table SQL (services/hub/migrations/0007_auth.sql). When the config changes, regenerate the SQL.
 import { betterAuth, type BetterAuthOptions } from 'better-auth';
+import { APIError, createAuthMiddleware } from 'better-auth/api';
 import { jwt } from 'better-auth/plugins';
 import { mcp } from '@better-auth/mcp';
 import { Pool } from 'pg';
@@ -45,6 +46,15 @@ export function authOptions(s: AuthSettings) {
     emailAndPassword: { enabled: false },
     session: { expiresIn: 60 * 60 * 24 * 30, updateAge: 60 * 60 * 24, cookieCache: { enabled: true, maxAge: 300 } },
     telemetry: { enabled: false },
+    // Sign-in only through the provider redirect. Better Auth also accepts an ID token posted by the client, which would
+    // turn a captured token into a 30-day, fresh session without an interactive sign-in.
+    hooks: {
+      before: createAuthMiddleware(async (ctx) => {
+        if ((ctx.path === '/sign-in/social' || ctx.path === '/link-social') && ctx.body?.idToken) {
+          throw new APIError('BAD_REQUEST', { message: 'ID token sign-in is not supported' });
+        }
+      })
+    },
     // Hub migrations own the schema (0007_auth.sql). The runtime check remembers a mismatch forever:
     // a pod started before the migration would stay broken. `auth generate` checks the match on upgrade.
     // The Better Auth rate limit uses the client IP. Entrances in front of the hub (cloudflared, the

@@ -6,6 +6,24 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+### Added
+
+- OIDC sign-in can be pinned to one Microsoft Entra user: `AUTH_OIDC_ENTRA_TENANT_ID`, `AUTH_OIDC_ENTRA_USER_ID` and
+  `AUTH_OIDC_ENTRA_USER_EMAIL`. The verified ID token's `tid` and `oid` must match, and the configured email becomes
+  that user's hub identity. The issuer must be the tenant-specific v2.0 issuer.
+
+### Changed
+
+- With OIDC configured, an anonymous browser navigation to a protected page is redirected to `/login/fresh` and
+  returns to the requested path after sign-in. API and other non-document requests without a session or entrance
+  identity still get 401.
+
+### Security
+
+- Better Auth no longer accepts an ID token posted by the client to `/api/auth/sign-in/social` or
+  `/api/auth/link-social`; OIDC sign-in only goes through the provider redirect. A captured ID token could otherwise
+  be exchanged for a 30-day, fresh session.
+
 ## [0.2.0] - 2026-12-04
 
 ### Added
