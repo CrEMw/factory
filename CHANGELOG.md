@@ -20,6 +20,7 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 - `graph.import_links` resolves a link end that is not a hub code by `tickets.legacy_id`, so `links/*.jsonl` can name
   seeded tickets by their external key. An end that is the hub code of one ticket and the `legacy_id` of another is
   skipped with reason `ambiguous_src` or `ambiguous_dst`.
+- Seed links accept `relates_to` and `duplicates` besides `blocks` and `part_of`.
 
 ## [0.2.0] - 2026-12-04
 

@@ -18,7 +18,8 @@ AppHost run seeds from it, and a new install can start from it.
   change in the hub. Actor `seed:tickets`;
 - `links/*.jsonl`: ticket links in ascending file name order, `graph.import_links`. An end (`src`, `dst`) is a hub
   code or the `legacy_id` of a seeded ticket. An end that is the code of one ticket and the `legacy_id` of another
-  (an issue number such as `12`) is skipped with reason `ambiguous_src` or `ambiguous_dst`.
+  (an issue number such as `12`) is skipped with reason `ambiguous_src` or `ambiguous_dst`. `rel` is `blocks`,
+  `part_of`, `relates_to` or `duplicates`.
 
 The import only adds and updates: a row removed from a file stays in the database. Without the directory, or with
 no seed file in it, hub starts without seeds; with `HUB_SEED_REQUIRED=true` it does not start.

@@ -65,8 +65,8 @@ pub fn parse_links(text: &str) -> anyhow::Result<Vec<SeedLink>> {
             i + 1
         );
         anyhow::ensure!(
-            matches!(l.rel.as_str(), "blocks" | "part_of"),
-            "seed links line {}: rel is blocks or part_of",
+            matches!(l.rel.as_str(), "blocks" | "part_of" | "relates_to" | "duplicates"),
+            "seed links line {}: rel is blocks, part_of, relates_to or duplicates",
             i + 1
         );
         out.push(l);
@@ -599,6 +599,7 @@ mod tests {
         assert!(parse_links("# c\n\n{\"src\":\"a\",\"rel\":\"blocks\",\"dst\":\"b\"}\n").is_ok());
         // An uppercase end is an external key (tickets.legacy_id), a space is neither a key nor a code.
         assert!(parse_links(r#"{"src":"ACME-1","rel":"blocks","dst":"b"}"#).is_ok());
+        assert!(parse_links(r#"{"src":"ACME-1","rel":"relates_to","dst":"ACME-2"}"#).is_ok());
         for bad in [
             r#"{"src":"a b","rel":"blocks","dst":"b"}"#,
             r#"{"src":"a","rel":"blocks","dst":"a"}"#,
