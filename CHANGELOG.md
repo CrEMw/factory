@@ -6,6 +6,8 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-04
+
 ### Added
 
 - Two-way tracker sync with Jira Cloud, off unless the seed directory has `tracker.toml` (docs/configuration.md,
