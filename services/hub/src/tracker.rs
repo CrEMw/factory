@@ -198,6 +198,25 @@ impl std::fmt::Display for RateLimited {
 
 impl std::error::Error for RateLimited {}
 
+/// code, project, summary, status, body, legacy_id and the journal fields of a pending push.
+type PushRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Vec<String>,
+);
+/// seq, summary, status, imported_updated_at and whether a push is pending.
+type PullRow = (
+    i64,
+    String,
+    String,
+    Option<chrono::DateTime<chrono::Utc>>,
+    bool,
+);
+
 pub struct Tracker {
     cfg: Config,
     account: String,
@@ -402,7 +421,7 @@ impl Tracker {
     // Hub to Jira
 
     async fn push(&self, db: &PgPool, seq: i64) -> anyhow::Result<()> {
-        let row: Option<(String, String, String, String, String, Option<String>, Vec<String>)> =
+        let row: Option<PushRow> =
             sqlx::query_as(
                 "select t.code, t.project, t.summary, t.status, t.body, t.legacy_id, d.fields \
                  from tickets t join sync.dirty d on d.ticket_seq = t.seq and d.account = public.instance_account() \
@@ -696,13 +715,7 @@ impl Tracker {
             )
             .await?;
         let mut tx = begin(db, "jira", "service:jira").await?;
-        let row: Option<(
-            i64,
-            String,
-            String,
-            Option<chrono::DateTime<chrono::Utc>>,
-            bool,
-        )> = sqlx::query_as(
+        let row: Option<PullRow> = sqlx::query_as(
             "select t.seq, t.summary, t.status, t.imported_updated_at, \
                    exists (select 1 from sync.dirty d where d.account = public.instance_account() \
                            and d.ticket_seq = t.seq and d.marked > d.done) \
@@ -1099,7 +1112,7 @@ fn verify_fit(
     if !aud_ok || c["app"]["id"] != app_id {
         return Err("wrong audience");
     }
-    if !c["exp"].as_i64().is_some_and(|exp| now < exp) {
+    if c["exp"].as_i64().is_none_or(|exp| now >= exp) {
         return Err("expired");
     }
     if c["nbf"].as_i64().is_some_and(|nbf| now + 60 < nbf) {
