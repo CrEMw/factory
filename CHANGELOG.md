@@ -8,12 +8,22 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ### Added
 
+- Ticket seed keyed by an external key. `tickets/*.jsonl` in `HUB_SEED_DIR` (and so in `hub.seed.files`) lists
+  tickets of an outside tracker by `legacy_id`; the new baseline migration `1002_import_tickets.sql` adds
+  `graph.import_tickets`, which creates a ticket for a new key (the hub assigns the code), updates only the fields
+  that differ for a known key, never deletes, sets `imported_updated_at` and reports created, updated, unchanged and
+  errors. A repeated import writes no journal row. The seed owns the fields a row carries: a hub edit to one of them is
+  set back on the next start. Rows the database refuses count in the metric `hub.seed.tickets.errors`.
 - OIDC sign-in can be pinned to one Microsoft Entra user: `AUTH_OIDC_ENTRA_TENANT_ID`, `AUTH_OIDC_ENTRA_USER_ID` and
   `AUTH_OIDC_ENTRA_USER_EMAIL`. The verified ID token's `tid` and `oid` must match, and the configured email becomes
   that user's hub identity. The issuer must be the tenant-specific v2.0 issuer.
 
 ### Changed
 
+- `graph.import_links` resolves a link end that is not a hub code by `tickets.legacy_id`, so `links/*.jsonl` can name
+  seeded tickets by their external key. An end that is the hub code of one ticket and the `legacy_id` of another is
+  skipped with reason `ambiguous_src` or `ambiguous_dst`.
+- Seed links accept `relates_to` and `duplicates` besides `blocks` and `part_of`.
 - With OIDC configured, an anonymous browser navigation to a protected page is redirected to `/login/fresh` and
   returns to the requested path after sign-in. API and other non-document requests without a session or entrance
   identity still get 401.

@@ -14,7 +14,8 @@
 //! ascending name order into one import named `links` (actor `seed:links`, as with the former embedded file) and calls
 //! `graph.import_links` at startup after the Roadmap snapshot and the people and component seeds. A cycle in the file or a database error does not
 //! fail the start: the database rolls back the whole import, hub writes a report to the log at ERROR level and to the
-//! `hub.seed.links.*` metrics, the file is fixed by a PR.
+//! `hub.seed.links.*` metrics, the file is fixed by a PR. A link end is a hub code or the external key of a seeded ticket
+//! (`tickets.legacy_id`, ticket_seed.rs).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
@@ -48,7 +49,7 @@ pub struct SeedLink {
     pub source: Option<String>,
 }
 
-/// Seed JSONL parsing: lines with `#` and empty lines are skipped; ticket codes are lowercase, rel only blocks and part_of.
+/// Seed JSONL parsing: lines with `#` and empty lines are skipped; ends are ticket codes or external keys, rel is blocks, part_of, relates_to or duplicates.
 pub fn parse_links(text: &str) -> anyhow::Result<Vec<SeedLink>> {
     let mut out = Vec::new();
     for (i, line) in text.lines().enumerate() {
@@ -59,13 +60,16 @@ pub fn parse_links(text: &str) -> anyhow::Result<Vec<SeedLink>> {
         let l: SeedLink =
             serde_json::from_str(line).with_context(|| format!("seed links line {}", i + 1))?;
         anyhow::ensure!(
-            valid_code(&l.src) && valid_code(&l.dst) && l.src != l.dst,
-            "seed links line {}: src and dst are two different lowercase ticket codes",
+            valid_key(&l.src) && valid_key(&l.dst) && l.src != l.dst,
+            "seed links line {}: src and dst are two different ticket codes or external keys",
             i + 1
         );
         anyhow::ensure!(
-            matches!(l.rel.as_str(), "blocks" | "part_of"),
-            "seed links line {}: rel is blocks or part_of",
+            matches!(
+                l.rel.as_str(),
+                "blocks" | "part_of" | "relates_to" | "duplicates"
+            ),
+            "seed links line {}: rel is blocks, part_of, relates_to or duplicates",
             i + 1
         );
         out.push(l);
@@ -78,6 +82,12 @@ pub(crate) fn valid_code(c: &str) -> bool {
     (1..=20).contains(&c.len())
         && c.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
+/// A link end in a seed: a hub code or a ticket's external key (`tickets.legacy_id`, ticket_seed.rs), 1..200 bytes
+/// without spaces or control characters. An end that is the code of one ticket and the key of another is skipped as ambiguous.
+pub(crate) fn valid_key(c: &str) -> bool {
+    (1..=200).contains(&c.len()) && !c.chars().any(|ch| ch.is_whitespace() || ch.is_control())
 }
 
 /// Rows of all link files in sequence; a parse error names the file.
@@ -560,7 +570,7 @@ mod tests {
             // In every row source names the ticket whose text holds the link: "<code>:body" or ":summary".
             assert!(links.iter().all(|l| l.source.as_deref().is_some_and(|s| {
                 s.split_once(':')
-                    .is_some_and(|(c, f)| valid_code(c) && matches!(f, "body" | "summary"))
+                    .is_some_and(|(c, f)| valid_key(c) && matches!(f, "body" | "summary"))
             })));
             // A ticket has one part_of (index edge_single).
             let parents: Vec<&str> = links
@@ -590,8 +600,11 @@ mod tests {
     #[test]
     fn bad_seed_lines_fail() {
         assert!(parse_links("# c\n\n{\"src\":\"a\",\"rel\":\"blocks\",\"dst\":\"b\"}\n").is_ok());
+        // An uppercase end is an external key (tickets.legacy_id), a space is neither a key nor a code.
+        assert!(parse_links(r#"{"src":"ACME-1","rel":"blocks","dst":"b"}"#).is_ok());
+        assert!(parse_links(r#"{"src":"ACME-1","rel":"relates_to","dst":"ACME-2"}"#).is_ok());
         for bad in [
-            r#"{"src":"A","rel":"blocks","dst":"b"}"#,
+            r#"{"src":"a b","rel":"blocks","dst":"b"}"#,
             r#"{"src":"a","rel":"blocks","dst":"a"}"#,
             r#"{"src":"a","rel":"relates","dst":"b"}"#,
             "not json",

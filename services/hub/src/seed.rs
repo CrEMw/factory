@@ -1,5 +1,5 @@
 //! Hub seeds from a directory (step 2.6 of the factory plan): `people.toml`, `components.toml`, `scopes.toml`,
-//! `repositories.toml` and `links/*.jsonl` (by file name) are read at startup from `HUB_SEED_DIR` instead of being embedded in the binary.
+//! `repositories.toml`, `tickets/*.jsonl` and `links/*.jsonl` (by file name) are read at startup from `HUB_SEED_DIR` instead of being embedded in the binary.
 //! That way an installation carries its data next to the image, not inside it.
 //!
 //! No directory (the variable is unset or the path does not exist) or not a single seed file in it: with `HUB_SEED_REQUIRED=true`
@@ -22,6 +22,8 @@ pub struct Seeds {
     pub components: Option<String>,
     pub scopes: Option<String>,
     pub repositories: Option<String>,
+    /// `tickets/*.jsonl`: file name and text, in ascending name order.
+    pub tickets: Vec<(String, String)>,
     /// `links/*.jsonl`: file name and text, in ascending name order.
     pub links: Vec<(String, String)>,
 }
@@ -66,34 +68,13 @@ impl Seeds {
     /// Reading an existing directory.
     pub fn read(dir: &Path) -> anyhow::Result<Self> {
         let file = |name: &str| optional(&dir.join(name));
-        let mut links = Vec::new();
-        let links_dir = dir.join("links");
-        if links_dir.is_dir() {
-            for entry in std::fs::read_dir(&links_dir)
-                .with_context(|| format!("read {}", links_dir.display()))?
-            {
-                let path = entry
-                    .with_context(|| format!("read {}", links_dir.display()))?
-                    .path();
-                if path.is_file() && path.extension().is_some_and(|e| e == "jsonl") {
-                    let name = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .with_context(|| format!("{}: name is not UTF-8", path.display()))?
-                        .to_owned();
-                    let text = std::fs::read_to_string(&path)
-                        .with_context(|| format!("read {}", path.display()))?;
-                    links.push((name, text));
-                }
-            }
-        }
-        links.sort();
         Ok(Self {
             people: file("people.toml")?,
             components: file("components.toml")?,
             scopes: file("scopes.toml")?,
             repositories: file("repositories.toml")?,
-            links,
+            tickets: jsonl(&dir.join("tickets"))?,
+            links: jsonl(&dir.join("links"))?,
         })
     }
 
@@ -108,9 +89,35 @@ impl Seeds {
         .into_iter()
         .filter(|(_, t)| t.is_some())
         .map(|(n, _)| n.to_owned())
+        .chain(self.tickets.iter().map(|(n, _)| format!("tickets/{n}")))
         .chain(self.links.iter().map(|(n, _)| format!("links/{n}")))
         .collect()
     }
+}
+
+/// The `*.jsonl` files of a subdirectory: name and text in ascending name order; no subdirectory: none.
+fn jsonl(dir: &Path) -> anyhow::Result<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    if !dir.is_dir() {
+        return Ok(out);
+    }
+    for entry in std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
+        let path = entry
+            .with_context(|| format!("read {}", dir.display()))?
+            .path();
+        if path.is_file() && path.extension().is_some_and(|e| e == "jsonl") {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .with_context(|| format!("{}: name is not UTF-8", path.display()))?
+                .to_owned();
+            let text = std::fs::read_to_string(&path)
+                .with_context(|| format!("read {}", path.display()))?;
+            out.push((name, text));
+        }
+    }
+    out.sort();
+    Ok(out)
 }
 
 /// File text; `None` if there is no file. Any other read error fails the start.
@@ -189,6 +196,8 @@ mod tests {
         std::fs::write(tmp.0.join("links/b.jsonl"), "b").unwrap();
         std::fs::write(tmp.0.join("links/a.jsonl"), "a").unwrap();
         std::fs::write(tmp.0.join("links/notes.txt"), "x").unwrap();
+        std::fs::create_dir(tmp.0.join("tickets")).unwrap();
+        std::fs::write(tmp.0.join("tickets/t.jsonl"), "t").unwrap();
         let s = Seeds::load(Some(&tmp.0), true).unwrap();
         assert_eq!(s.people.as_deref(), Some("[[person]]\n"));
         assert_eq!(s.components, None);
@@ -199,7 +208,16 @@ mod tests {
                 ("b.jsonl".into(), "b".into())
             ]
         );
-        assert_eq!(s.files(), ["people.toml", "links/a.jsonl", "links/b.jsonl"]);
+        assert_eq!(s.tickets, [("t.jsonl".into(), "t".into())]);
+        assert_eq!(
+            s.files(),
+            [
+                "people.toml",
+                "tickets/t.jsonl",
+                "links/a.jsonl",
+                "links/b.jsonl"
+            ]
+        );
     }
 
     #[test]
@@ -210,11 +228,18 @@ mod tests {
         assert!(Seeds::read(&tmp.0).is_err());
     }
 
+    // The ticket seed is optional for an install (tickets usually come from the hub itself); the example has one.
     #[test]
     fn tree_seed_dirs_have_every_file() {
         for dir in tree_dirs() {
             let s = Seeds::read(&dir).unwrap();
-            assert_eq!(s.files().len(), 5, "{}: {:?}", dir.display(), s.files());
+            let n = s
+                .files()
+                .iter()
+                .filter(|f| !f.starts_with("tickets/"))
+                .count();
+            assert_eq!(n, 5, "{}: {:?}", dir.display(), s.files());
         }
+        assert!(!Seeds::read(&example_dir()).unwrap().tickets.is_empty());
     }
 }
