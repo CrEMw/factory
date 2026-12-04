@@ -4,7 +4,7 @@ import { mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { actorHeaders, formActor, FRESH_MS, isFresh } from '#lib/server/hub';
 import { setLocale, t } from '#lib/i18n/index';
-import { bindLogin, fingerprint, listLogins, myHandle, reloginHref, retireLogin, reviewKey, safeNext } from '#lib/server/logins';
+import { bindLogin, fingerprint, listLogins, myHandle, reloginHref, retireLogin, reviewKey, safeNext, unauthenticatedResponse } from '#lib/server/logins';
 import { personFor } from '#lib/plan/person';
 import type { Person } from '#lib/server/hub';
 
@@ -122,6 +122,35 @@ test('re-sign-in: only a hub path; key fingerprint is 12 chars', () => {
   assert.equal(reloginHref('/agents'), '/login/fresh?next=%2Fagents');
   assert.equal(fingerprint('sha256:' + '0123456789ab'.padEnd(64, 'f')), '0123456789ab');
   assert.equal(fingerprint('user:u1'), null);
+});
+
+test('only an OIDC browser document GET redirects to login with a local return path', () => {
+  const url = new URL('https://hub.example/people?filter=active');
+  const browser = { accept: 'text/html,application/xhtml+xml,*/*;q=0.8', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document' };
+  const request = (headers: Record<string, string>, method = 'GET') => new Request(url, { method, headers });
+  const response = unauthenticatedResponse(request(browser), url, true);
+  assert.equal(response.status, 303);
+  assert.equal(response.headers.get('location'), '/login/fresh?next=%2Fpeople%3Ffilter%3Dactive');
+
+  const protocolRelativePath = new URL('https://hub.example//outside.example');
+  assert.equal(
+    unauthenticatedResponse(request(browser), protocolRelativePath, true).headers.get('location'),
+    '/login/fresh?next=%2F'
+  );
+  for (const [req, oidcEnabled] of [
+    [request(browser), false],
+    [request(browser, 'POST'), true],
+    [request(browser, 'HEAD'), true],
+    [request({ accept: 'text/html' }), true],
+    [request({ ...browser, accept: 'application/json' }), true],
+    [request({ ...browser, accept: 'text/html;q=0.0' }), true],
+    [request({ ...browser, 'sec-fetch-mode': 'cors' }), true],
+    [request({ ...browser, 'sec-fetch-dest': 'iframe' }), true]
+  ] as const) {
+    const denied = unauthenticatedResponse(req, url, oidcEnabled);
+    assert.equal(denied.status, 401);
+    assert.equal(denied.headers.get('location'), null);
+  }
 });
 
 test('Next: the person from the sign-in link first, otherwise by email', () => {

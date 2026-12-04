@@ -19,6 +19,21 @@ export function reloginHref(next: string): string {
   return `/login/fresh?next=${encodeURIComponent(safeNext(next))}`;
 }
 
+/** An anonymous top-level browser GET can show the OIDC sign-in page. API and fetch requests still get 401. */
+export function unauthenticatedResponse(request: Request, url: URL, oidcEnabled: boolean): Response {
+  const headers = request.headers;
+  if (oidcEnabled && request.method === 'GET' && headers.get('sec-fetch-mode') === 'navigate' && headers.get('sec-fetch-dest') === 'document') {
+    const acceptsHtml = headers.get('accept')?.split(',').some((entry) => {
+      const [type, ...parameters] = entry.toLowerCase().split(';');
+      return type.trim() === 'text/html' && !parameters.some((p) => /^q\s*=\s*0(?:\.0*)?$/.test(p.trim()));
+    });
+    if (acceptsHtml) {
+      return new Response(null, { status: 303, headers: { location: reloginHref(url.pathname + url.search), 'cache-control': 'no-store' } });
+    }
+  }
+  return new Response('Sign-in required', { status: 401 });
+}
+
 /** curl key fingerprint: the first 12 chars of sha256; the agent script prints it locally too. */
 export function fingerprint(id: string): string | null {
   return /^sha256:[0-9a-f]{64}$/.test(id) ? id.slice(7, 19) : null;

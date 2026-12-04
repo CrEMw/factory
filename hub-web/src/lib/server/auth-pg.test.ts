@@ -7,13 +7,16 @@ import type { AddressInfo } from 'node:net';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { betterAuth } from 'better-auth';
-import { exportJWK, generateKeyPair } from 'jose';
+import { memoryAdapter } from 'better-auth/adapters/memory';
+import { exportJWK, generateKeyPair, SignJWT, type JWTPayload } from 'jose';
 import pg from 'pg';
 import { authOptions } from '#lib/server/auth-config';
 
-/** Fake OIDC provider: only discovery and keys, the test does not reach the code exchange. */
+/** Fake OIDC provider with real signed ID tokens for discovery and callback tests. */
 async function fakeIdp() {
-  const jwk = { ...(await exportJWK((await generateKeyPair('RS256')).publicKey)), kid: 'k1', alg: 'RS256' };
+  const { publicKey, privateKey } = await generateKeyPair('RS256');
+  const jwk = { ...(await exportJWK(publicKey)), kid: 'k1', alg: 'RS256' };
+  let tokenReply: Record<string, string> | undefined;
   const server = createServer((req, res) => {
     const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     const body =
@@ -28,16 +31,110 @@ async function fakeIdp() {
           }
         : req.url === '/jwks'
           ? { keys: [jwk] }
-          : null;
+          : req.url === '/token' ? tokenReply : null;
     res.writeHead(body ? 200 : 404, { 'content-type': 'application/json' }).end(body ? JSON.stringify(body) : '');
   });
   await new Promise<void>((ok) => server.listen(0, '127.0.0.1', ok));
-  return { issuer: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, close: () => server.close() };
+  const issuer = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  return {
+    issuer,
+    close: () => server.close(),
+    lastIdToken: () => tokenReply!.id_token,
+    async issue(claims: JWTPayload, nonce: string, signed = true) {
+      const idToken = await new SignJWT({ ...claims, nonce })
+        .setProtectedHeader({ alg: 'RS256', kid: 'k1' })
+        .setIssuer(issuer).setAudience('hub-test').setSubject('pairwise-subject').setIssuedAt().setExpirationTime('5m')
+        .sign(signed ? privateKey : (await generateKeyPair('RS256')).privateKey);
+      tokenReply = { token_type: 'Bearer', access_token: 'fixture-access-token', id_token: idToken };
+    }
+  };
 }
 
 const uri = process.env.HUB_TEST_AUTH_DB_URI;
 const BASE = 'http://localhost:8001';
 const EMAIL = `dev15k-${process.pid}@test`;
+
+test('pinned Entra callback links the allowed identity to the existing hub user even if its token email is different', async () => {
+  const idp = await fakeIdp();
+  const tenantId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const userId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const email = 'alice@example.org';
+  const date = new Date();
+  const tables = {
+    user: [{ id: 'existing-edge-user', email, emailVerified: true, name: 'Alice', createdAt: date, updatedAt: date }],
+    account: [] as { userId: string; accountId: string }[],
+    session: [],
+    verification: [],
+    oauthResource: []
+  };
+  const opts = authOptions({
+    baseURL: BASE,
+    secret: 'test-only-not-a-secret-0000000000000000000000000',
+    databaseUrl: 'postgresql://unused@localhost/unused',
+    identity: {
+      extraOrigins: [],
+      oidc: {
+        issuer: idp.issuer, clientId: 'hub-test', clientSecret: 's', scopes: ['openid', 'profile'], name: 'Test IdP',
+        entraUser: { tenantId, userId, email }
+      }
+    }
+  });
+  const auth = betterAuth({ ...opts, database: memoryAdapter(tables) });
+  async function callback(claims: JWTPayload, signed = true) {
+    const start = await auth.handler(new Request(`${BASE}/api/auth/sign-in/social`, {
+      method: 'POST',
+      headers: { origin: BASE, 'content-type': 'application/json' },
+      body: JSON.stringify({ provider: 'oidc', callbackURL: '/people', disableRedirect: true })
+    }));
+    assert.equal(start.status, 200);
+    const to = new URL((await start.json()).url);
+    const state = to.searchParams.get('state');
+    const nonce = to.searchParams.get('nonce');
+    assert.ok(state && nonce);
+    await idp.issue(claims, nonce, signed);
+    const cookie = start.headers.getSetCookie().map((entry) => entry.split(';')[0]).join('; ');
+    return auth.handler(new Request(`${BASE}/api/auth/callback/oidc?${new URLSearchParams({ state, code: 'fixture-code' })}`, {
+      headers: { cookie }
+    }));
+  }
+  try {
+    const allowed = await callback({ tid: tenantId, oid: userId, email: 'changed@example.org' });
+    assert.equal(new URL(allowed.headers.get('location')!, BASE).pathname, '/people');
+    assert.ok(allowed.headers.getSetCookie().some((cookie) => cookie.includes('session_token=')));
+    assert.equal(tables.user.length, 1);
+    assert.equal(tables.account.length, 1);
+    assert.equal(tables.account[0].userId, 'existing-edge-user');
+    assert.equal(tables.account[0].accountId, 'pairwise-subject');
+
+    for (const [claims, signed] of [
+      [{ tid: tenantId, oid: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', email, email_verified: true }, true],
+      [{ tid: userId, oid: userId, email, email_verified: true }, true],
+      [{ tid: tenantId, email, email_verified: true }, true],
+      [{ tid: tenantId, oid: userId, email, email_verified: true }, false]
+    ] as const) {
+      const denied = await callback(claims, signed);
+      assert.equal(denied.headers.getSetCookie().some((cookie) => cookie.includes('session_token=')), false);
+      assert.ok(new URL(denied.headers.get('location')!, BASE).searchParams.has('error'));
+    }
+    // A client-posted ID token of the allowed user does not sign in: only the redirect does.
+    await idp.issue({ tid: tenantId, oid: userId }, 'client-nonce');
+    for (const path of ['sign-in/social', 'link-social']) {
+      const posted = await auth.handler(new Request(`${BASE}/api/auth/${path}`, {
+        method: 'POST',
+        headers: { origin: BASE, 'content-type': 'application/json' },
+        body: JSON.stringify({ provider: 'oidc', idToken: { token: idp.lastIdToken(), nonce: 'client-nonce' } })
+      }));
+      assert.equal(posted.status, 400);
+      assert.equal(posted.headers.getSetCookie().some((cookie) => cookie.includes('session_token=')), false);
+    }
+    assert.equal(tables.session.length, 1);
+    assert.equal(tables.user.length, 1);
+    assert.equal(tables.account.length, 1);
+  } finally {
+    idp.close();
+    await opts.database.end();
+  }
+});
 
 test('Better Auth as hub_web: the auth schema works, public.tickets is closed', { skip: !uri && 'no HUB_TEST_AUTH_DB_URI' }, async () => {
   const opts = authOptions({

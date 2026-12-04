@@ -124,7 +124,9 @@ echo "ALTER ROLE hub_web LOGIN PASSWORD 'x';" | psql_ >/dev/null
 [ -d hub-web/node_modules ] || (cd hub-web && pnpm install --frozen-lockfile >/dev/null)
 (cd hub-web && HUB_TEST_AUTH_DB_URI="postgres://hub_web:x@127.0.0.1:$port/hub" \
   node --test --test-reporter=tap src/lib/server/auth-pg.test.ts) >"$out2" 2>&1 || { cat "$out2" >&2; exit 1; }
-grep -q '^# pass 1' "$out2" || { echo "FAIL: auth-pg test did not pass" >&2; cat "$out2" >&2; exit 1; }
+grep -qE '^ok [0-9]+ - Better Auth as hub_web: the auth schema works, public\.tickets is closed$' "$out2" || {
+  echo "FAIL: the Better Auth Postgres test did not run" >&2; cat "$out2" >&2; exit 1;
+}
 echo "ok: Better Auth of hub-web works as role hub_web, public.tickets is closed to it"
 
 # 6. Better Auth generator: the README step after a better-auth update. The auth tables from migration 0007 match the
