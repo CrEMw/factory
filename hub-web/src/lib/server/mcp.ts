@@ -96,7 +96,8 @@ export function agentWriter(userId?: string, clientId?: string) {
 // Every write states why it is made and, optionally, who made it; the hub keeps it with the journal row for good.
 export const claim = z
   .object({
-    why: z.string().min(1).max(2000).describe('why this write: the reason or the request behind it, in one or two sentences'),
+    // 1000: two-byte scripts (Cyrillic) must still fit the 4096-byte meta CHECK with the other fields.
+    why: z.string().min(1).max(1000).describe('why this write: the reason or the request behind it, in one or two sentences'),
     model: z.string().max(100).optional().describe('your model id'),
     effort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).optional().describe('your reasoning effort'),
     ultracode: z.boolean().optional().describe('whether ultracode is on'),

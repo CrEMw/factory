@@ -208,10 +208,10 @@ test('mcpServerName: MCP_SERVER_NAME, factory-hub by default', () => {
   assert.equal(mcpServerName({ MCP_SERVER_NAME: 'demo-hub' }), 'demo-hub');
 });
 
-test('claim: why is required, 1 to 2000 characters; the rest is optional and bounded', () => {
+test('claim: why is required, 1 to 1000 characters; the rest is optional and bounded', () => {
   assert.equal(claim.safeParse({ why: 'x' }).success, true);
   assert.equal(claim.safeParse({ why: 'x', model: 'm', effort: 'xhigh', ultracode: true, session: 's' }).success, true);
-  for (const bad of [{}, { why: '' }, { why: 'x'.repeat(2001) }, { why: 'x', effort: 'huge' }, { why: 'x', model: 'm'.repeat(101) }, { why: 'x', session: 's'.repeat(101) }]) {
+  for (const bad of [{}, { why: '' }, { why: 'x'.repeat(1001) }, { why: 'x', effort: 'huge' }, { why: 'x', model: 'm'.repeat(101) }, { why: 'x', session: 's'.repeat(101) }]) {
     assert.equal(claim.safeParse(bad).success, false, JSON.stringify(bad));
   }
 });
