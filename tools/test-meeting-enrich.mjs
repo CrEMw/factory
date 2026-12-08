@@ -52,6 +52,19 @@ test('only an unambiguous set of distinctive ticket title terms can add a mentio
   }], options)).ticket_links, []);
 });
 
+test('links a discussion split across adjacent captions even when no issue key was spoken', async () => {
+  const source = { ...payload, captures: [{ ...payload.captures[0], segments: [
+    { start_ms: 1000, end_ms: 2400, text: 'Migrate to the new gateway.' },
+    { start_ms: 3000, end_ms: 4500, text: 'From the old cluster.' },
+    { start_ms: 8000, end_ms: 9500, text: 'Use the separate cluster for production.' },
+  ] }] };
+  const result = await enrichMeeting(source, [{ legacy_id: 'EX-8', summary: 'Move public production.example.com gateway from the old cluster' }], {
+    embed: async (inputs) => inputs.map(() => [1, 0]), model: 'v1', ticketProject: 'app',
+  });
+  assert.equal(result.ticket_links[0]?.legacy_id, 'EX-8');
+  assert.equal(result.ticket_links[0]?.segment_index, 0);
+});
+
 test('embedding transport restores response order and keeps credentials on the declared host', async () => {
   const embed = createEmbeddingClient({
     endpoint: 'https://acme.openai.azure.com', model: 'vectors', dimensions: 2,

@@ -1,11 +1,13 @@
 import { createHash } from 'node:crypto';
 
-const VERSION = 'meeting-evidence-2';
+const VERSION = 'meeting-evidence-3';
 const hash = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const property = (key, value) => ({ key, value });
 const words = (value) => (value.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).join(' ');
 const common = new Set(['and', 'the', 'for', 'with', 'from', 'move', 'fix', 'verify', 'create', 'update', 'enable']);
-const terms = (value) => new Set(words(value).split(' ').filter((word) => word.length >= 3 && !common.has(word)));
+const stem = (word) => word.length < 6 ? word : word.replace(/(?:ing|er|ed)$/, '').replace(/(.)\1$/, '$1');
+const terms = (value) => new Set(words(value.replace(/\b[a-z0-9][a-z0-9.-]*\.(?:com|net|org|dev|io)\b/gi, ''))
+  .split(' ').filter((word) => word.length >= 3 && !common.has(word)).map(stem));
 const orderedCaptures = (items) => [...items].sort((a, b) =>
   a.source.localeCompare(b.source) || a.external_id.localeCompare(b.external_id));
 
@@ -22,13 +24,15 @@ function uniqueTitles(catalog) {
     if (title.split(' ').length < 3) continue;
     byTitle.set(title, byTitle.has(title) ? null : ticket);
   }
-  return [...byTitle].filter(([, ticket]) => ticket).map(([title, ticket]) => [title, ticket, terms(title)]);
+  return [...byTitle].filter(([, ticket]) => ticket).map(([title, ticket]) => [title, ticket, terms(ticket.summary)]);
 }
 
-function corroboratedTitle(line, titles) {
-  const inLine = terms(line);
+function corroboratedTitle(anchor, nearby, titles) {
+  const inAnchor = terms(anchor);
+  const inLine = terms(nearby);
   const matches = [];
   for (const [, ticket, titleTerms] of titles) {
+    if (![...titleTerms].some((term) => inAnchor.has(term))) continue;
     const shared = [...titleTerms].filter((term) => inLine.has(term)).length;
     const score = shared / titleTerms.size;
     if (shared >= 3 && score >= 0.6) matches.push({ ticket, score });
@@ -58,7 +62,11 @@ export async function enrichMeeting(payload, catalog, { embed, model, dimensions
           evidence.title.add(ticket.legacy_id);
         }
       }
-      const corroboration = !evidence.explicit.size && !evidence.title.size ? corroboratedTitle(line, titles) : null;
+      // One caption is often a clause fragment, so use adjacent captions as context, anchored to this cue.
+      const nearby = capture.segments.filter((cue) => Math.abs(cue.start_ms - segment.start_ms) <= 15000)
+        .map((cue) => cue.text).join(' ');
+      const corroboration = !evidence.explicit.size && !evidence.title.size ?
+        corroboratedTitle(segment.text, nearby, titles) : null;
       if (corroboration) evidence.title.add(corroboration.ticket.legacy_id);
       for (const [kind, keys] of Object.entries(evidence)) {
         for (const key of keys) {
