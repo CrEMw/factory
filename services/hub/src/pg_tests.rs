@@ -3432,6 +3432,38 @@ async fn meeting_import_retries_reconcile_and_respect_readers() {
     assert_eq!(r.1["captures"][0]["properties"], capture_properties);
     assert!(r.1["captures"][0].get("embedding").is_none());
     assert!(r.1["captures"][0].get("segments").is_none());
+    let unrelated_reader = "unrelated-fixture-reader";
+    let adopt_legacy = json!({
+        "title":"Unrelated source", "readers":[unrelated_reader],
+        "binding":{"organizer_id":"another-organizer","online_meeting_id":"another-meeting",
+            "calendar_series_id":"another-calendar"}
+    });
+    let attempt = request(
+        "PUT",
+        series_path.into(),
+        "hub-meetings",
+        String::new(),
+        adopt_legacy,
+    )
+    .await;
+    assert_eq!(
+        attempt.0,
+        StatusCode::CONFLICT,
+        "legacy captions cannot be adopted by a newly bound source"
+    );
+    let denied = request(
+        "GET",
+        format!("{path}?include_transcript=true"),
+        "hub-web",
+        unrelated_reader.into(),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(
+        denied.0,
+        StatusCode::NOT_FOUND,
+        "a rejected first bind cannot change readers"
+    );
     let r = request(
         "GET",
         format!("{path}?include_transcript=true"),
@@ -3796,6 +3828,35 @@ async fn meeting_import_retries_reconcile_and_respect_readers() {
         StatusCode::NOT_FOUND
     );
 
+    let same_binding = service("PUT", bound_url, config.clone()).await;
+    assert_eq!(
+        same_binding,
+        (
+            StatusCode::OK,
+            json!({"series":"bound-fixture","series_revision":1})
+        )
+    );
+    // The previous Hub always upserted series before writing evidence, even for the same metadata.
+    for query in [
+        "update graph.meeting_series set title='Legacy writer',readers=array['fixture-denied'] where series='bound-fixture'",
+        "update graph.meeting_series set title=title,readers=readers where series='bound-fixture'",
+    ] {
+        let error = sqlx::query(query).execute(&db).await.unwrap_err();
+        assert_eq!(
+            error
+                .as_database_error()
+                .and_then(|error| error.code())
+                .as_deref(),
+            Some("55000")
+        );
+    }
+    let r = viewer(occurrence, &reader_id).await;
+    assert_eq!(r.0, StatusCode::OK);
+    assert_eq!(r.1["series_title"], "Canonical series");
+    assert_eq!(
+        viewer(occurrence, "fixture-denied").await.0,
+        StatusCode::NOT_FOUND
+    );
     let mut changed_binding = config;
     changed_binding["binding"]["calendar_series_id"] = json!("different-calendar");
     assert_eq!(

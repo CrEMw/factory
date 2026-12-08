@@ -314,7 +314,7 @@ pub(crate) async fn put_series(
          series_revision=s.series_revision + case when coalesce(excluded.binding,s.binding) is not null and \
            (s.title,s.readers,s.binding) is distinct from (excluded.title,excluded.readers,coalesce(excluded.binding,s.binding)) \
            then 1 else 0 end \
-         where s.binding is null or excluded.binding is null or s.binding = excluded.binding or not exists (\
+         where excluded.binding is null or s.binding = excluded.binding or not exists (\
              select 1 from graph.meeting_occurrence o where o.account = s.account and o.series = s.series) \
          returning series_revision",
     )
@@ -401,8 +401,13 @@ async fn begin_series_write(
 ) -> Result<Transaction<'static, Postgres>, AppError> {
     let mut tx = tx::begin(db, actor).await?;
     // Serialize the desired-state pass with occurrence imports and individual series updates.
-    sqlx::query("select pg_advisory_xact_lock(hashtextextended('graph.meeting_series:' || public.instance_account(), 0))")
-        .execute(&mut *tx).await.context("lock meeting series writes")?;
+    sqlx::query(
+        "select pg_advisory_xact_lock(hashtextextended('graph.meeting_series:' || public.instance_account(), 0)), \
+         set_config('factory.graph_owned_meeting_series', 'on', true)",
+    )
+    .execute(&mut *tx)
+    .await
+    .context("authorize and lock meeting series writes")?;
     Ok(tx)
 }
 

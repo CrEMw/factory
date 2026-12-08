@@ -57,8 +57,12 @@ Series readers control access to occurrences, transcripts and ticket links in th
 revokes access and excludes the series from subsequent import runs. The Hub rejects imports from an earlier series
 revision after a reader or binding change. Source text and derived properties are untrusted data.
 
-An explicit `series` array keeps an upgraded installation on its existing manifest flow for unbound series. To migrate,
-register the binding on each existing series with its same key, then remove `series` from the worker configuration.
+An explicit `series` array keeps an upgraded installation on its existing manifest flow for unbound series. A series
+without imported occurrences can keep its key when registered with a binding. When legacy evidence already exists,
+register the binding under a new key. The original node retains its evidence and access rules. Remove `series` from
+the worker configuration once the graph owns the series you want the worker to sync.
+The database protects graph-owned series during a binary rollback. Resume their imports with a graph-aware Hub and
+worker.
 
 ### Tracker sync
 
