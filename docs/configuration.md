@@ -170,6 +170,41 @@ to that key. The chart mounts the file on the hub worker, which refreshes the ac
 file at refresh. The hub pod needs HTTPS egress to `auth.atlassian.com` and `api.atlassian.com`. The Forge handlers
 return 404 in polling mode.
 
+### Personal Jira API tokens
+
+For polling with Jira Cloud scoped API tokens, use `full_reconciliation = true` and this table in `tracker.toml`.
+The first successful scan pairs existing tickets and saves the Jira graph in live mode.
+
+```toml
+[polling]
+auth = "pat"
+credentials_file = "/var/run/secrets/hub-jira-pat/credentials.json"
+interval_seconds = 300
+personal_writes = false
+```
+
+Store the JSON below in the secret store and set `secrets.remoteKeys.jiraPatCredentials` to its key. The `users`
+object can be omitted for polling only. `poll` uses `read:jira-work` with visibility of all issues in scope,
+including any linked issues in other projects. Personal write tokens use `read:jira-work` and `write:jira-work`
+and the Jira user's issue permissions. Create and rotate them through the
+[Atlassian account token page](https://support.atlassian.com/atlassian-account/docs/manage-api-tokens-for-your-atlassian-account/).
+
+```json
+{
+  "poll": {"email": "reader@example.com", "token": "REPLACE_WITH_READ_TOKEN"},
+  "users": {
+    "user:example-hub-sub": {"email": "writer@example.com", "token": "REPLACE_WITH_USER_TOKEN"}
+  }
+}
+```
+
+`personal_writes = true` enables the personal outbox in live mode. It requires `HUB_CALLERS_REQUIRED` and an
+authenticated `hub-web` caller. User keys are exact `user:<sub>` actors from the Hub journal. The tracker rereads
+the secret each round, selects the author's credential and retains failed or uncredentialed operations for retry.
+This mode sends new ticket creation, titles, mapped statuses and confirmed mapped links. Edits queued before
+activation have no personal delivery record. Pending operations are ordered within a ticket. PAT mode uses only
+HTTPS egress to `api.atlassian.com`.
+
 ### Forge Remote
 
 With `app_id`, the hub pod needs egress to `api.atlassian.com` and `forge.cdn.prod.atlassian-dev.net` on 443, and the entrance must let
@@ -300,6 +335,7 @@ The chart reads secrets through External Secrets Operator.
 | `secrets.remoteKeys.mailboxPathToken` | `null` | Mailbox path tokens (comma separated). `null`: no ExternalSecret, the mailbox answers 404. |
 | `secrets.remoteKeys.oidcClientSecret` | `null` | Client secret of the OIDC entrance, mounted as the file `AUTH_OIDC_CLIENT_SECRET_FILE` (ExternalSecret `hub-web-oidc`). `null`: none. |
 | `secrets.remoteKeys.jiraOAuthCredentials` | `null` | Jira service account credential JSON for tracker polling, mounted on hub at `/var/run/secrets/hub-jira-oauth/credentials.json`. |
+| `secrets.remoteKeys.jiraPatCredentials` | `null` | Scoped Jira API token JSON for polling and personal writes, mounted on hub at `/var/run/secrets/hub-jira-pat/credentials.json`. |
 | `secrets.remoteKeys.callers` | `{hub-web: hub-caller-hub-web}` | Secret store key per hub caller. `hub-web` is required; every name in `hub.callers` needs an entry. |
 
 Changing a key makes ESO lose the secret.

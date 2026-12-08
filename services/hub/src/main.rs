@@ -24,6 +24,8 @@ mod ticket_seed;
 mod tracker;
 mod tracker_graph;
 mod tracker_oauth;
+mod tracker_pat;
+mod tracker_pat_outbox;
 mod tx;
 
 use std::net::SocketAddr;
@@ -634,6 +636,7 @@ async fn run() -> anyhow::Result<()> {
     } else {
         tracing::info!(callers = ?set.names(), "hub callers required on /api");
     }
+    let authenticated_users = required && set.names().contains(&"hub-web");
     let callers = callers::Callers::from_set(set);
     if let Some(dir) = dir {
         callers.spawn_reload(dir);
@@ -690,9 +693,17 @@ async fn run() -> anyhow::Result<()> {
     // Scope plans are recomputed every 5 s from the plan.dirty queue and at 00:05 installation local time.
     plan::spawn(db.clone());
     // Tracker sync, only with tracker.toml in the seed directory.
-    let tracker = tracker::start(&db, seeds.tracker.as_deref(), &config.account)
-        .await
-        .context("tracker sync")?;
+    if seeds.tracker.is_none() {
+        tracker_pat_outbox::set_projects(&db, &[]).await?;
+    }
+    let tracker = tracker::start(
+        &db,
+        seeds.tracker.as_deref(),
+        &config.account,
+        authenticated_users,
+    )
+    .await
+    .context("tracker sync")?;
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     let listener = tokio::net::TcpListener::bind(addr)

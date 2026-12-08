@@ -24,6 +24,8 @@ secrets:
     oidcClientSecret: null
     # Jira service-account credentials as one JSON document. Null leaves the credential volume disabled.
     jiraOAuthCredentials: null
+    # Jira personal API tokens as one JSON document.
+    jiraPatCredentials: null
     # One per hub caller: the file name in the volume callers. hub-web always, the others from hub.callers.
     callers:
       hub-web: hub-caller-hub-web

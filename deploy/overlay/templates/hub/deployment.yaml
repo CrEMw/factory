@@ -47,6 +47,14 @@ spec:
               - key: credentials.json
                 path: credentials.json
         - '{{=- end }}'
+        - '{{=- if .Values.secrets.remoteKeys.jiraPatCredentials }}'
+        - name: jira-pat
+          secret:
+            secretName: hub-jira-pat
+            items:
+              - key: credentials.json
+                path: credentials.json
+        - '{{=- end }}'
         - '{{=- if .Values.hub.seed.files }}'
         # Installation seeds (ConfigMap hub-seed from values hub.seed.files).
         - name: seed
@@ -91,6 +99,11 @@ spec:
             - '{{=- if .Values.secrets.remoteKeys.jiraOAuthCredentials }}'
             - name: jira-oauth
               mountPath: /var/run/secrets/hub-jira-oauth
+              readOnly: true
+            - '{{=- end }}'
+            - '{{=- if .Values.secrets.remoteKeys.jiraPatCredentials }}'
+            - name: jira-pat
+              mountPath: /var/run/secrets/hub-jira-pat
               readOnly: true
             - '{{=- end }}'
             - '{{=- if .Values.hub.seed.files }}'

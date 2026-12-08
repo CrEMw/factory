@@ -77,6 +77,11 @@ spec:
               mountPath: /var/run/secrets/hub-jira-oauth
               readOnly: true
 {{- end }}
+{{- if .Values.secrets.remoteKeys.jiraPatCredentials }}
+            - name: jira-pat
+              mountPath: /var/run/secrets/hub-jira-pat
+              readOnly: true
+{{- end }}
 {{- if .Values.hub.seed.files }}
             - name: seed
               mountPath: /var/run/hub-seed
@@ -124,6 +129,14 @@ spec:
         - name: jira-oauth
           secret:
             secretName: hub-jira-oauth
+            items:
+              - key: credentials.json
+                path: credentials.json
+{{- end }}
+{{- if .Values.secrets.remoteKeys.jiraPatCredentials }}
+        - name: jira-pat
+          secret:
+            secretName: hub-jira-pat
             items:
               - key: credentials.json
                 path: credentials.json

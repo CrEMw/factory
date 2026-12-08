@@ -11,7 +11,7 @@
 //! 10 min; `Retry-After` of a 429 pauses all calls); a push Jira will never take closes its row (`Rejected`), and a
 //! push queues its issue for a pull. `mode = "dry_run"` reads Jira and logs every write instead.
 //!
-//! Jira to hub: the service account mode uses scheduled Jira REST reads and OAuth client credentials. With Forge,
+//! Jira to hub: direct polling uses scheduled Jira REST reads with OAuth client credentials or a scoped PAT. With Forge,
 //! Forge Remote calls `POST /api/jira/events` (product events) and `POST /api/jira/tick` (scheduled) through
 //! hub-web. Each call carries a Forge Invocation Token (FIT), checked here against the Forge JWKS (RS256, issuer, the app
 //! id as audience, expiry, the configured cloud id); anything else is 401. The call also carries the app system token
@@ -41,13 +41,24 @@ use axum::{
     http::{HeaderMap, StatusCode},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use reqwest::{Method, header::AUTHORIZATION};
+use reqwest::{
+    Method,
+    header::{AUTHORIZATION, HeaderValue},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Transaction};
 use tracing::Instrument;
 
-use crate::{code_for, telemetry, tracker_oauth::OAuth, tx};
+use crate::{
+    code_for, telemetry, tracker_oauth::OAuth, tracker_pat::PatCredentials, tracker_pat_outbox, tx,
+};
+
+#[cfg(test)]
+#[path = "tracker_pat_pg_tests.rs"]
+mod pat_pg_tests;
+#[path = "tracker_pat_writes.rs"]
+mod pat_writes;
 
 /// The FIT as hub-web passes it on: its own `authorization` header carries the hub caller secret.
 pub const FIT_HEADER: &str = "x-forge-invocation-token";
@@ -107,6 +118,18 @@ pub struct Config {
 struct Polling {
     credentials_file: PathBuf,
     interval_seconds: u64,
+    #[serde(default)]
+    auth: PollingAuth,
+    #[serde(default)]
+    personal_writes: bool,
+}
+
+#[derive(Deserialize, Debug, Default, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+enum PollingAuth {
+    #[default]
+    Oauth,
+    Pat,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -147,6 +170,14 @@ impl Config {
             ensure!(
                 (30..=86400).contains(&polling.interval_seconds),
                 "tracker.toml: polling.interval_seconds must be between 30 and 86400"
+            );
+            ensure!(
+                polling.auth != PollingAuth::Pat || c.full_reconciliation,
+                "tracker.toml: PAT polling needs full_reconciliation"
+            );
+            ensure!(
+                !polling.personal_writes || polling.auth == PollingAuth::Pat,
+                "tracker.toml: personal_writes needs PAT authentication"
             );
         }
         ensure!(
@@ -254,6 +285,12 @@ type PushRow = (
     Option<String>,
     Vec<String>,
 );
+
+struct NewJiraIssue<'a> {
+    summary: &'a str,
+    body: &'a str,
+    label: &'a str,
+}
 #[derive(sqlx::FromRow)]
 struct PullRow {
     seq: i64,
@@ -280,6 +317,8 @@ pub struct Tracker {
     http: reqwest::Client,
     token: Mutex<Option<String>>,
     oauth: Option<OAuth>,
+    pat: Option<Mutex<PatCredentials>>,
+    pat_writes: bool,
     /// Direct polling waits for the first successful reconciliation before sending pending writes.
     poll_ready: AtomicBool,
     /// Issue keys to read, from events, the reconcile and pushes.
@@ -295,11 +334,12 @@ pub async fn start(
     db: &PgPool,
     text: Option<&str>,
     account: &str,
+    authenticated_users: bool,
 ) -> anyhow::Result<Option<Arc<Tracker>>> {
     let Some(text) = text else {
         return Ok(None);
     };
-    let t = Arc::new(Tracker::new(Config::parse(text)?, account)?);
+    let mut t = Tracker::new(Config::parse(text)?, account)?;
     let outbox: Option<String> = sqlx::query_scalar("select to_regclass('sync.dirty')::text")
         .fetch_one(db)
         .await
@@ -308,7 +348,19 @@ pub async fn start(
         outbox.is_some(),
         "tracker.toml needs the table sync.dirty (baseline migration 1003); HUB_MIGRATIONS=chain does not have it"
     );
-    tracing::info!(mode = ?t.cfg.mode, projects = ?t.cfg.hub_projects(), "tracker sync on");
+    t.pat_writes = !t.dry() && t.cfg.polling.as_ref().is_some_and(|p| p.personal_writes);
+    ensure!(
+        !t.pat_writes || authenticated_users,
+        "personal Jira writes need HUB_CALLERS_REQUIRED and an authenticated hub-web caller"
+    );
+    let writable_projects = if t.pat_writes {
+        t.cfg.hub_projects()
+    } else {
+        Vec::new()
+    };
+    tracker_pat_outbox::set_projects(db, &writable_projects).await?;
+    let t = Arc::new(t);
+    tracing::info!(mode = ?t.cfg.mode, projects = ?t.cfg.hub_projects(), personal_writes = t.pat_writes, "tracker sync on");
     let (worker, db) = (t.clone(), db.clone());
     tokio::spawn(async move { worker.run(db).await });
     Ok(Some(t))
@@ -319,17 +371,27 @@ impl Tracker {
         let oauth = cfg
             .polling
             .as_ref()
+            .filter(|p| p.auth == PollingAuth::Oauth)
             .map(|p| OAuth::load(&p.credentials_file))
             .transpose()?;
+        let pat = cfg
+            .polling
+            .as_ref()
+            .filter(|p| p.auth == PollingAuth::Pat)
+            .map(|p| PatCredentials::load(&p.credentials_file).map(Mutex::new))
+            .transpose()?;
+        let mut http = reqwest::Client::builder().timeout(Duration::from_secs(20));
+        if pat.is_some() {
+            http = http.redirect(reqwest::redirect::Policy::none());
+        }
         Ok(Self {
             cfg,
             account: account.to_owned(),
-            http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(20))
-                .build()
-                .context("tracker http client")?,
+            http: http.build().context("tracker http client")?,
             token: Mutex::new(None),
             oauth,
+            pat,
+            pat_writes: false,
             poll_ready: AtomicBool::new(false),
             inbox: Mutex::new(BTreeMap::new()),
             reconcile: AtomicBool::new(true),
@@ -347,7 +409,8 @@ impl Tracker {
     }
 
     async fn run(self: Arc<Self>, db: PgPool) {
-        if !(self.cfg.full_reconciliation && self.dry())
+        if self.pat.is_none()
+            && !(self.cfg.full_reconciliation && self.dry())
             && let Err(e) = self.prepare(&db).await
         {
             tracing::warn!(error = format!("{e:#}"), "tracker prepare failed");
@@ -420,7 +483,7 @@ impl Tracker {
         if self.paused() {
             return Ok(());
         }
-        if self.oauth.is_none() && self.token.lock().unwrap().is_none() {
+        if self.cfg.polling.is_none() && self.token.lock().unwrap().is_none() {
             tracing::debug!("tracker waits for the app system token");
             return Ok(());
         }
@@ -433,19 +496,23 @@ impl Tracker {
         if !acquired {
             return Ok(());
         }
+        if let (Some(pat), Some(polling)) = (&self.pat, &self.cfg.polling) {
+            let credentials = PatCredentials::load(&polling.credentials_file)?;
+            *pat.lock().unwrap() = credentials;
+        }
         if self.reconcile.swap(false, Ordering::Relaxed) {
             match self.reconcile(db).await {
                 Ok(()) => self.poll_ready.store(true, Ordering::Relaxed),
                 Err(e) => {
                     // Direct polling retries on its schedule. Forge also retries after a failed catch-up.
-                    if self.oauth.is_none() {
+                    if self.cfg.polling.is_none() {
                         self.reconcile.store(true, Ordering::Relaxed);
                     }
                     tracing::warn!(error = format!("{e:#}"), "tracker reconcile failed");
                 }
             }
         }
-        if self.oauth.is_some() && !self.poll_ready.load(Ordering::Relaxed) {
+        if self.cfg.polling.is_some() && !self.poll_ready.load(Ordering::Relaxed) {
             return Ok(());
         }
         let inbox = std::mem::take(&mut *self.inbox.lock().unwrap());
@@ -458,6 +525,13 @@ impl Tracker {
         }
         // Full-reconciliation dry runs inspect Jira and Hub without marking or processing the durable outbox.
         if self.cfg.full_reconciliation && self.dry() {
+            return Ok(());
+        }
+        if self.pat.is_some() {
+            if self.pat_writes {
+                self.push_personal_pending(db).await?;
+            }
+            lock.rollback().await.context("release tracker lock")?;
             return Ok(());
         }
         // Rows of unmapped projects stay pending, as on an install without a tracker: updating them here would lock
@@ -593,7 +667,17 @@ impl Tracker {
         let (key, fresh) = match legacy_id {
             Some(k) => (k, false),
             None => match self
-                .adopt_or_create(db, seq, p, &summary, &body, &label)
+                .adopt_or_create(
+                    db,
+                    seq,
+                    p,
+                    NewJiraIssue {
+                        summary: &summary,
+                        body: &body,
+                        label: &label,
+                    },
+                    None,
+                )
                 .await?
             {
                 Some(k) => (k, true),
@@ -656,7 +740,7 @@ impl Tracker {
                 .as_str()
                 .is_some_and(|n| n.eq_ignore_ascii_case(target))
             {
-                self.transition(id_or_key, target).await?;
+                self.transition(id_or_key, target, None).await?;
             }
         }
         if fresh || fields.iter().any(|x| x.starts_with("edge:")) {
@@ -690,15 +774,24 @@ impl Tracker {
         db: &PgPool,
         seq: i64,
         p: &Project,
-        summary: &str,
-        body: &str,
-        label: &str,
+        issue: NewJiraIssue<'_>,
+        credential: Option<&HeaderValue>,
     ) -> anyhow::Result<Option<String>> {
+        let NewJiraIssue {
+            summary,
+            body,
+            label,
+        } = issue;
         let mut jql = format!("labels = \"{label}\"");
         if self.cfg.full_reconciliation {
             jql = format!("project = {} AND {jql}", p.jira);
         }
-        let found = self.search(&jql, 1).await?.into_iter().next().map(|i| i.0);
+        let found = self
+            .search(&jql, 1, credential)
+            .await?
+            .into_iter()
+            .next()
+            .map(|i| i.0);
         if self.dry() {
             tracing::info!(seq, adopt = ?found, "tracker dry_run: would create or adopt an issue");
             return Ok(None);
@@ -717,11 +810,12 @@ impl Tracker {
                         {"type": "paragraph", "content": [{"type": "text", "text": body}]}]});
                 }
                 let res = self
-                    .send(
+                    .send_as(
                         Method::POST,
                         "/rest/api/3/issue",
                         Some(json!({ "fields": fields })),
                         true,
+                        credential,
                     )
                     .await?
                     .unwrap_or_default();
@@ -756,10 +850,15 @@ impl Tracker {
         Ok(Some(key))
     }
 
-    async fn transition(&self, key: &str, target: &str) -> anyhow::Result<()> {
+    async fn transition(
+        &self,
+        key: &str,
+        target: &str,
+        credential: Option<&HeaderValue>,
+    ) -> anyhow::Result<()> {
         let path = format!("/rest/api/3/issue/{key}/transitions");
         let list = self
-            .send(Method::GET, &path, None, false)
+            .send_as(Method::GET, &path, None, false, credential)
             .await?
             .unwrap_or_default();
         let id = list["transitions"]
@@ -773,13 +872,19 @@ impl Tracker {
             })
             .and_then(|t| t["id"].as_str())
             .ok_or_else(|| Rejected(format!("{key}: no transition to {target:?}")))?;
-        self.send(
-            Method::POST,
-            &path,
-            Some(json!({"transition": {"id": id}})),
-            true,
-        )
-        .await?;
+        let response = self
+            .send_as(
+                Method::POST,
+                &path,
+                Some(json!({"transition": {"id": id}})),
+                true,
+                credential,
+            )
+            .await?;
+        ensure!(
+            credential.is_none() || response.is_some(),
+            "Jira transition is unavailable"
+        );
         Ok(())
     }
 
@@ -941,8 +1046,11 @@ impl Tracker {
     ) -> anyhow::Result<Option<PullRow>> {
         sqlx::query_as(
             "select t.seq, t.project, t.legacy_id, t.jira_issue_id, t.summary, t.status, t.imported_updated_at, \
-                   exists (select 1 from sync.dirty d where d.account = public.instance_account() \
-                           and d.ticket_seq = t.seq and d.marked > d.done) as pending \
+                   case when $5 and $6 then exists (select 1 from sync.jira_pat_pending d \
+                     where d.account = public.instance_account() and d.ticket_seq = t.seq and d.hub_project = t.project) \
+                   when $5 then false \
+                   else exists (select 1 from sync.dirty d where d.account = public.instance_account() \
+                     and d.ticket_seq = t.seq and d.marked > d.done) end as pending \
              from tickets t where (t.jira_cloud_id = $3 and t.jira_issue_id = $4) \
                 or (t.legacy_id = $1 and t.project = $2 and ($4::text is null or t.jira_issue_id is null)) \
              order by (t.jira_issue_id is not null) desc limit 1 for update",
@@ -951,6 +1059,8 @@ impl Tracker {
         .bind(&mapped.hub)
         .bind(&self.cfg.cloud_id)
         .bind(id)
+        .bind(self.pat.is_some())
+        .bind(self.pat_writes)
         .fetch_optional(&mut **tx)
         .await
         .context("select ticket by Jira identity or legacy key")
@@ -1140,7 +1250,7 @@ impl Tracker {
             "project in ({}) AND updated >= \"-{minutes}m\" ORDER BY updated ASC",
             keys.join(", ")
         );
-        let found = self.search(&jql, 5000).await?;
+        let found = self.search(&jql, 5000, None).await?;
         let all: Vec<String> = found.iter().map(|f| f.0.clone()).collect();
         let known: Vec<String> =
             sqlx::query_scalar("select legacy_id from tickets where legacy_id = any($1)")
@@ -1290,6 +1400,7 @@ impl Tracker {
         &self,
         jql: &str,
         limit: usize,
+        credential: Option<&HeaderValue>,
     ) -> anyhow::Result<Vec<(String, Option<chrono::DateTime<chrono::Utc>>)>> {
         let mut out = Vec::new();
         let mut page: Option<String> = None;
@@ -1299,7 +1410,13 @@ impl Tracker {
                 body["nextPageToken"] = json!(p);
             }
             let res = self
-                .send(Method::POST, "/rest/api/3/search/jql", Some(body), false)
+                .send_as(
+                    Method::POST,
+                    "/rest/api/3/search/jql",
+                    Some(body),
+                    false,
+                    credential,
+                )
                 .await?
                 .unwrap_or_default();
             for i in res["issues"].as_array().into_iter().flatten() {
@@ -1329,6 +1446,17 @@ impl Tracker {
         body: Option<Value>,
         write: bool,
     ) -> anyhow::Result<Option<Value>> {
+        self.send_as(method, path, body, write, None).await
+    }
+
+    async fn send_as(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        write: bool,
+        credential: Option<&HeaderValue>,
+    ) -> anyhow::Result<Option<Value>> {
         if write && self.dry() {
             tracing::info!(%method, path, body = body.map(|b| b.to_string()), "tracker dry_run: would write");
             return Ok(Some(Value::Null));
@@ -1337,7 +1465,17 @@ impl Tracker {
             .http
             .request(method.clone(), format!("{}{path}", self.cfg.api_base))
             .header("accept", "application/json");
-        let authorization = if let Some(oauth) = &self.oauth {
+        let authorization = if let Some(header) = credential {
+            req = req.header(AUTHORIZATION, header.clone());
+            None
+        } else if let Some(pat) = &self.pat {
+            ensure!(
+                !write,
+                "Jira writes in PAT mode require the author's credential"
+            );
+            req = req.header(AUTHORIZATION, pat.lock().unwrap().poll_header());
+            None
+        } else if let Some(oauth) = &self.oauth {
             let authorization = oauth.token().await?;
             req = req.header(AUTHORIZATION, authorization.clone());
             Some(authorization)
@@ -1377,12 +1515,17 @@ impl Tracker {
             || (status == StatusCode::SERVICE_UNAVAILABLE && retry_after.is_some())
         {
             let secs = retry_after.unwrap_or(60).clamp(1, MAX_BACKOFF_SECS);
-            *self.pause_until.lock().unwrap() =
-                Some(Instant::now() + Duration::from_secs(secs as u64));
+            if credential.is_none() {
+                *self.pause_until.lock().unwrap() =
+                    Some(Instant::now() + Duration::from_secs(secs as u64));
+            }
             return Err(RateLimited(secs)).context(format!("{method} {path}"));
         }
         if status == StatusCode::NOT_FOUND {
             return Ok(None);
+        }
+        if self.pat.is_some() && !status.is_success() {
+            bail!("{method} {path}: Jira returned {status}");
         }
         let text = res.text().await.unwrap_or_default();
         // 401 and 403 are not here: an expired token or a permission fixed later.
@@ -1773,8 +1916,12 @@ duplicates = "Duplicate"
         let db = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://x@127.0.0.1:1/x")
             .unwrap();
-        assert!(start(&db, None, "acme").await.unwrap().is_none());
-        assert!(start(&db, Some("kind = \"jira\""), "acme").await.is_err());
+        assert!(start(&db, None, "acme", false).await.unwrap().is_none());
+        assert!(
+            start(&db, Some("kind = \"jira\""), "acme", false)
+                .await
+                .is_err()
+        );
     }
 
     /// A test signer: an RSA key, its JWK and FITs with given claims.
