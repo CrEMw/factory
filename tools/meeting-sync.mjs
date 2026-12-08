@@ -6,13 +6,13 @@ const minute = 60_000;
 const day = 24 * 60 * minute;
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 
-const isHandle = (value) => typeof value === 'string' && value !== 'none' && /^[a-z][a-z0-9-]{0,39}$/.test(value);
+const isUserId = (value) => typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value);
 const isText = (value) => typeof value === 'string' && value.trim() !== '' && !/[\x00-\x1f\x7f]/.test(value);
 const isPathId = (value) => isText(value) && value !== '.' && value !== '..';
 
 function validateManifest(manifest) {
-  if (!Array.isArray(manifest?.series) || !manifest.series.length) {
-    throw new Error('Meeting manifest needs a non-empty series allowlist');
+  if (!Array.isArray(manifest?.series)) {
+    throw new Error('Meeting manifest needs an explicit series allowlist');
   }
   if (manifest.lookback_days !== undefined &&
       (!Number.isInteger(manifest.lookback_days) || manifest.lookback_days < 1 || manifest.lookback_days > 365)) {
@@ -30,9 +30,9 @@ function validateManifest(manifest) {
     if (series.calendar_user_id !== undefined && !isPathId(series.calendar_user_id)) {
       throw new Error('Meeting manifest calendar_user_id is invalid');
     }
-    if (!Array.isArray(series.readers) || !series.readers.length ||
-        !series.readers.every(isHandle) || new Set(series.readers).size !== series.readers.length) {
-      throw new Error('Meeting manifest series requires distinct readers with valid Hub handles');
+    if (!Array.isArray(series.readers) ||
+        !series.readers.every(isUserId) || new Set(series.readers).size !== series.readers.length) {
+      throw new Error('Meeting manifest series requires distinct readers with valid account IDs');
     }
     keys.add(series.key);
   }

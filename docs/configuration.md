@@ -48,11 +48,13 @@ containing `meetings.json`. Add the dedicated `hub-meetings` caller to `hub.call
 
 The manifest declares `ticket_project`, `data_zone` (`eu`), `embedding_endpoint`, `embedding_model`, optional
 `embedding_dimensions` and `lookback_days`, and an explicit `series` array. Each series sets `key`, `title`,
-`organizer_id`, `online_meeting_id`, `calendar_series_id`, optional `calendar_user_id`, and `readers` (Hub handles).
+`organizer_id`, `online_meeting_id`, `calendar_series_id`, optional `calendar_user_id`, and `readers` (immutable signed-in account IDs).
 The identity needs access to those calendar instances, online meeting transcripts and the declared embedding deployment.
 The schedule does not create recordings. Access to the meeting, transcript and evidence in the browser or MCP uses the
 same series reader list. A new transcript capture or changed source version is reconciled on the next run. Unavailable
 source artifacts do not erase captions already imported. Source text and derived properties are untrusted data.
+Run one manifest per installation. Removing a series or setting its readers to an empty list revokes access on the
+next run before any provider requests, while retaining the stored captures.
 
 ### Tracker sync
 

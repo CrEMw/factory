@@ -16,12 +16,13 @@ use sqlx::{PgPool, Postgres, Transaction, types::Json as DbJson};
 use crate::{
     AppError, bad,
     callers::Caller,
-    people,
+    logins,
     tx::{self, Actor},
     valid_project,
 };
 
 pub(crate) const CALLER: &str = "hub-meetings";
+pub(crate) const SERIES_PATH: &str = "/api/meeting-series";
 pub(crate) const TICKETS_PATH: &str = "/api/meetings/tickets";
 pub(crate) const BODY_LIMIT: usize = 16 * 1024 * 1024;
 const MAX_CAPTURES: i64 = 8;
@@ -31,7 +32,7 @@ pub(crate) fn is_route(path: &str) -> bool {
 }
 
 pub(crate) fn is_series_route(path: &str) -> bool {
-    path.starts_with("/api/meeting-series/")
+    path == SERIES_PATH || path.starts_with("/api/meeting-series/")
 }
 
 #[derive(Deserialize, Serialize)]
@@ -120,6 +121,13 @@ fn key(value: &str) -> bool {
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b':' | b'+'))
         && !matches!(value, "." | "..")
+}
+
+fn valid_reader_id(value: &str) -> bool {
+    (1..=128).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
 fn check_properties(properties: &[Property]) -> Result<(), AppError> {
@@ -252,10 +260,65 @@ pub(crate) async fn put_series(
     if !key(&series) {
         return Err(bad("invalid series key"));
     }
-    let mut tx = tx::begin(&db, &actor).await?;
+    let mut tx = begin_series_write(&db, &actor).await?;
     save_series(&mut tx, &series, &input.title, &input.readers, None, None).await?;
     tx.commit().await.context("commit meeting series readers")?;
     Ok(Json(json!({"series":series})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SeriesManifest {
+    items: Vec<SeriesManifestItem>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SeriesManifestItem {
+    key: String,
+    title: String,
+    readers: Vec<String>,
+}
+
+pub(crate) async fn put_series_manifest(
+    State(db): State<PgPool>,
+    actor: Actor,
+    Json(input): Json<SeriesManifest>,
+) -> Result<Json<Value>, AppError> {
+    let keys: HashSet<_> = input.items.iter().map(|item| item.key.as_str()).collect();
+    if keys.len() != input.items.len() || keys.iter().any(|series| !key(series)) {
+        return Err(bad("invalid or duplicate series key"));
+    }
+    let mut tx = begin_series_write(&db, &actor).await?;
+    for item in &input.items {
+        save_series(&mut tx, &item.key, &item.title, &item.readers, None, None).await?;
+    }
+    let cleared = sqlx::query(
+        "update graph.meeting_series set readers = '{}' where account = public.instance_account() \
+         and not (series = any($1)) and cardinality(readers) > 0",
+    )
+    .bind(keys.into_iter().collect::<Vec<_>>())
+    .execute(&mut *tx)
+    .await
+    .context("clear readers of omitted meeting series")?
+    .rows_affected();
+    tx.commit()
+        .await
+        .context("commit meeting series manifest")?;
+    Ok(Json(
+        json!({"upserted":input.items.len(), "cleared":cleared}),
+    ))
+}
+
+async fn begin_series_write(
+    db: &PgPool,
+    actor: &Actor,
+) -> Result<Transaction<'static, Postgres>, AppError> {
+    let mut tx = tx::begin(db, actor).await?;
+    // Serialize the desired-state pass with occurrence imports and individual series updates.
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended('graph.meeting_series:' || public.instance_account(), 0))")
+        .execute(&mut *tx).await.context("lock meeting series writes")?;
+    Ok(tx)
 }
 
 async fn save_series(
@@ -272,24 +335,12 @@ async fn save_series(
     let unique_readers: HashSet<_> = readers.iter().collect();
     if unique_readers.len() > 100
         || unique_readers.len() != readers.len()
-        || readers.iter().any(|reader| !people::valid_handle(reader))
+        || readers.iter().any(|reader| !valid_reader_id(reader))
     {
         return Err(bad("invalid or duplicate reader"));
     }
-    let readers_known: bool = sqlx::query_scalar(
-        "select not exists (select 1 from unnest($1::text[]) r(handle) where not exists (\
-         select 1 from graph.person p join graph.node n on n.id = p.node_id \
-         where p.account = public.instance_account() and p.handle = r.handle and n.retired_at is null))",
-    )
-    .bind(readers)
-    .fetch_one(&mut **tx)
-    .await.context("check meeting readers")?;
-    if !readers_known {
-        return Err(bad("unknown meeting reader"));
-    }
     sqlx::query("insert into graph.node (kind, key) values ('meeting_series', $1) on conflict (account, kind, key) do nothing")
         .bind(series).execute(&mut **tx).await.context("ensure meeting series node")?;
-    // The series upsert also serializes concurrent occurrences sharing the same ACL.
     sqlx::query(
         "insert into graph.meeting_series as s (series, node_id, title, readers, properties, embedding) \
          select $1,n.id,$2,$3,coalesce($4,'[]'::jsonb),$5 from graph.node n \
@@ -314,7 +365,7 @@ pub(crate) async fn put(
         return Err(bad("invalid series or occurrence key"));
     }
     input.validate()?;
-    let mut tx = tx::begin(&db, &actor).await?;
+    let mut tx = begin_series_write(&db, &actor).await?;
     let ticket_keys: HashSet<_> = input
         .ticket_links
         .iter()
@@ -414,6 +465,17 @@ async fn replace_evidence(
     )
     .bind(series).bind(occurrence).bind(DbJson(&input.ticket_annotations))
     .execute(&mut **tx).await.context("save meeting ticket annotations")?;
+    sqlx::query(
+        "delete from graph.meeting_ticket_annotation a where a.account = public.instance_account() \
+         and a.series = $1 and a.occurrence = $2 and not exists (\
+             select 1 from graph.meeting_ticket t where (t.account,t.series,t.occurrence,t.ticket_seq) \
+             = (a.account,a.series,a.occurrence,a.ticket_seq))",
+    )
+    .bind(series)
+    .bind(occurrence)
+    .execute(&mut **tx)
+    .await
+    .context("prune meeting ticket annotations without evidence")?;
     Ok(())
 }
 
@@ -462,19 +524,24 @@ async fn read_scope(
     caller: &Caller,
     actor: &Actor,
 ) -> Result<(Transaction<'static, Postgres>, Option<String>), AppError> {
+    let missing_identity =
+        || AppError::Client(StatusCode::FORBIDDEN, "a verified sign-in is required");
+    let reader = match caller.0.as_str() {
+        CALLER => None,
+        "hub-web" if matches!(actor.kind.as_str(), "human" | "agent") => Some(
+            logins::login_user(actor)
+                .filter(|id| valid_reader_id(id))
+                .ok_or_else(missing_identity)?
+                .to_owned(),
+        ),
+        _ => return Err(missing_identity()),
+    };
     let mut tx = db.begin().await.context("begin meeting read")?;
     sqlx::query("set transaction isolation level repeatable read read only")
         .execute(&mut *tx)
         .await
         .context("set meeting read snapshot")?;
-    let owner = if caller.0 == CALLER {
-        None
-    } else {
-        Some(tx::set_actor(&mut tx, actor).await?.ok_or_else(|| {
-            AppError::Client(StatusCode::FORBIDDEN, "a bound Hub identity is required")
-        })?)
-    };
-    Ok((tx, owner))
+    Ok((tx, reader))
 }
 
 pub(crate) async fn list(

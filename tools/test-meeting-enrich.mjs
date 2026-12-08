@@ -40,6 +40,18 @@ test('revision changes for captions, access and model, and ignores artifact arri
     meetingRevision({ ...payload, captures: [...captures].reverse() }, params));
 });
 
+test('only an unambiguous set of distinctive ticket title terms can add a mention', async () => {
+  const source = { ...payload, captures: [{ ...payload.captures[0], segments: [
+    { start_ms: 0, end_ms: 3000, text: 'Production should migrate from the old cluster to the new gateway.' },
+  ] }] };
+  const options = { embed: async (inputs) => inputs.map(() => [1, 0]), model: 'v1', ticketProject: 'app' };
+  const match = { legacy_id: 'EX-8', summary: 'Move production gateway to its cluster' };
+  assert.equal((await enrichMeeting(source, [match], options)).ticket_links[0]?.relation, 'mentioned_in');
+  assert.deepEqual((await enrichMeeting(source, [match, {
+    legacy_id: 'EX-9', summary: 'Replace gateway in production cluster',
+  }], options)).ticket_links, []);
+});
+
 test('embedding transport restores response order and keeps credentials on the declared host', async () => {
   const embed = createEmbeddingClient({
     endpoint: 'https://acme.openai.azure.com', model: 'vectors', dimensions: 2,

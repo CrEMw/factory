@@ -548,6 +548,7 @@ fn app(db: PgPool, callers: callers::Callers) -> Router {
             "/api/components",
             get(people::list_components).post(people::create_component),
         )
+        .route(meetings::SERIES_PATH, put(meetings::put_series_manifest))
         .route("/api/meeting-series/{series}", put(meetings::put_series))
         .route("/api/meetings", get(meetings::list))
         .route(meetings::TICKETS_PATH, get(meetings::tickets))

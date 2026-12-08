@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto';
 
-const VERSION = 'meeting-evidence-1';
+const VERSION = 'meeting-evidence-2';
 const hash = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const property = (key, value) => ({ key, value });
 const words = (value) => (value.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).join(' ');
+const common = new Set(['and', 'the', 'for', 'with', 'from', 'move', 'fix', 'verify', 'create', 'update', 'enable']);
+const terms = (value) => new Set(words(value).split(' ').filter((word) => word.length >= 3 && !common.has(word)));
 const orderedCaptures = (items) => [...items].sort((a, b) =>
   a.source.localeCompare(b.source) || a.external_id.localeCompare(b.external_id));
 
@@ -20,7 +22,19 @@ function uniqueTitles(catalog) {
     if (title.split(' ').length < 3) continue;
     byTitle.set(title, byTitle.has(title) ? null : ticket);
   }
-  return [...byTitle].filter(([, ticket]) => ticket);
+  return [...byTitle].filter(([, ticket]) => ticket).map(([title, ticket]) => [title, ticket, terms(title)]);
+}
+
+function corroboratedTitle(line, titles) {
+  const inLine = terms(line);
+  const matches = [];
+  for (const [, ticket, titleTerms] of titles) {
+    const shared = [...titleTerms].filter((term) => inLine.has(term)).length;
+    const score = shared / titleTerms.size;
+    if (shared >= 3 && score >= 0.6) matches.push({ ticket, score });
+  }
+  matches.sort((a, b) => b.score - a.score);
+  return matches.length && (!matches[1] || matches[0].score - matches[1].score >= 0.15) ? matches[0] : null;
 }
 
 export async function enrichMeeting(payload, catalog, { embed, model, dimensions, ticketProject }) {
@@ -44,6 +58,8 @@ export async function enrichMeeting(payload, catalog, { embed, model, dimensions
           evidence.title.add(ticket.legacy_id);
         }
       }
+      const corroboration = !evidence.explicit.size && !evidence.title.size ? corroboratedTitle(line, titles) : null;
+      if (corroboration) evidence.title.add(corroboration.ticket.legacy_id);
       for (const [kind, keys] of Object.entries(evidence)) {
         for (const key of keys) {
           if (ticketLinks.has(key) && kind === 'title') continue;
@@ -59,6 +75,7 @@ export async function enrichMeeting(payload, catalog, { embed, model, dimensions
         property('input_sha256', hash([segment.start_ms, segment.end_ms, segment.speaker, segment.text])),
         property('decision_language', /\b(agreed|decided|approved)\b/i.test(segment.text)),
         property('ticket_key_present', evidence.explicit.size > 0),
+        ...(corroboration ? [property('title_term_coverage', corroboration.score)] : []),
       ];
       segments.push(segment);
     });
