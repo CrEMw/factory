@@ -52,6 +52,7 @@ deploy/chart/templates/hub/db-migrate.yaml
 deploy/chart/templates/hub/db-podmonitor.tpl
 deploy/chart/templates/hub/db.yaml
 deploy/chart/templates/hub/deployment.yaml
+deploy/chart/templates/hub/jira-oauth.tpl
 deploy/chart/templates/hub/meeting-sync.tpl
 deploy/chart/templates/hub/seed.yaml
 deploy/chart/templates/hub/service.yaml
@@ -78,6 +79,7 @@ deploy/overlay/templates/hub/db-migrate.yaml
 deploy/overlay/templates/hub/db-podmonitor.tpl
 deploy/overlay/templates/hub/db.yaml
 deploy/overlay/templates/hub/deployment.yaml
+deploy/overlay/templates/hub/jira-oauth.tpl
 deploy/overlay/templates/hub/meeting-sync.tpl
 deploy/overlay/templates/hub/seed.yaml
 deploy/overlay/values.yaml
@@ -277,6 +279,7 @@ services/hub/src/telemetry.rs
 services/hub/src/ticket_seed.rs
 services/hub/src/tracker.rs
 services/hub/src/tracker_graph.rs
+services/hub/src/tracker_oauth.rs
 services/hub/src/tx.rs
 services/rust-toolchain.toml
 tools/Dockerfile
