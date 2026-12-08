@@ -94,7 +94,7 @@ export async function enrichMeeting(payload, catalog, { embed, model, dimensions
     properties: [
       property('analyzer_version', VERSION), property('embedding_model', model),
       property('source_revision', meetingRevision(payload, { model, dimensions, ticketProject })),
-      property('has_ticket_discussion', ticketLinks.size > 0),
+      property('has_ticket_discussion', [...ticketLinks.values()].some((link) => link.relation === 'discussed_in')),
       property('transcript_available', segments.length > 0),
     ],
     series_properties: [property('analyzer_version', VERSION), property('embedding_model', model),
