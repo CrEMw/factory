@@ -11,7 +11,7 @@ export function mcpServerName(env: Record<string, string | undefined> = process.
 
 export const mcpHandler = createMcpHandler((context) => {
   const subject = context.authInfo?.extra?.sub;
-  const server = new McpServer({ name: mcpServerName(), version: '0.9.0' }, { instructions: INSTRUCTIONS });
+  const server = new McpServer({ name: mcpServerName(), version: '0.8.0' }, { instructions: INSTRUCTIONS });
   registerGraphqlTools(server, typeof subject === 'string' ? subject : undefined, context.authInfo?.clientId);
   return server;
 }, {
