@@ -276,7 +276,10 @@ impl Callers {
 
 /// Route restrictions for service callers with a limited API scope.
 pub fn route_allowed(caller: &str, method: &Method, path: &str) -> bool {
-    if path == crate::property_graph::PATH {
+    if matches!(
+        path,
+        crate::property_graph::PATH | crate::graph_events::PATH
+    ) {
         return caller == "hub-web" && method == Method::GET;
     }
     if crate::meetings::is_series_route(path) {
@@ -308,7 +311,10 @@ fn header_str(req: &Request, name: impl header::AsHeaderName) -> Option<&str> {
 pub async fn require(State(callers): State<Callers>, mut req: Request, next: Next) -> Response {
     if !callers.enforced()
         && (crate::meetings::is_route(req.uri().path())
-            || req.uri().path() == crate::property_graph::PATH)
+            || matches!(
+                req.uri().path(),
+                crate::property_graph::PATH | crate::graph_events::PATH
+            ))
     {
         return (
             StatusCode::UNAUTHORIZED,

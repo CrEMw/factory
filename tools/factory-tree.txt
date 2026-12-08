@@ -154,6 +154,14 @@ hub-web/src/lib/server/auth-config.ts
 hub-web/src/lib/server/auth-ip.test.ts
 hub-web/src/lib/server/auth-pg.test.ts
 hub-web/src/lib/server/auth.ts
+hub-web/src/lib/server/graphql-hub.ts
+hub-web/src/lib/server/graphql-mcp.test.ts
+hub-web/src/lib/server/graphql-mcp.ts
+hub-web/src/lib/server/graphql-operations.ts
+hub-web/src/lib/server/graphql-schema.test.ts
+hub-web/src/lib/server/graphql-schema.ts
+hub-web/src/lib/server/graphql-transport.test.ts
+hub-web/src/lib/server/graphql-transport.ts
 hub-web/src/lib/server/hub.test.ts
 hub-web/src/lib/server/hub.ts
 hub-web/src/lib/server/identity/cloudflare-access.ts
@@ -168,8 +176,6 @@ hub-web/src/lib/server/logins.ts
 hub-web/src/lib/server/mailbox-gate.test.ts
 hub-web/src/lib/server/mailbox-gate.ts
 hub-web/src/lib/server/markdown.ts
-hub-web/src/lib/server/mcp-meetings.test.ts
-hub-web/src/lib/server/mcp.test.ts
 hub-web/src/lib/server/mcp.ts
 hub-web/src/lib/server/meetings.ts
 hub-web/src/lib/server/oauth-flow.ts
@@ -179,6 +185,7 @@ hub-web/src/routes/+page.server.ts
 hub-web/src/routes/+page.svelte
 hub-web/src/routes/agents/+page.server.ts
 hub-web/src/routes/agents/+page.svelte
+hub-web/src/routes/api/graphql/+server.ts
 hub-web/src/routes/api/jira/forge/[op]/+server.ts
 hub-web/src/routes/api/mailbox/[gate]/+server.ts
 hub-web/src/routes/backlog/+page.server.ts
@@ -229,6 +236,7 @@ services/hub/baseline/1004_delivery_graph.sql
 services/hub/baseline/1005_meetings.sql
 services/hub/baseline/1006_meeting_series_bindings.sql
 services/hub/baseline/1007_graph_ontology.sql
+services/hub/baseline/1008_graph_events.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/pg-schema.sql
@@ -261,6 +269,7 @@ services/hub/src/config.rs
 services/hub/src/delivery_graph.rs
 services/hub/src/documents.rs
 services/hub/src/graph.rs
+services/hub/src/graph_events.rs
 services/hub/src/graph_view.rs
 services/hub/src/logins.rs
 services/hub/src/mailbox.rs

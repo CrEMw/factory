@@ -7,6 +7,7 @@ mod config;
 mod delivery_graph;
 mod documents;
 mod graph;
+mod graph_events;
 mod graph_view;
 mod logins;
 mod mailbox;
@@ -566,6 +567,7 @@ fn app(db: PgPool, callers: callers::Callers) -> Router {
         )
         .route("/api/graph", get(graph_view::get_graph))
         .route("/api/ontology", get(ontology::get))
+        .route(graph_events::PATH, get(graph_events::get))
         .route(property_graph::PATH, get(property_graph::get))
         .route("/api/delivery-graph", get(delivery_graph::get))
         .route("/api/edges", post(graph::create_edge))

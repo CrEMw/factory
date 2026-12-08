@@ -39,13 +39,22 @@ against that row at startup.
 | `HUB_SEED_REQUIRED` | `false` | `hub` | `true` or `1`: fail the start when the seed directory is missing or empty. |
 | `HUB_DEFAULT_DOCS_REPO` | unset | `hub` | `owner/name` used by `GET /api/documents/<path>` without `?repo=`. Unset: such a request answers 400 `repo_required`. A bad shape fails the start. |
 
-### Property graph and ontology
+### GraphQL and MCP
 
-The MCP `get_graph` tool exposes the installed ontology with `view: "ontology"` and records with
-`view: "entities"`. The ontology lists node labels, directed edge shapes and declared property descriptors from the
-database. Entity reads accept `kind` (`node` or `edge`), a `label`, `offset`, and `limit`. Records use `id`, `name`, `label`
-and a JSON `properties` object. Edges also have `from` and `to` node IDs. The server applies meeting-series access to
-both endpoints before it counts or pages results. Use the existing meeting evidence tool to read transcript content.
+Use the same `/mcp` connection with `query`, `mutate`, and `subscribe`. All three accept a GraphQL operation as `query`,
+plus optional `variables` and `operationName`. Agent mutations require `claim.why`, which the Hub records with the write.
+The authenticated web endpoint also accepts same-origin JSON POST requests at `/api/graphql` and serves subscriptions as SSE.
+
+Use standard `__schema` and `__type` to inspect types generated from the installed ontology. The `ontology` field gives
+the graph labels, directed shapes, confirmation rules and declared property descriptors. In a separate request, use
+`nodes` and `edges` for records. Their `items` have `id`, `name`, `label`, and a JSON `properties` object. An edge has
+`from` and `to` node IDs and can resolve its `source` and `target`. The Hub applies access checks before returning rows
+or counts. Ask `meeting` for authorized transcript content.
+
+For `subscribe`, get `changeCursor` with `query` and pass that cursor to `subscription { changes(after: ...) { cursor
+kind nodeId } }`. Keep the cursor of the last event applied and use it to resume. The MCP call waits up to 20 seconds
+for one event. An SSE request can keep receiving events. Events carry visible graph identities so clients can refetch
+current data. Hidden objects and their edges stay out of the stream.
 
 ### Scheduled meeting import
 

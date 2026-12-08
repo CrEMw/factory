@@ -28,12 +28,14 @@ pub(crate) struct Filter {
     #[serde(default)]
     kind: Kind,
     label: Option<String>,
+    id: Option<i64>,
+    node: Option<i64>,
     limit: Option<i64>,
     offset: Option<i64>,
 }
 
 // Match the existing series reader by its immutable sign-in ID. Keep the same scope on both ends of each edge.
-const VISIBLE: &str = "with visible as materialized (
+pub(crate) const VISIBLE: &str = "with visible as materialized (
     select n.* from graph.node n
     where n.account = public.instance_account() and n.retired_at is null and case n.kind
         when 'meeting_series' then exists (
@@ -51,7 +53,7 @@ const VISIBLE: &str = "with visible as materialized (
 )";
 
 const NODES: &str = "
-, filtered as (select * from visible where $2::text is null or kind = $2)
+, filtered as (select * from visible where ($2::text is null or kind = $2) and ($5::bigint is null or id = $5))
 , page as (select * from filtered order by id limit $3 offset $4)
 select (select count(*) from filtered), coalesce(jsonb_agg(jsonb_build_object(
     'id', n.id::text, 'label', n.kind,
@@ -83,12 +85,13 @@ left join public.documents d on (d.repo, d.path) = (gd.repo, gd.path)";
 const EDGES: &str = "
 , links as (
     select e.id::text as id, e.rel as label, coalesce(e.name, e.rel) as name, e.src, e.dst,
+        e.src_kind as from_label, e.dst_kind as to_label,
         e.properties || jsonb_build_object('state', e.state) as properties
     from graph.edge e join visible src on src.id = e.src join visible dst on dst.id = e.dst
     where e.valid_to is null and ($2::text is null or e.rel = $2)
     union all
     select jsonb_build_array('meeting', t.node_id, o.node_id, l.relation, l.capture_id, l.segment_index)::text,
-        l.relation, coalesce(l.name, l.relation), t.node_id, o.node_id,
+        l.relation, coalesce(l.name, l.relation), t.node_id, o.node_id, l.src_kind, l.dst_kind,
         l.properties || jsonb_build_object('capture_id', l.capture_id, 'segment_index', l.segment_index)
     from graph.meeting_ticket l join graph.meeting_occurrence o using (account, series, occurrence)
     join graph.ticket t using (account, ticket_seq)
@@ -96,19 +99,21 @@ const EDGES: &str = "
     where $2::text is null or l.relation = $2
     union all
     select jsonb_build_array('contains', s.node_id, o.node_id)::text,
-        'contains', 'contains', s.node_id, o.node_id, '{}'::jsonb
+        'contains', 'contains', s.node_id, o.node_id, 'meeting_series', 'meeting', '{}'::jsonb
     from graph.meeting_occurrence o join graph.meeting_series s using (account, series)
     join visible src on src.id = s.node_id join visible dst on dst.id = o.node_id
     where $2::text is null or $2 = 'contains'
     union all
     select jsonb_build_array('has_transcript', o.node_id, tr.node_id)::text,
-        'has_transcript', 'has_transcript', o.node_id, tr.node_id, '{}'::jsonb
+        'has_transcript', 'has_transcript', o.node_id, tr.node_id, 'meeting', 'transcript', '{}'::jsonb
     from graph.meeting_capture tr join graph.meeting_occurrence o using (account, series, occurrence)
     join visible src on src.id = o.node_id join visible dst on dst.id = tr.node_id
     where $2::text is null or $2 = 'has_transcript'
-), page as (select * from links order by id limit $3 offset $4)
-select (select count(*) from links), coalesce(jsonb_agg(jsonb_build_object(
-    'id', id, 'name', name, 'label', label, 'from', src::text, 'to', dst::text, 'properties', properties
+), filtered as (select * from links where $5::bigint is null or src = $5 or dst = $5)
+, page as (select * from filtered order by id limit $3 offset $4)
+select (select count(*) from filtered), coalesce(jsonb_agg(jsonb_build_object(
+    'id', id, 'name', name, 'label', label, 'from', src::text, 'to', dst::text,
+    'from_label', from_label, 'to_label', to_label, 'properties', properties
 ) order by id), '[]'::jsonb) from page";
 
 pub(crate) async fn get(
@@ -130,15 +135,20 @@ pub(crate) async fn get(
         StatusCode::FORBIDDEN,
         "a verified sign-in is required",
     ))?;
-    let (kind, query) = match filter.kind {
-        Kind::Node => ("node", NODES),
-        Kind::Edge => ("edge", EDGES),
+    let (kind, query, node_filter) = match filter.kind {
+        Kind::Node if filter.node.is_none() => ("node", NODES, filter.id),
+        Kind::Edge if filter.id.is_none() => ("edge", EDGES, filter.node),
+        _ => return Err(bad("id filters nodes and node filters edges by endpoint")),
     };
+    if node_filter.is_some_and(|id| id < 1) {
+        return Err(bad("invalid node id"));
+    }
     let (total, items): (i64, Value) = sqlx::query_as(&format!("{VISIBLE}{query}"))
         .bind(reader)
         .bind(filter.label)
         .bind(limit)
         .bind(offset)
+        .bind(node_filter)
         .fetch_one(&mut *tx)
         .instrument(telemetry::db_span("select property graph"))
         .await

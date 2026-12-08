@@ -191,7 +191,7 @@ export function hubHeaders(extra: Record<string, string> = {}): Record<string, s
 export async function hubFetch(
   fetch: typeof globalThis.fetch,
   path: string,
-  init: { method?: string; headers?: Record<string, string>; body?: string } = {}
+  init: { method?: string; headers?: Record<string, string>; body?: string; signal?: AbortSignal } = {}
 ): Promise<Response> {
   const url = hubUrl(path);
   const secret = callerSecret();
