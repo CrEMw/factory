@@ -48,8 +48,10 @@ answer 404, so other installs are unaffected. Code: `services/hub/src/tracker.rs
 
 ```toml
 kind = "jira"
-# dry_run: read Jira and log every write instead of doing it (also the writes to the hub). live: write.
+# dry_run inspects Jira and Hub without sending updates. live enables updates.
 mode = "dry_run"
+# Read the entire Jira project and its links on scheduled ticks. The default keeps the incremental tracker.
+full_reconciliation = true
 # The Jira Cloud site id: the API base https://api.atlassian.com/ex/jira/<cloud_id> and the site of the invocation token.
 cloud_id = "00000000-0000-4000-8000-000000000001"
 # The Forge app id: the audience of the invocation token.
@@ -78,8 +80,8 @@ duplicates = "Duplicate"
 **Hub to Jira.** Every journal row of a ticket (field edits, creation, links as `edge:<rel>`) marks it in `sync.dirty`,
 except rows of the seed and of the sync itself (`service:tracker`, `service:jira`), the loop guard; marks coalesce per
 ticket. Every 2 s up to 20 due tickets of the mapped projects are pushed: summary and status when the marks name them,
-mapped links when a link changed (a Jira link is removed only where the hub had that edge and closed it; Jira links
-are not pulled, so any other link is left alone), the label `hub-ref-<account>-<code>`, the label `hub-cancelled`
+mapped links when a link changed (only previously closed Hub edges are candidates for removal in Jira),
+the label `hub-ref-<account>-<code>`, the label `hub-cancelled`
 with status cancelled, and the issue property `factory-hub` = `{install, hub_code, change_id, actor, actor_kind, owner,
 claim}` from the last journal row. A ticket without `legacy_id` gets an issue: an issue with its hub-ref label is
 adopted first, else one is created (summary, body as description, labels); the key is written to `legacy_id` as
@@ -92,7 +94,8 @@ issue gone or hidden from the app) closes the row with `last_error` starting `re
 the push was pending. Rows of unmapped projects stay pending and are never read. The tracker needs the baseline
 migrations (`sync.dirty`, 1003): hub refuses to start with `tracker.toml` on `HUB_MIGRATIONS=chain`. The caller names
 `tracker` and `jira` are reserved: their writes would carry the sync's own actor kinds.
-A dry run leaves its rows pending and looks again every hour; `mode = "live"` takes them at once.
+An incremental dry run leaves its rows pending and looks again every hour. Full reconciliation in dry-run mode
+skips the outbox. Starting in `mode = "live"` processes outstanding rows for the mapped projects.
 
 **Jira to hub.** A Forge app built with Forge Remote calls hub-web `POST /api/jira/forge/events` (issue created,
 updated, deleted) and `POST /api/jira/forge/tick` (scheduled); hub-web passes the body and the two Forge headers to hub
@@ -108,7 +111,21 @@ carries a hub-ref label of this install (the hub's own issue, adopted by the nex
 does not know is ignored; a deletion event cancels its ticket (a 404 alone does not: Jira answers it for an issue the
 app cannot see, too). A tick re-reads the issues
 of the mapped projects updated since the newest `imported_updated_at` minus 10 minutes, which covers lost events.
-Links made in Jira are not pulled.
+The incremental tracker does not read links made in Jira.
+
+With `full_reconciliation = true`, each scheduled tick enumerates all visible issues of each mapped Jira project.
+The worker imports historical issues and keeps the Jira issue ID alongside the current key. The first scan pairs
+seeded tickets by key. If Jira resolves an old seeded key to a current issue in the same project snapshot, the
+worker adopts the old ticket. Later scans find the same Hub ticket by its Jira ID after a key change. Issue edits
+use the same outbox and conflict rules as the incremental tracker. Missing issues require a verified deletion event
+before their Hub tickets are cancelled.
+
+The published Jira snapshot preserves typed issue links, their direction, link and endpoint IDs, cross-project
+references, and `parent` relationships, including dependency cycles. Its last complete version is available on the
+Graph page and in the `jira` field of `GET /api/graph?project=<hub-project>&include_jira=true` and MCP `get_graph`
+with `include_jira: true`. It is independent of the scheduling graph. The existing `[links]` setting still controls
+which Hub scheduling links the tracker pushes to Jira. A failed or partial Jira scan does not replace the previous
+source snapshot. `dry_run` leaves the ticket and Jira snapshot data untouched.
 
 An install with a tracker must not also seed that tracker's project with `tickets/*.jsonl`: the seed owns the fields
 of its rows and would set the synced values back on every start.

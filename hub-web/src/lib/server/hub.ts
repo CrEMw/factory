@@ -72,7 +72,15 @@ export type GraphNode = {
   order: number;
 };
 export type GraphEdge = { id: number; src: string; dst: string; rel: string; state: string };
-export type Graph = { project?: string; root?: string; layers: number; truncated: boolean; nodes: GraphNode[]; edges: GraphEdge[] };
+type JiraIssueRef = { id: string; key: string | null };
+export type JiraGraph = {
+  jira_project: string;
+  synced_at: string;
+  issues: JiraIssueRef[];
+  links: { id: string; type: { id: string; name: string; inward: string; outward: string }; source: JiraIssueRef; target: JiraIssueRef }[];
+  parents: { child: JiraIssueRef; parent: JiraIssueRef }[];
+};
+export type Graph = { project?: string; root?: string; layers: number; truncated: boolean; nodes: GraphNode[]; edges: GraphEdge[]; jira?: JiraGraph[] };
 export type ProjectCount = { project: string; tickets: number };
 export type DocumentRow = {
   repo: string;

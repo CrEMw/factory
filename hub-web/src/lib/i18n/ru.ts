@@ -319,6 +319,7 @@ export const ru = {
   'tickets.next.prepare': 'готовиться к',
   'tickets.next.after': 'после',
   'tickets.graph.title': 'Граф',
+  'tickets.graph.jira': 'Связи из Jira',
   'tickets.graph.intro': 'Связи «блокирует» и «часть»: слева то, что делается раньше. Клик по тикету открывает его.',
   'tickets.graph.allProjects': 'все (нужен тикет)',
   'tickets.graph.rootPlaceholder': 'код, например z3',

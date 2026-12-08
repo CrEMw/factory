@@ -2909,14 +2909,14 @@ mod adopt_tests {
                 .collect::<Vec<_>>()
         );
         // The embedded catalog is that of 1000 alone (tools/test-pg-schema.sh); 1001_actor_meta.sql only adds,
-        // 1002_import_tickets.sql adds graph.import_tickets and replaces graph.import_links, 1003_tracker_sync.sql adds
-        // the schema sync and a trigger on public.ticket_change.
+        // Later migrations add import functions, the sync schema, and Jira identity columns and constraints.
         let diff = s.catalog_diff().await;
         assert!(
             diff.iter()
                 .all(|l| (l.starts_with("+ ") && l.contains("meta"))
                     || l.contains("graph.import_tickets(")
                     || l.contains("graph.import_links(")
+                    || (l.starts_with("+ ") && l.contains("jira_"))
                     || (l.starts_with("+ ") && l.contains("sync"))),
             "{diff:?}"
         );

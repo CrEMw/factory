@@ -156,16 +156,19 @@ export function filterRollingOut(want: Record<string, unknown>, res: ToolResult)
  * MCP get_graph: /api/graph with a slimmed response, no ticket summaries, only keys, kinds, rel and statuses
  * (spec "API and MCP"). depth 1..10, as in hub; with root hub ignores project.
  */
-export async function getGraph({ project, root, depth }: { project?: string; root?: string; depth?: number }): Promise<ToolResult> {
+export async function getGraph({ project, root, depth, include_jira }: { project?: string; root?: string; depth?: number; include_jira?: boolean }): Promise<ToolResult> {
   if (!project && !root) return fail('project or root is required');
-  const res = await call('GET', `/api/graph${qs({ project, root: root?.toLowerCase(), depth })}`);
+  if (include_jira && root) return fail('include_jira requires a project without a root');
+  const res = await call('GET', `/api/graph${qs({ project, root: root?.toLowerCase(), depth, include_jira })}`);
   if (res.isError) return res;
-  const g = JSON.parse(res.content[0].text) as { layers: number; truncated: boolean; nodes: Record<string, unknown>[]; edges: Record<string, unknown>[] };
+  const g = JSON.parse(res.content[0].text) as { layers: number; truncated: boolean; nodes: Record<string, unknown>[]; edges: Record<string, unknown>[]; jira?: unknown[] };
+  if (include_jira && g.jira === undefined) return fail(ROLLING_OUT);
   const slim = {
     layers: g.layers,
     truncated: g.truncated,
     nodes: g.nodes.map(({ code, project, status, priority, layer, order }) => ({ code, project, status, priority, layer, order })),
-    edges: g.edges.map(({ src, dst, rel, state }) => ({ src, dst, rel, state }))
+    edges: g.edges.map(({ src, dst, rel, state }) => ({ src, dst, rel, state })),
+    ...(include_jira ? { jira: g.jira } : {})
   };
   return { content: [{ type: 'text', text: JSON.stringify(slim) }] };
 }
@@ -352,8 +355,9 @@ export function hubMcpServer(userId?: string, repos: string[] = knownDocRepos(),
     {
       description:
         'Graph of blocks and part_of links: { layers, truncated, nodes: [{ code, project, status, priority, layer, order }], edges: [{ src, dst, rel, state }] }. ' +
-        'project: project tickets with links and their one-step neighbours; root: the ticket neighbourhood within depth steps (1..10, default 3), project is ignored with root. Layer 0 is done first.',
-      inputSchema: z.object({ project: project.optional(), root: code.optional(), depth: z.number().int().min(1).max(10).optional() })
+        'project: project tickets with links and their one-step neighbours; root: the ticket neighbourhood within depth steps (1..10, default 3), project is ignored with root. Layer 0 is done first. ' +
+        'With a project and include_jira=true, also returns the last complete Jira source snapshot with typed issue links and parents.',
+      inputSchema: z.object({ project: project.optional(), root: code.optional(), depth: z.number().int().min(1).max(10).optional(), include_jira: z.boolean().optional() })
     },
     getGraph
   );
