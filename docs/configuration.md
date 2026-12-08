@@ -130,7 +130,32 @@ source snapshot. `dry_run` leaves the ticket and Jira snapshot data untouched.
 An install with a tracker must not also seed that tracker's project with `tickets/*.jsonl`: the seed owns the fields
 of its rows and would set the synced values back on every start.
 
-The hub pod needs egress to `api.atlassian.com` and `forge.cdn.prod.atlassian-dev.net` on 443, and the entrance must let
+### Jira service account polling
+
+To run without Forge, remove `app_id` from `tracker.toml` and add a table at the end of the file.
+
+```toml
+[polling]
+credentials_file = "/var/run/secrets/hub-jira-oauth/credentials.json"
+interval_seconds = 300
+```
+
+Keep `full_reconciliation = true` for a complete graph. The worker starts its first scan immediately, then runs
+every `interval_seconds`. Outbound writes wait for the first successful scan. An absent issue stays in the Hub
+because a search cannot distinguish Jira deletion from a permissions change. Links and parents are refreshed
+from each complete snapshot.
+
+Provision an [Atlassian Cloud OAuth credential for a service account](https://support.atlassian.com/user-management/docs/create-oauth-2-0-credential-for-service-accounts/)
+and grant the account access to the mapped Jira project. `read:jira-work` is sufficient in `dry_run`. Live mode
+also uses `write:jira-work` and the project's issue creation, editing, transition and linking permissions. Store a
+JSON object with `client_id` and `client_secret` in the secret store. Set `secrets.remoteKeys.jiraOAuthCredentials`
+to that key. The chart mounts the file on the hub worker, which refreshes the access token itself and rereads the
+file at refresh. The hub pod needs HTTPS egress to `auth.atlassian.com` and `api.atlassian.com`. The Forge handlers
+return 404 in polling mode.
+
+### Forge Remote
+
+With `app_id`, the hub pod needs egress to `api.atlassian.com` and `forge.cdn.prod.atlassian-dev.net` on 443, and the entrance must let
 `/api/jira/forge/*` through without a person. A Forge manifest for such an app (check the keys against the Forge
 manifest reference of the Forge CLI you deploy with):
 
@@ -257,6 +282,7 @@ The chart reads secrets through External Secrets Operator.
 | `secrets.remoteKeys.cloudflaredToken` | `hub-cloudflared-token` | Run token of the Cloudflare tunnel. |
 | `secrets.remoteKeys.mailboxPathToken` | `null` | Mailbox path tokens (comma separated). `null`: no ExternalSecret, the mailbox answers 404. |
 | `secrets.remoteKeys.oidcClientSecret` | `null` | Client secret of the OIDC entrance, mounted as the file `AUTH_OIDC_CLIENT_SECRET_FILE` (ExternalSecret `hub-web-oidc`). `null`: none. |
+| `secrets.remoteKeys.jiraOAuthCredentials` | `null` | Jira service account credential JSON for tracker polling, mounted on hub at `/var/run/secrets/hub-jira-oauth/credentials.json`. |
 | `secrets.remoteKeys.callers` | `{hub-web: hub-caller-hub-web}` | Secret store key per hub caller. `hub-web` is required; every name in `hub.callers` needs an entry. |
 
 Changing a key makes ESO lose the secret.

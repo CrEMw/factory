@@ -11,10 +11,11 @@
 //! 10 min; `Retry-After` of a 429 pauses all calls); a push Jira will never take closes its row (`Rejected`), and a
 //! push queues its issue for a pull. `mode = "dry_run"` reads Jira and logs every write instead.
 //!
-//! Jira to hub: Forge Remote calls `POST /api/jira/events` (product events) and `POST /api/jira/tick` (scheduled) through
+//! Jira to hub: the service account mode uses scheduled Jira REST reads and OAuth client credentials. With Forge,
+//! Forge Remote calls `POST /api/jira/events` (product events) and `POST /api/jira/tick` (scheduled) through
 //! hub-web. Each call carries a Forge Invocation Token (FIT), checked here against the Forge JWKS (RS256, issuer, the app
 //! id as audience, expiry, the configured cloud id); anything else is 401. The call also carries the app system token
-//! (`x-forge-oauth-system`), the only credential of the Jira calls: kept in memory, so after a restart pushes wait for
+//! (`x-forge-oauth-system`), kept in memory, so after a restart pushes wait for
 //! the next Forge call. An event only queues the issue key; the worker reads the issue and applies summary and status
 //! as `service:jira` when `fields.updated` is newer than `imported_updated_at` and the ticket has no pending push (the hub
 //! wins). Only keys of mapped projects, only tickets of the mapped hub project. A created issue in a mapped project
@@ -22,10 +23,10 @@
 //! event cancels its ticket. A tick re-reads every issue of the mapped projects updated since the newest
 //! `imported_updated_at` minus 10 minutes, which covers lost events.
 //!
-//! shortcut: one worker per hub, no row lease (SKIP LOCKED); add one if the hub ever runs more than one replica.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -40,13 +41,13 @@ use axum::{
     http::{HeaderMap, StatusCode},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use reqwest::Method;
+use reqwest::{Method, header::AUTHORIZATION};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Transaction};
 use tracing::Instrument;
 
-use crate::{code_for, telemetry, tx};
+use crate::{code_for, telemetry, tracker_oauth::OAuth, tx};
 
 /// The FIT as hub-web passes it on: its own `authorization` header carries the hub caller secret.
 pub const FIT_HEADER: &str = "x-forge-invocation-token";
@@ -60,6 +61,7 @@ const STATUSES: [&str; 4] = ["open", "doing", "done", "cancelled"];
 /// Journal kinds that never mark (the trigger of 1003) and never show in the provenance.
 const QUIET_KINDS: [&str; 3] = ["seed", "service:tracker", "service:jira"];
 const EVERY: Duration = Duration::from_secs(2);
+const OAUTH_RETRY: Duration = Duration::from_secs(30);
 const BATCH: i64 = 20;
 const MAX_BACKOFF_SECS: i64 = 600;
 /// A dry run leaves its rows pending and looks at them again after this long; going live re-arms them.
@@ -82,10 +84,11 @@ pub struct Config {
     /// The Jira Cloud site id: API base and the FIT context.
     cloud_id: String,
     /// The Forge app id (`ari:cloud:ecosystem::app/<uuid>`): the FIT audience.
-    app_id: String,
+    app_id: Option<String>,
+    polling: Option<Polling>,
     #[serde(rename = "project")]
     projects: Vec<Project>,
-    /// Read the complete mapped projects on each Forge tick, including parent and issue links.
+    /// Read the complete mapped projects on each scheduled reconciliation, including parent and issue links.
     #[serde(default)]
     full_reconciliation: bool,
     /// Hub status to the name of a Jira status, all four.
@@ -97,6 +100,13 @@ pub struct Config {
     api_base: String,
     #[serde(skip)]
     jwks_url: String,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+struct Polling {
+    credentials_file: PathBuf,
+    interval_seconds: u64,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -122,7 +132,23 @@ impl Config {
                     .all(|b| b.is_ascii_hexdigit() || b == b'-'),
             "tracker.toml: cloud_id is a UUID"
         );
-        ensure!(!c.app_id.is_empty(), "tracker.toml: app_id is required");
+        ensure!(
+            matches!((&c.app_id, &c.polling), (Some(_), None) | (None, Some(_))),
+            "tracker.toml: configure app_id or [polling]"
+        );
+        if let Some(app_id) = &c.app_id {
+            ensure!(!app_id.trim().is_empty(), "tracker.toml: app_id is empty");
+        }
+        if let Some(polling) = &c.polling {
+            ensure!(
+                polling.credentials_file.is_absolute(),
+                "tracker.toml: polling.credentials_file must be an absolute path"
+            );
+            ensure!(
+                (30..=86400).contains(&polling.interval_seconds),
+                "tracker.toml: polling.interval_seconds must be between 30 and 86400"
+            );
+        }
         ensure!(
             !c.projects.is_empty(),
             "tracker.toml: at least one [[project]]"
@@ -253,6 +279,9 @@ pub struct Tracker {
     account: String,
     http: reqwest::Client,
     token: Mutex<Option<String>>,
+    oauth: Option<OAuth>,
+    /// Direct polling waits for the first successful reconciliation before sending pending writes.
+    poll_ready: AtomicBool,
     /// Issue keys to read, from events, the reconcile and pushes.
     inbox: Mutex<BTreeMap<String, Seen>>,
     reconcile: AtomicBool,
@@ -287,6 +316,11 @@ pub async fn start(
 
 impl Tracker {
     fn new(cfg: Config, account: &str) -> anyhow::Result<Self> {
+        let oauth = cfg
+            .polling
+            .as_ref()
+            .map(|p| OAuth::load(&p.credentials_file))
+            .transpose()?;
         Ok(Self {
             cfg,
             account: account.to_owned(),
@@ -295,6 +329,8 @@ impl Tracker {
                 .build()
                 .context("tracker http client")?,
             token: Mutex::new(None),
+            oauth,
+            poll_ready: AtomicBool::new(false),
             inbox: Mutex::new(BTreeMap::new()),
             reconcile: AtomicBool::new(true),
             pause_until: Mutex::new(None),
@@ -318,8 +354,22 @@ impl Tracker {
         }
         let mut every = tokio::time::interval(EVERY);
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut next_poll = Instant::now();
+        let poll_period = self
+            .cfg
+            .polling
+            .as_ref()
+            .map(|p| Duration::from_secs(p.interval_seconds));
         loop {
             every.tick().await;
+            let now = Instant::now();
+            if let Some(period) = poll_period
+                && now >= next_poll
+                && !self.paused()
+            {
+                self.reconcile.store(true, Ordering::Relaxed);
+                next_poll = now + period;
+            }
             if let Err(e) = self.round(&db).await {
                 tracing::warn!(error = format!("{e:#}"), "tracker round failed");
             }
@@ -370,16 +420,33 @@ impl Tracker {
         if self.paused() {
             return Ok(());
         }
-        // Every Jira call needs the app token; after a restart it comes with the next Forge call.
-        if self.token.lock().unwrap().is_none() {
+        if self.oauth.is_none() && self.token.lock().unwrap().is_none() {
             tracing::debug!("tracker waits for the app system token");
             return Ok(());
         }
-        if self.reconcile.swap(false, Ordering::Relaxed)
-            && let Err(e) = self.reconcile(db).await
-        {
-            self.reconcile.store(true, Ordering::Relaxed);
-            tracing::warn!(error = format!("{e:#}"), "tracker reconcile failed");
+        // Hold one worker round across rolling deployments. Ticket writes use their own transactions.
+        let mut lock = db.begin().await.context("begin tracker lock")?;
+        let acquired: bool = sqlx::query_scalar("select pg_try_advisory_xact_lock(193702, 0)")
+            .fetch_one(&mut *lock)
+            .await
+            .context("acquire tracker lock")?;
+        if !acquired {
+            return Ok(());
+        }
+        if self.reconcile.swap(false, Ordering::Relaxed) {
+            match self.reconcile(db).await {
+                Ok(()) => self.poll_ready.store(true, Ordering::Relaxed),
+                Err(e) => {
+                    // Direct polling retries on its schedule. Forge also retries after a failed catch-up.
+                    if self.oauth.is_none() {
+                        self.reconcile.store(true, Ordering::Relaxed);
+                    }
+                    tracing::warn!(error = format!("{e:#}"), "tracker reconcile failed");
+                }
+            }
+        }
+        if self.oauth.is_some() && !self.poll_ready.load(Ordering::Relaxed) {
+            return Ok(());
         }
         let inbox = std::mem::take(&mut *self.inbox.lock().unwrap());
         for (key, seen) in inbox {
@@ -412,6 +479,7 @@ impl Tracker {
             }
             self.process(db, seq).await?;
         }
+        lock.rollback().await.context("release tracker lock")?;
         Ok(())
     }
 
@@ -1253,7 +1321,7 @@ impl Tracker {
         }
     }
 
-    /// One Jira call with the app system token. `write`: logged instead in a dry run. 404 is `None`.
+    /// One authenticated Jira call. `write`: logged instead in a dry run. 404 is `None`.
     async fn send(
         &self,
         method: Method,
@@ -1265,17 +1333,24 @@ impl Tracker {
             tracing::info!(%method, path, body = body.map(|b| b.to_string()), "tracker dry_run: would write");
             return Ok(Some(Value::Null));
         }
-        let token = self
-            .token
-            .lock()
-            .unwrap()
-            .clone()
-            .context("no app system token yet: it comes with the next Forge call")?;
         let mut req = self
             .http
             .request(method.clone(), format!("{}{path}", self.cfg.api_base))
-            .bearer_auth(token)
             .header("accept", "application/json");
+        let authorization = if let Some(oauth) = &self.oauth {
+            let authorization = oauth.token().await?;
+            req = req.header(AUTHORIZATION, authorization.clone());
+            Some(authorization)
+        } else {
+            let token = self
+                .token
+                .lock()
+                .unwrap()
+                .clone()
+                .context("no app system token yet: it comes with the next Forge call")?;
+            req = req.bearer_auth(token);
+            None
+        };
         if let Some(b) = body {
             req = req
                 .header("content-type", "application/json")
@@ -1286,6 +1361,13 @@ impl Tracker {
             .await
             .with_context(|| format!("{method} {path}"))?;
         let status = res.status();
+        if status == StatusCode::UNAUTHORIZED
+            && let (Some(oauth), Some(authorization)) = (&self.oauth, authorization)
+        {
+            oauth.invalidate(&authorization).await;
+            *self.pause_until.lock().unwrap() = Some(Instant::now() + OAUTH_RETRY);
+            bail!("{method} {path}: Jira rejected the OAuth access token");
+        }
         let retry_after = res
             .headers()
             .get("retry-after")
@@ -1330,6 +1412,7 @@ impl Tracker {
 
     /// Checks the FIT and keeps the app system token it came with.
     async fn admit(&self, headers: &HeaderMap) -> Result<(), StatusCode> {
+        let app_id = self.cfg.app_id.as_deref().ok_or(StatusCode::NOT_FOUND)?;
         let fit = headers
             .get(FIT_HEADER)
             .and_then(|v| v.to_str().ok())
@@ -1339,7 +1422,7 @@ impl Tracker {
         if !keys.iter().any(|k| k.kid == kid) {
             keys = self.fetch_jwks().await;
         }
-        if let Err(why) = verify_fit(fit, &keys, &self.cfg.app_id, &self.cfg.cloud_id, now_secs()) {
+        if let Err(why) = verify_fit(fit, &keys, app_id, &self.cfg.cloud_id, now_secs()) {
             tracing::warn!(why, "forge invocation token rejected");
             return Err(StatusCode::UNAUTHORIZED);
         }
@@ -1600,6 +1683,13 @@ blocks = "Blocks"
 duplicates = "Duplicate"
 "#;
 
+    pub(super) fn polling_toml(credentials: &str) -> String {
+        TOML.replace(
+            "app_id = \"ari:cloud:ecosystem::app/00000000-0000-4000-8000-0000000000aa\"",
+            &format!("full_reconciliation = true\n\n[polling]\ncredentials_file = {credentials:?}\ninterval_seconds = 300"),
+        )
+    }
+
     #[test]
     fn config_parses_and_refuses_gaps() {
         let c = Config::parse(TOML).unwrap();
@@ -1618,6 +1708,21 @@ duplicates = "Duplicate"
             format!("{TOML}\nextra = 1\n"),
         ] {
             assert!(Config::parse(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn polling_is_an_alternative_to_forge() {
+        let text = polling_toml("/run/secrets/jira-oauth/credentials.json");
+        let c = Config::parse(&text).unwrap();
+        assert!(c.app_id.is_none());
+        assert_eq!(c.polling.unwrap().interval_seconds, 300);
+        for bad in [
+            format!("app_id = \"forge\"\n{text}"),
+            text.replace("interval_seconds = 300", "interval_seconds = 0"),
+            text.replace("/run/secrets/jira-oauth/", ""),
+        ] {
+            assert!(Config::parse(&bad).is_err());
         }
     }
 
@@ -1748,7 +1853,8 @@ duplicates = "Duplicate"
         let s = Signer::new("k1");
         let keys = [s.jwk.clone()];
         let now = 1_900_000_000;
-        let check = |jwt: &str| verify_fit(jwt, &keys, &c.app_id, &c.cloud_id, now);
+        let app_id = c.app_id.as_deref().unwrap();
+        let check = |jwt: &str| verify_fit(jwt, &keys, app_id, &c.cloud_id, now);
         assert_eq!(check(&s.sign(&claims(&c, now + 60))), Ok(()));
         assert_eq!(check(&s.sign(&claims(&c, now - 1))), Err("expired"));
         let mut aud = claims(&c, now + 60);
@@ -1782,7 +1888,7 @@ duplicates = "Duplicate"
         assert_eq!(check(&none), Err("alg is not RS256"));
         assert!(check("x.y").is_err());
         assert_eq!(
-            verify_fit(&good, &[], &c.app_id, &c.cloud_id, now),
+            verify_fit(&good, &[], app_id, &c.cloud_id, now),
             Err("unknown kid")
         );
     }
@@ -1807,6 +1913,21 @@ mod pg_tests {
         incomplete_snapshot: bool,
         snapshot_pages_read: usize,
         aliases: BTreeMap<String, String>,
+    }
+
+    impl Fake {
+        fn issue_key(&self, reference: &str) -> String {
+            self.aliases
+                .get(reference)
+                .cloned()
+                .or_else(|| {
+                    self.issues
+                        .iter()
+                        .find(|(_, issue)| issue["id"].as_str() == Some(reference))
+                        .map(|(key, _)| key.clone())
+                })
+                .unwrap_or_else(|| reference.to_owned())
+        }
     }
 
     type Shared = Arc<Mutex<Fake>>;
@@ -1839,8 +1960,7 @@ mod pg_tests {
             if let Some(r) = throttled(&mut f) {
                 return r;
             }
-            let key = f.aliases.get(&k).unwrap_or(&k);
-            match f.issues.get(key) {
+            match f.issues.get(&f.issue_key(&k)) {
                 Some(i) => axum::Json(i.clone()).into_response(),
                 None => StatusCode::NOT_FOUND.into_response(),
             }
@@ -1856,7 +1976,8 @@ mod pg_tests {
             }
             f.writes.push(format!("PUT {k} {body}"));
             let b: Value = serde_json::from_str(&body).unwrap();
-            let i = f.issues.get_mut(&k).unwrap();
+            let key = f.issue_key(&k);
+            let i = f.issues.get_mut(&key).unwrap();
             if let Some(sum) = b["fields"]["summary"].as_str() {
                 i["fields"]["summary"] = json!(sum);
             }
@@ -1889,7 +2010,8 @@ mod pg_tests {
                 "21" => "In Progress",
                 _ => "Done",
             };
-            f.issues.get_mut(&k).unwrap()["fields"]["status"]["name"] = json!(name);
+            let key = f.issue_key(&k);
+            f.issues.get_mut(&key).unwrap()["fields"]["status"]["name"] = json!(name);
             StatusCode::NO_CONTENT
         }
         async fn property(
@@ -1899,7 +2021,8 @@ mod pg_tests {
         ) -> StatusCode {
             let mut f = s.lock().unwrap();
             f.writes.push(format!("PROPERTY {k} {p}"));
-            f.issues.get_mut(&k).unwrap()["properties"][p] = serde_json::from_str(&body).unwrap();
+            let key = f.issue_key(&k);
+            f.issues.get_mut(&key).unwrap()["properties"][p] = serde_json::from_str(&body).unwrap();
             StatusCode::OK
         }
         async fn create(State(s): State<Shared>, body: String) -> axum::Json<Value> {
@@ -1923,7 +2046,12 @@ mod pg_tests {
             f.issues.insert(key.clone(), i);
             axum::Json(json!({"key": key}))
         }
-        async fn search(State(s): State<Shared>, body: String) -> axum::Json<Value> {
+        async fn search(
+            State(s): State<Shared>,
+            headers: HeaderMap,
+            body: String,
+        ) -> axum::Json<Value> {
+            assert_eq!(headers.get(AUTHORIZATION).unwrap(), "Bearer app-token");
             let mut f = s.lock().unwrap();
             let b: Value = serde_json::from_str(&body).unwrap();
             let jql = b["jql"].as_str().unwrap();
@@ -1976,6 +2104,12 @@ mod pg_tests {
             StatusCode::NO_CONTENT
         }
         let app = Router::new()
+            .route(
+                "/oauth/token",
+                post(|| async {
+                    axum::Json(json!({"access_token": "app-token", "token_type": "Bearer", "expires_in": 3600}))
+                }),
+            )
             .route("/rest/api/3/issue/{k}", get(get_issue).put(put_issue))
             .route(
                 "/rest/api/3/issue/{k}/transitions",
@@ -2608,6 +2742,71 @@ mod pg_tests {
             "the rename never creates a duplicate and absence never deletes"
         );
         assert!(fake.lock().unwrap().writes.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
+    async fn oauth_polling_reconciles_and_pushes_without_forge() {
+        let db = crate::pg_tests::db().await;
+        let (base, fake) = fake().await;
+        let path = std::env::temp_dir().join(format!(
+            "hub-test-tracker-oauth-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            r#"{"client_id":"test-client","client_secret":"test-secret"}"#,
+        )
+        .unwrap();
+        let mut cfg = Config::parse(
+            &polling_toml(path.to_str().unwrap())
+                .replace("hub = \"widgets\"", "hub = \"trk-poll\""),
+        )
+        .unwrap();
+        cfg.api_base = base.clone();
+        let mut t = Tracker::new(cfg, "demo").unwrap();
+        t.oauth = Some(OAuth::with_endpoint(&path, format!("{base}/oauth/token")).unwrap());
+        let t = Arc::new(t);
+        fake.lock().unwrap().issues.insert(
+            "WID-740".into(),
+            identified_issue("WID-740", 7401, "Jira summary"),
+        );
+        t.prepare(&db).await.unwrap();
+        let mut holder = db.begin().await.unwrap();
+        sqlx::query("select pg_advisory_xact_lock(193702, 0)")
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        t.round(&db).await.unwrap();
+        assert_eq!(fake.lock().unwrap().snapshot_pages_read, 0);
+        holder.rollback().await.unwrap();
+
+        assert_eq!(
+            tick(Extension(Some(t.clone())), HeaderMap::new()).await,
+            StatusCode::NOT_FOUND
+        );
+        t.round(&db).await.unwrap();
+        let code: String = sqlx::query_scalar(
+            "select code from tickets where project = 'trk-poll' and jira_issue_id = '7401'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        write(
+            &db,
+            "agent",
+            "update tickets set summary = 'Hub summary' where code = $1",
+            &[&code],
+        )
+        .await;
+        t.round(&db).await.unwrap();
+        assert_eq!(
+            fake.lock().unwrap().issues["WID-740"]["fields"]["summary"],
+            "Hub summary"
+        );
+        assert_eq!(fake.lock().unwrap().snapshot_pages_read, 1);
+        assert!(t.token.lock().unwrap().is_none());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]

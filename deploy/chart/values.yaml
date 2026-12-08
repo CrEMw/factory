@@ -21,6 +21,8 @@ secrets:
     # Client secret of the OIDC entrance; null: no ExternalSecret, and the entrance needs no secret or is off. hub-web
     # reads it as a file (AUTH_OIDC_CLIENT_SECRET_FILE) at start: a new value takes effect on the next restart.
     oidcClientSecret: null
+    # Jira service-account credentials as one JSON document. Null leaves the credential volume disabled.
+    jiraOAuthCredentials: null
     # One per hub caller: the file name in the volume callers. hub-web always, the others from hub.callers.
     callers:
       hub-web: hub-caller-hub-web
