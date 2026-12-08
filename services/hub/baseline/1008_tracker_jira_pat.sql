@@ -6,7 +6,8 @@ CREATE TABLE sync.jira_pat_projects (
 );
 
 CREATE TABLE sync.jira_pat_pending (
-    change_id bigint PRIMARY KEY REFERENCES public.ticket_change(id),
+    -- The journal trigger supplies the ID; keep the journal's own TRUNCATE guard reachable.
+    change_id bigint PRIMARY KEY,
     account text NOT NULL,
     ticket_seq bigint NOT NULL REFERENCES public.tickets(seq),
     hub_project text NOT NULL,
