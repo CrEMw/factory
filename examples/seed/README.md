@@ -8,6 +8,9 @@ AppHost run seeds from it, and a new install can start from it.
 - `components.toml`: components, `graph.import_components`;
 - `scopes.toml`: plan scopes, `plan.import_scopes`;
 - `repositories.toml`: registry of document repositories, `public.import_document_repositories`;
+- `delivery.json` (optional): repository and pull request references for the delivery graph. Use a project slug,
+  repository names in `owner/repo` form and GitHub pull request numbers. `issues` holds canonical Jira issue URLs,
+  and `replit_tasks` holds verified task IDs or URLs. Both lists may be empty when a source has no verified link.
 - `tickets/*.jsonl` (optional): tickets of an outside tracker keyed by their external key `legacy_id`, in ascending
   file name order, `graph.import_tickets`. One JSON object per line: `legacy_id`, `project` and `summary` are
   required; `body` (markdown, best with the canonical external URL), `status` (`open`, `doing`, `done`,
@@ -25,6 +28,26 @@ AppHost run seeds from it, and a new install can start from it.
 
 The import only adds and updates: a row removed from a file stays in the database. Without the directory, or with
 no seed file in it, hub starts without seeds; with `HUB_SEED_REQUIRED=true` it does not start.
+
+For example, `delivery.json` can contain:
+
+```json
+{
+  "project": "demo",
+  "repositories": [{
+    "name": "acme/widgets",
+    "pull_requests": [{
+      "number": 7,
+      "issues": ["https://acme.atlassian.net/browse/WORK-42"],
+      "replit_tasks": []
+    }]
+  }]
+}
+```
+
+Read it through MCP with `get_graph` and `view: "delivery"`. The `total`, `offset` and `limit` apply to pull requests.
+You can filter by project or repository. Each page includes the matching repositories and all endpoints of its edges.
+An edge identifies each endpoint by its kind and key.
 
 `hub.seed.files` in the chart becomes the ConfigMap `hub-seed`, and a ConfigMap holds at most 1 MiB: a large ticket
 import (thousands of tickets with bodies) may not fit there.

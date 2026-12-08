@@ -134,6 +134,42 @@ test('getGraph: needs project or root, sends the query to hub and slims the answ
   }
 });
 
+test('getGraph delivery view returns typed nodes, relations and the pull request page', async () => {
+  process.env.HUB_HTTP = 'http://hub.test';
+  delete process.env.HUB_CALLER_SECRET_FILE;
+  const warn = mock.method(console, 'warn', () => {});
+  const repository = 'https://github.com/acme/widgets';
+  const pullRequest = `${repository}/pull/7`;
+  const issue = 'https://acme.atlassian.net/browse/WORK-42';
+  const task = '42';
+  const delivery = {
+    total: 4, offset: 2, limit: 2,
+    nodes: [
+      { kind: 'repository', key: repository },
+      { kind: 'pull_request', key: pullRequest },
+      { kind: 'jira_issue', key: issue },
+      { kind: 'replit_task', key: task }
+    ],
+    edges: [
+      { src: pullRequest, src_kind: 'pull_request', dst: repository, dst_kind: 'repository', rel: 'in_repository' },
+      { src: pullRequest, src_kind: 'pull_request', dst: issue, dst_kind: 'jira_issue', rel: 'tracks' },
+      { src: pullRequest, src_kind: 'pull_request', dst: task, dst_kind: 'replit_task', rel: 'from_replit_task' }
+    ]
+  };
+  const fetchMock = mock.method(globalThis, 'fetch', async (_url: string) => new Response(JSON.stringify(delivery)));
+  try {
+    const graph = await getGraph({ view: 'delivery', project: 'demo', repo: 'acme/widgets', offset: 2, limit: 2 });
+    assert.deepEqual(JSON.parse(graph.content[0].text), delivery);
+    assert.equal(fetchMock.mock.calls[0].arguments[0], 'http://hub.test/api/delivery-graph?project=demo&repo=acme%2Fwidgets&offset=2&limit=2');
+    assert.equal((await getGraph({ view: 'delivery', root: 'abc' })).isError, true);
+    assert.equal((await getGraph({ project: 'demo', repo: 'acme/widgets' })).isError, true);
+    assert.equal(fetchMock.mock.calls.length, 1);
+  } finally {
+    fetchMock.mock.restore();
+    warn.mock.restore();
+  }
+});
+
 // Estimate and WSJF are written by PUT on behalf of the agent, plan and next task are read without an actor.
 test('set_estimate and set_wsjf go as PUT with the agent; get_plan and next_task read without an actor', async () => {
   process.env.HUB_HTTP = 'http://hub.test';

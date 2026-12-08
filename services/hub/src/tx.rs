@@ -52,8 +52,7 @@ pub(crate) struct Actor {
 }
 
 impl Actor {
-    /// A seed writer; the startup seeds set their actor in SQL, so only the tests build one here.
-    #[cfg(test)]
+    /// A seed writer for a startup import or a fixture.
     pub fn seed(id: &str) -> Self {
         Self {
             id: id.to_owned(),

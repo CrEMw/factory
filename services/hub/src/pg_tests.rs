@@ -600,6 +600,256 @@ async fn seed_links_and_graph_layout() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+#[tokio::test]
+#[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
+async fn delivery_graph_returns_an_empty_page_for_an_unknown_repository() {
+    let app = app(db().await, callers::Callers::default());
+    let (status, graph) = call(
+        &app,
+        "GET",
+        "/api/delivery-graph?project=widgets&repo=example/absent&offset=2&limit=1",
+        "human",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        graph,
+        json!({"nodes": [], "edges": [], "total": 0, "offset": 2, "limit": 1})
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
+async fn delivery_seed_is_idempotent_and_graph_pages_pull_requests() {
+    if migrations::Source::from_env().unwrap() != migrations::Source::Baseline {
+        return;
+    }
+    let db = db().await;
+    let app = app(db.clone(), callers::Callers::default());
+    new_ticket(
+        &app,
+        "delivery project",
+        json!({"project": "delivery-test"}),
+    )
+    .await;
+    let example = json!({"project": "delivery-test", "repositories": [
+        {"name": "Example/Delivery", "pull_requests": [
+            {"number": 1, "issues": ["https://example.atlassian.net/browse/TEST-7", "https://example.atlassian.net/browse/TEST-7/"],
+             "replit_tasks": ["DEADBEEF-0000-4000-8000-0123456789AB", "deadbeef-0000-4000-8000-0123456789ab"]},
+            {"number": 2, "replit_tasks": ["https://replit.com/@example/widget", "123456", "delivery-test"]}
+        ]},
+        {"name": "example/delivery-empty"}
+    ]});
+    let load = async |offset| {
+        call(
+            &app,
+            "GET",
+            &format!("/api/delivery-graph?project=delivery-test&offset={offset}&limit=1"),
+            "human",
+            Value::Null,
+        )
+        .await
+    };
+    let text = example.to_string();
+    let mut reversed = example;
+    reversed["repositories"].as_array_mut().unwrap().reverse();
+    let reversed = reversed.to_string();
+    let (a, b) = tokio::join!(
+        crate::delivery_graph::seed(&db, Some(&text)),
+        crate::delivery_graph::seed(&db, Some(&reversed)),
+    );
+    a.unwrap();
+    b.unwrap();
+    let (status, page) = load(0).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["total"], 2);
+    let nodes = page["nodes"].as_array().unwrap();
+    let edges = page["edges"].as_array().unwrap();
+    assert_eq!(nodes.len(), 6);
+    assert_eq!(edges.len(), 5);
+    assert!(edges.contains(&json!({"src":"https://github.com/example/delivery/pull/1", "src_kind":"pull_request", "dst":"https://example.atlassian.net/browse/TEST-7", "dst_kind":"jira_issue", "rel":"tracks"})), "{edges:?}");
+    assert!(nodes.contains(
+        &json!({"kind":"repository", "key":"https://github.com/example/delivery-empty"})
+    ));
+    assert!(
+        nodes
+            .contains(&json!({"kind":"replit_task", "key":"deadbeef-0000-4000-8000-0123456789ab"}))
+    );
+    assert!(
+        nodes
+            .iter()
+            .all(|n| n["key"] != "https://github.com/example/delivery/pull/2")
+    );
+
+    let (_, second) = load(1).await;
+    assert_eq!(second["total"], 2);
+    assert!(second["nodes"].as_array().unwrap().contains(
+        &json!({"kind":"pull_request", "key":"https://github.com/example/delivery/pull/2"})
+    ));
+    assert!(
+        second["nodes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"kind":"replit_task", "key":"123456"}))
+    );
+    assert!(
+        second["nodes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"kind":"replit_task", "key":"delivery-test"}))
+    );
+    assert!(
+        second["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["dst"] == "delivery-test" && e["dst_kind"] == "replit_task")
+    );
+    assert!(
+        second["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["dst"] == "delivery-test" && e["dst_kind"] == "project")
+    );
+    let (_, last) = load(2).await;
+    assert_eq!(last["total"], 2);
+    assert_eq!(last["nodes"].as_array().unwrap().len(), 3);
+    assert_eq!(last["edges"].as_array().unwrap().len(), 2);
+
+    crate::delivery_graph::seed(&db, Some(&text)).await.unwrap();
+    let writes: i64 =
+        sqlx::query_scalar("select count(*) from graph.edge where created_by = 'seed:delivery'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(writes, 9);
+    let (_, repeated) = load(0).await;
+    assert_eq!(page, repeated);
+
+    let forged = json!({
+        "src": {"kind": "pull_request", "key": "https://github.com/example/delivery/pull/2"},
+        "dst": {"kind": "jira_issue", "key": "https://example.atlassian.net/browse/TEST-7"},
+        "rel": "tracks"
+    });
+    let (status, error) = call(&app, "POST", "/api/edges", "human", forged).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
+    assert_eq!(error["error"], "delivery_seed_required");
+    let relationship: i64 = sqlx::query_scalar(
+        "select id from graph.edge where created_by = 'seed:delivery' and rel = 'tracks'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    let (status, error) = call(
+        &app,
+        "POST",
+        &format!("/api/edges/{relationship}/close"),
+        "agent",
+        json!({"reason":"removed"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
+    assert_eq!(error["error"], "delivery_seed_required");
+    let mut t = tx::begin(&db, &tx::Actor::seed("seed:unrelated"))
+        .await
+        .unwrap();
+    let error = sqlx::query("update graph.edge set valid_to = now(), close_reason = 'removed', closed_by = 'test' where id = $1")
+        .bind(relationship).execute(&mut *t).await.unwrap_err();
+    assert_eq!(
+        error.as_database_error().unwrap().code().as_deref(),
+        Some("GRDEL")
+    );
+    t.rollback().await.unwrap();
+
+    let (_, only_repo) = call(
+        &app,
+        "GET",
+        "/api/delivery-graph?repo=EXAMPLE/DELIVERY-EMPTY",
+        "human",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(only_repo["total"], 0);
+    assert_eq!(only_repo["nodes"].as_array().unwrap().len(), 2);
+    let (_, wrong_project) = call(
+        &app,
+        "GET",
+        "/api/delivery-graph?repo=example/delivery&project=widgets",
+        "human",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(wrong_project["nodes"], json!([]));
+
+    let bad_refs = [
+        json!({"number": 0}),
+        json!({"number": 3, "issues": ["https://example.com/browse/TEST-7"]}),
+        json!({"number": 3, "issues": ["https://example.atlassian.net/browse/TEST-7?query=invalid"]}),
+        json!({"number": 3, "replit_tasks": ["https://example.com/@example/widget"]}),
+        json!({"number": 3, "replit_tasks": ["https://replit.com/@example/widget?query=invalid"]}),
+    ];
+    for pr in bad_refs {
+        let invalid = json!({"project": "delivery-test", "repositories": [
+            {"name":"example/rollback"}, {"name":"example/delivery", "pull_requests":[pr]}
+        ]});
+        assert!(
+            crate::delivery_graph::seed(&db, Some(&invalid.to_string()))
+                .await
+                .is_err(),
+            "{invalid}"
+        );
+    }
+    let (_, after_invalid) = load(0).await;
+    assert_eq!(page, after_invalid);
+    let (status, _) = call(
+        &app,
+        "GET",
+        "/api/delivery-graph?limit=0",
+        "human",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        call(&app, "POST", "/api/delivery-graph", "human", Value::Null)
+            .await
+            .0,
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+
+    let another_repo = json!({"project": "delivery-test", "repositories": [
+        {"name": "example/z-delivery", "pull_requests": [{"number": 3}]}
+    ]});
+    crate::delivery_graph::seed(&db, Some(&another_repo.to_string()))
+        .await
+        .unwrap();
+    let (status, page) = call(
+        &app,
+        "GET",
+        "/api/delivery-graph?project=delivery-test&limit=2",
+        "human",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let prs: Vec<_> = page["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|n| n["kind"] == "pull_request")
+        .map(|n| n["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        prs,
+        [
+            "https://github.com/example/delivery/pull/1",
+            "https://github.com/example/z-delivery/pull/3"
+        ]
+    );
+}
+
 /// Step 2.6: repository registry from the seed on a real Postgres as role hub. The registry of db() is there already (nothing
 /// is written), another seed adds acme/gadgets once, a repeat changes nothing, nothing is deleted.
 #[tokio::test]
@@ -2910,14 +3160,15 @@ mod adopt_tests {
         );
         // The embedded catalog is that of 1000 alone (tools/test-pg-schema.sh); 1001_actor_meta.sql only adds,
         // 1002_import_tickets.sql adds graph.import_tickets and replaces graph.import_links, 1003_tracker_sync.sql adds
-        // the schema sync and a trigger on public.ticket_change.
+        // the schema sync and a trigger on public.ticket_change, and 1004_delivery_graph.sql adds the delivery edge guard.
         let diff = s.catalog_diff().await;
         assert!(
             diff.iter()
                 .all(|l| (l.starts_with("+ ") && l.contains("meta"))
                     || l.contains("graph.import_tickets(")
                     || l.contains("graph.import_links(")
-                    || (l.starts_with("+ ") && l.contains("sync"))),
+                    || (l.starts_with("+ ")
+                        && (l.contains("sync") || l.contains("delivery_edge_guard")))),
             "{diff:?}"
         );
         assert_eq!(s.adopt(&expected()).await.unwrap(), Outcome::AlreadyAdopted);

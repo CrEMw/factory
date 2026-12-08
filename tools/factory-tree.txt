@@ -216,6 +216,7 @@ services/hub/baseline/1000_baseline.sql
 services/hub/baseline/1001_actor_meta.sql
 services/hub/baseline/1002_import_tickets.sql
 services/hub/baseline/1003_tracker_sync.sql
+services/hub/baseline/1004_delivery_graph.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/pg-schema.sql
@@ -245,6 +246,7 @@ services/hub/src/ccpm/schedule.rs
 services/hub/src/ccpm/tests.rs
 services/hub/src/ccpm/wsjf.rs
 services/hub/src/config.rs
+services/hub/src/delivery_graph.rs
 services/hub/src/documents.rs
 services/hub/src/graph.rs
 services/hub/src/graph_view.rs
