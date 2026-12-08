@@ -78,3 +78,4 @@ RUN --mount=type=bind,source=.tools/package.json,target=/in/.tools/package.json 
     && git config --global --add safe.directory '*'
 WORKDIR /workspace
 COPY tools/meeting-sync.mjs tools/meeting-enrich.mjs tools/meeting-worker.mjs /opt/factory/
+COPY tools/delivery-worker.mjs /opt/factory/

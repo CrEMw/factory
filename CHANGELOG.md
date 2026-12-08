@@ -6,6 +6,13 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-08
+
+### Added
+
+- An opt-in delivery CronJob reads GitHub pull requests and verifies Jira references with read-only machine credentials.
+  The internal importer adds verified delivery relationships without restarting the Hub.
+
 ## [0.8.0] - 2026-12-08
 
 ### Added

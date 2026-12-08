@@ -84,6 +84,22 @@ the worker configuration once the graph owns the series you want the worker to s
 The database protects graph-owned series during a binary rollback. Resume their imports with a graph-aware Hub and
 worker.
 
+### Scheduled delivery import
+
+Enable `deliverySync` with a signed `factory-tools` image digest. Its CronJob runs hourly at minute 17 UTC by default.
+Add `hub-delivery` to `hub.callers` with its secret store key in `secrets.remoteKeys.callers`. That caller can only
+publish a delivery import to the internal Hub API. The job needs HTTPS to the GitHub and Atlassian APIs and access to
+`hub-service` on port 8000. Mount the source credentials through `deliverySync.remoteKeys`.
+
+Set `deliverySync.config` with the project slug (`project`), GitHub repository names (`repositories`),
+`github_app_id`, `github_installation_id`, and `jira_sites`. Each Jira site is keyed by its hostname and has a `cloud_id`
+and a list of allowed `projects`. Install the GitHub App on the listed repositories with pull request read access.
+Grant the Jira service account read access to those projects and an OAuth 2.0 credential scoped to Jira reads.
+
+Each complete pass imports open pull requests, recent merges and their verified Jira and Replit references. The import
+is additive and safe to repeat. Previously recorded relationships remain available as delivery history.
+Set `deliverySync.suspend: true` before disabling the feature in an installation that retains untracked resources.
+
 ### Tracker sync
 
 Two-way sync of hub tickets with the issues of an outside tracker; Jira Cloud is the only kind so far. It is off unless

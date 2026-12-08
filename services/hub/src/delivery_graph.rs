@@ -4,7 +4,9 @@
 use anyhow::{Context, ensure};
 use axum::{
     Json,
+    body::Bytes,
     extract::{Query, State},
+    http::StatusCode,
 };
 use reqwest::Url;
 use serde::Deserialize;
@@ -13,6 +15,10 @@ use sqlx::{PgPool, Postgres, Transaction};
 use tracing::Instrument;
 
 use crate::{AppError, bad, non_empty, query::valid_repo, telemetry, tx, valid_project};
+
+pub(crate) const IMPORT_PATH: &str = "/api/delivery-graph/import";
+pub(crate) const IMPORT_CALLER: &str = "hub-delivery";
+pub(crate) const IMPORT_LIMIT: usize = 512 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -111,8 +117,8 @@ fn replit_key(raw: &str) -> Option<String> {
 }
 
 impl Seed {
-    fn parse(text: &str) -> anyhow::Result<Self> {
-        let mut seed: Seed = serde_json::from_str(text).context("parse delivery.json")?;
+    fn parse(text: &[u8]) -> anyhow::Result<Self> {
+        let mut seed: Seed = serde_json::from_slice(text).context("parse delivery.json")?;
         ensure!(
             valid_project(&seed.project),
             "delivery.json: invalid project slug"
@@ -166,7 +172,20 @@ async fn edge(
 
 pub async fn seed(db: &PgPool, text: Option<&str>) -> anyhow::Result<()> {
     let Some(text) = text else { return Ok(()) };
-    let seed = Seed::parse(text)?;
+    let seed = Seed::parse(text.as_bytes())?;
+    ensure!(apply(db, seed).await?, "delivery.json: unknown project");
+    Ok(())
+}
+
+pub(crate) async fn import(State(db): State<PgPool>, body: Bytes) -> Result<StatusCode, AppError> {
+    let seed = Seed::parse(&body).map_err(|_| bad("invalid delivery graph"))?;
+    if !apply(&db, seed).await? {
+        return Err(bad("invalid delivery graph"));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn apply(db: &PgPool, seed: Seed) -> anyhow::Result<bool> {
     let mut t = db.begin().await.context("begin delivery seed")?;
     tx::set_actor(&mut t, &tx::Actor::seed("seed:delivery")).await?;
     // Two rolling replicas can start with different versions of the same seed file.
@@ -174,7 +193,7 @@ pub async fn seed(db: &PgPool, text: Option<&str>) -> anyhow::Result<()> {
         .execute(&mut *t)
         .await
         .context("lock delivery seed")?;
-    let project = sqlx::query_scalar(
+    let Some(project) = sqlx::query_scalar(
         "select id from graph.node where account = public.instance_account() \
         and kind = 'project' and key = $1 and retired_at is null",
     )
@@ -182,7 +201,9 @@ pub async fn seed(db: &PgPool, text: Option<&str>) -> anyhow::Result<()> {
     .fetch_optional(&mut *t)
     .await
     .context("read delivery project")?
-    .context("delivery.json: unknown project")?;
+    else {
+        return Ok(false);
+    };
     for repo in seed.repositories {
         let repo_id = node(&mut t, "repository", &repo.name).await?;
         edge(&mut t, "in_project", repo_id, project).await?;
@@ -205,7 +226,7 @@ pub async fn seed(db: &PgPool, text: Option<&str>) -> anyhow::Result<()> {
         }
     }
     t.commit().await.context("commit delivery seed")?;
-    Ok(())
+    Ok(true)
 }
 
 #[derive(Deserialize)]

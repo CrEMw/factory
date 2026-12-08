@@ -51,6 +51,7 @@ deploy/chart/templates/hub/db-hub.yaml
 deploy/chart/templates/hub/db-migrate.yaml
 deploy/chart/templates/hub/db-podmonitor.tpl
 deploy/chart/templates/hub/db.yaml
+deploy/chart/templates/hub/delivery-sync.tpl
 deploy/chart/templates/hub/deployment.yaml
 deploy/chart/templates/hub/meeting-sync.tpl
 deploy/chart/templates/hub/seed.yaml
@@ -77,6 +78,7 @@ deploy/overlay/templates/hub/db-hub.yaml
 deploy/overlay/templates/hub/db-migrate.yaml
 deploy/overlay/templates/hub/db-podmonitor.tpl
 deploy/overlay/templates/hub/db.yaml
+deploy/overlay/templates/hub/delivery-sync.tpl
 deploy/overlay/templates/hub/deployment.yaml
 deploy/overlay/templates/hub/meeting-sync.tpl
 deploy/overlay/templates/hub/seed.yaml
@@ -293,6 +295,7 @@ tools/Dockerfile
 tools/canonical-bodies.sh
 tools/chart.sh
 tools/check.sh
+tools/delivery-worker.mjs
 tools/doc-sync-client.mjs
 tools/doc-sync-client.test.mjs
 tools/factory-tree.txt
@@ -305,6 +308,7 @@ tools/test-agent-mailbox.mjs
 tools/test-baseline-pglite.mjs
 tools/test-build-context.mjs
 tools/test-canonical-bodies.mjs
+tools/test-delivery-worker.mjs
 tools/test-doc-sync-client.mjs
 tools/test-document-graph.mjs
 tools/test-document-link-labels.mjs
