@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { publishMeetings } from './meeting-worker.mjs';
 
@@ -31,7 +32,18 @@ test('a late artifact or a ticket catalog change triggers precise reprocessing',
     secret: 'example-internal-test-secret-more-than-32', fetchImpl,
     embed: async (texts) => { embeddings += 1; return texts.map(() => [1, 0]); },
   };
+  const legacyRevision = createHash('sha256').update(JSON.stringify(['meeting-evidence-3', input.model,
+    input.dimensions, input.ticketProject, payload.series_title, payload.title, payload.starts_at,
+    null, null, payload.readers, payload.captures])).digest('hex');
+  const catalogRevision = createHash('sha256').update(JSON.stringify([{ legacy_id: 'EX-1', summary: ticketTitle }])).digest('hex');
+  const path = '/api/meetings/eng/call';
+  documents.set(path, { ...payload, properties: [
+    { key: 'source_revision', value: legacyRevision },
+    { key: 'ticket_catalog_revision', value: catalogRevision },
+  ] });
   assert.deepEqual(await publishMeetings(input), { published: 1, unchanged: 0, failed: 0 });
+  assert.deepEqual(documents.get(path).captures[0].embedding, [1, 0]);
+  assert.ok(documents.get(path).captures[0].properties.some(({ key, value }) => key === 'segment_count' && value === 1));
   assert.deepEqual(await publishMeetings(input), { published: 0, unchanged: 1, failed: 0 });
   payload.captures.push({ ...payload.captures[0], external_id: 'two' });
   assert.deepEqual(await publishMeetings(input), { published: 1, unchanged: 0, failed: 0 });

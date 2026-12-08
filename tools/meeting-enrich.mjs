@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 
-const VERSION = 'meeting-evidence-3';
+const VERSION = 'meeting-evidence-4';
 const hash = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const property = (key, value) => ({ key, value });
 const words = (value) => (value.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).join(' ');
@@ -41,6 +41,17 @@ function corroboratedTitle(anchor, nearby, titles) {
   return matches.length && (!matches[1] || matches[0].score - matches[1].score >= 0.15) ? matches[0] : null;
 }
 
+function meanEmbedding(segments) {
+  if (!segments.length) return undefined;
+  const sums = new Array(segments[0].embedding.length).fill(0);
+  for (const { embedding } of segments) {
+    for (let dimension = 0; dimension < sums.length; dimension += 1) {
+      sums[dimension] += embedding[dimension];
+    }
+  }
+  return sums.map((sum) => sum / segments.length);
+}
+
 export async function enrichMeeting(payload, catalog, { embed, model, dimensions, ticketProject }) {
   const catalogByKey = new Map(catalog.map((ticket) => [ticket.legacy_id.toUpperCase(), ticket]));
   const titles = uniqueTitles(catalog);
@@ -50,6 +61,10 @@ export async function enrichMeeting(payload, catalog, { embed, model, dimensions
   const ticketLinks = new Map();
   const segments = [];
   for (const capture of captures) {
+    capture.properties = [
+      property('analyzer_version', VERSION), property('embedding_model', model),
+      property('input_sha256', hash(capture.segments)), property('segment_count', capture.segments.length),
+    ];
     capture.segments.forEach((segment, index) => {
       const evidence = { explicit: new Set(), title: new Set() };
       for (const key of segment.text.toUpperCase().match(/\b[A-Z][A-Z0-9]+-\d+\b/g) ?? []) {
@@ -96,6 +111,7 @@ export async function enrichMeeting(payload, catalog, { embed, model, dimensions
   const vectors = await embed(inputs);
   if (vectors.length !== inputs.length) throw new Error('incomplete meeting embedding batch');
   segments.forEach((segment, index) => { segment.embedding = vectors[index + 2]; });
+  for (const capture of captures) capture.embedding = meanEmbedding(capture.segments);
   return {
     ...payload, captures, ticket_links: [...ticketLinks.values()],
     embeddings: { series: vectors[0], occurrence: vectors[1] },

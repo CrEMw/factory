@@ -29,6 +29,25 @@ test('links exact evidence automatically and keeps semantic-only matches as ment
   assert.ok(result.captures[0].segments[0].properties.some(({ key }) => key === 'decision_language'));
 });
 
+test('aggregates every cue within its own transcript and keeps capture properties typed', async () => {
+  const first = payload.captures[0];
+  const source = { ...payload, captures: [
+    { ...first, external_id: 'second', segments: first.segments.slice(1) }, first,
+  ] };
+  const result = await enrichMeeting(source, [], {
+    embed: async (inputs) => inputs.map((_, i) => [i + 1, (i + 1) * 2]), model: 'vectors', ticketProject: 'app',
+  });
+  const [whole, partial] = result.captures;
+  assert.deepEqual(whole.embedding, [3.5, 7]);
+  assert.deepEqual(partial.embedding, [5, 10]);
+  const properties = Object.fromEntries(whole.properties.map(({ key, value }) => [key, value]));
+  assert.equal(properties.segment_count, 2);
+  assert.equal(properties.embedding_model, 'vectors');
+  assert.match(properties.input_sha256, /^[a-f0-9]{64}$/);
+  assert.equal(first.embedding, undefined);
+  assert.equal(first.properties, undefined);
+});
+
 test('revision changes for captions, access and model, and ignores artifact arrival order', () => {
   const params = { model: 'embedding-v1', dimensions: 256, ticketProject: 'app' };
   const original = meetingRevision(payload, params);

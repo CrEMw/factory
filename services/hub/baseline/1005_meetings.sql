@@ -42,6 +42,8 @@ CREATE TABLE graph.meeting_capture (
     external_id text NOT NULL,
     source text NOT NULL,
     segments jsonb NOT NULL,
+    properties jsonb NOT NULL DEFAULT '[]'::jsonb,
+    embedding real[],
     PRIMARY KEY (account, series, occurrence, external_id),
     FOREIGN KEY (account, series, occurrence) REFERENCES graph.meeting_occurrence ON DELETE CASCADE
 );

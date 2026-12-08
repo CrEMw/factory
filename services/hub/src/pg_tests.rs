@@ -3250,7 +3250,8 @@ async fn meeting_import_retries_reconcile_and_respect_readers() {
     let path = "/api/meetings/synthetic/first";
     let input = json!({
         "series_title":"Synthetic series", "title":"Synthetic occurrence", "starts_at":"2026-01-05T13:00:00Z",
-        "readers":[reader_id], "captures":[{"source":"test", "external_id":"cap-1", "segments":[{
+        "readers":[reader_id], "captures":[{"source":"test", "external_id":"cap-1", "embedding":[0.25, 0.75],
+            "properties":[{"key":"segment_count","value":1}], "segments":[{
             "start_ms":100, "end_ms":250, "speaker":"Fixture", "text":"Synthetic evidence", "embedding":[0.5, 0.6],
             "properties":[{"key":"origin","value":"fixture"}]
         }]}], "ticket_links":[{"legacy_id":"MEET-1","relation":"discussed_in","capture_id":"cap-1","segment_index":0}],
@@ -3315,6 +3316,15 @@ async fn meeting_import_retries_reconcile_and_respect_readers() {
         .await;
         assert_eq!(r.0, StatusCode::OK, "{}", r.1);
     }
+    let (capture_properties, capture_embedding): (Value, Vec<f32>) = sqlx::query_as(
+        "select properties, embedding from graph.meeting_capture \
+         where series = 'synthetic' and occurrence = 'first' and external_id = 'cap-1'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(capture_properties, input["captures"][0]["properties"]);
+    assert_eq!(capture_embedding, vec![0.25, 0.75]);
     let graph_nodes: i64 = sqlx::query_scalar(
         "select count(*) from graph.node where (kind, key) in (('meeting_series', 'synthetic'), ('meeting', 'import/synthetic/first'))",
     )
@@ -3419,6 +3429,8 @@ async fn meeting_import_retries_reconcile_and_respect_readers() {
     assert_eq!(r.1["ticket_links"][0]["code"], ticket);
     assert_eq!(r.1["ticket_links"].as_array().unwrap().len(), 1);
     assert_eq!(r.1["captures"][0]["segment_count"], 1);
+    assert_eq!(r.1["captures"][0]["properties"], capture_properties);
+    assert!(r.1["captures"][0].get("embedding").is_none());
     assert!(r.1["captures"][0].get("segments").is_none());
     let r = request(
         "GET",
@@ -3442,6 +3454,22 @@ async fn meeting_import_retries_reconcile_and_respect_readers() {
     )
     .await;
     assert_eq!(r.1["items"][0]["code"], ticket);
+    for (field, value) in [
+        ("embedding", json!([])),
+        (
+            "properties",
+            json!([{"key":"duplicate","value":1}, {"key":"duplicate","value":true}]),
+        ),
+    ] {
+        let mut invalid = input.clone();
+        invalid["captures"][0][field] = value;
+        assert_eq!(
+            request("PUT", path.into(), "hub-meetings", String::new(), invalid)
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
     let mut invalid = input.clone();
     invalid["ticket_links"][0]["segment_index"] = json!(1);
     assert_eq!(

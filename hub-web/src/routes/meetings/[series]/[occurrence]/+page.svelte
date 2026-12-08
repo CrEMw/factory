@@ -108,6 +108,7 @@
     {:else}
       {#each meeting.captures as capture, captureIndex (capture.id)}
         <h3>{capture.source}</h3>
+        {#if capture.properties?.length}{@render properties(capture.properties)}{/if}
         {#if capture.segments?.length}
           <p class="muted">{t('meetings.segmentRange', {
             from: data.offset + 1,

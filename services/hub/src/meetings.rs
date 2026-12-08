@@ -61,6 +61,10 @@ struct Capture {
     source: String,
     external_id: String,
     segments: Vec<Segment>,
+    #[serde(default)]
+    properties: Vec<Property>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    embedding: Option<Vec<f32>>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -196,6 +200,8 @@ impl Import {
             {
                 return Err(bad("invalid or duplicate capture"));
             }
+            check_properties(&capture.properties)?;
+            check_embedding(capture.embedding.as_deref())?;
             for segment in &capture.segments {
                 if segment.start_ms < 0
                     || segment.end_ms < segment.start_ms
@@ -433,8 +439,9 @@ async fn replace_evidence(
     sqlx::query("delete from graph.meeting_capture where account = public.instance_account() and series = $1 and occurrence = $2 and external_id = any($3)")
         .bind(series).bind(occurrence).bind(&touched).execute(&mut **tx).await.context("reconcile meeting captures")?;
     sqlx::query(
-        "insert into graph.meeting_capture (series, occurrence, external_id, source, segments) \
-         select $1,$2,c.external_id,c.source,c.segments from jsonb_to_recordset($3) c(external_id text, source text, segments jsonb)",
+        "insert into graph.meeting_capture (series, occurrence, external_id, source, segments, properties, embedding) \
+         select $1,$2,c.external_id,c.source,c.segments,c.properties,c.embedding \
+         from jsonb_to_recordset($3) c(external_id text, source text, segments jsonb, properties jsonb, embedding real[])",
     )
     .bind(series).bind(occurrence).bind(DbJson(&input.captures))
     .execute(&mut **tx).await.context("save meeting captures")?;
@@ -605,6 +612,7 @@ struct CaptureOutput {
     external_id: String,
     source: String,
     segment_count: i32,
+    properties: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     segments: Option<Value>,
 }
@@ -659,7 +667,7 @@ pub(crate) async fn detail(
         .context("read visible meeting")?
         .ok_or(AppError::Client(StatusCode::NOT_FOUND, "meeting not found"))?;
     let captures = sqlx::query_as(
-        "select c.external_id as id,c.external_id,c.source,jsonb_array_length(c.segments) as segment_count, \
+        "select c.external_id as id,c.external_id,c.source,jsonb_array_length(c.segments) as segment_count,c.properties, \
          case when $3 then coalesce((select jsonb_agg(s.segment - 'embedding' order by s.idx) \
              from jsonb_array_elements(c.segments) with ordinality as s(segment,idx) \
              where s.idx > $4 and s.idx <= $4 + $5), '[]'::jsonb) end as segments \

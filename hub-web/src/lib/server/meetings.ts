@@ -26,6 +26,7 @@ export type MeetingCapture = {
   source: string;
   external_id: string;
   segment_count: number;
+  properties?: MeetingProperty[];
   segments?: MeetingSegment[];
 };
 export type MeetingLink = {
