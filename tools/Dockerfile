@@ -77,3 +77,4 @@ RUN --mount=type=bind,source=.tools/package.json,target=/in/.tools/package.json 
     && cd / && rm -rf /tmp/warm /tmp/NuGetScratch* \
     && git config --global --add safe.directory '*'
 WORKDIR /workspace
+COPY tools/meeting-sync.mjs tools/meeting-enrich.mjs tools/meeting-worker.mjs /opt/factory/

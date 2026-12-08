@@ -8,6 +8,7 @@ import test from 'node:test';
 import { hasChain, migrationFiles, migrationSql } from './hub-migrations.mjs';
 
 const { PGlite } = await import(new URL('../.tools/node_modules/@electric-sql/pglite/dist/index.js', import.meta.url));
+const hasMeetings = (await migrationFiles()).some((file) => file.endsWith('_meetings.sql'));
 const root = new URL('../', import.meta.url);
 const read = (path) => readFile(new URL(path, root), 'utf8');
 const code = (c) => (e) => e.code === c;
@@ -49,7 +50,7 @@ const countBy = async (sql, tables, account) => {
 await test('every account column defaults to public.instance_account()', async (t) => {
   const { sql } = await fresh(t);
   const tables = await accountTables(sql);
-  assert.equal(tables.length, 19, tables.map((x) => x.t).join(' '));
+  assert.equal(tables.length, hasMeetings ? 24 : 19, tables.map((x) => x.t).join(' '));
   for (const { t: name, d } of tables) assert.match(d ?? '', /^(public\.)?instance_account\(\)$/, name);
   assert.deepEqual(
     await sql(`SELECT column_default AS d FROM information_schema.columns
@@ -91,7 +92,7 @@ await test('a fresh base with account demo writes demo rows in every table and p
   }
   // A repeated seeding copies nothing a second time.
   await sql(`SELECT public.seed_instance('demo', 'UTC', 20, NULL, ARRAY['docs/superpowers'])`);
-  assert.equal((await one(`SELECT count(*)::int AS n FROM graph.node_kind WHERE account = 'demo'`)).n, 6);
+  assert.equal((await one(`SELECT count(*)::int AS n FROM graph.node_kind WHERE account = 'demo'`)).n, hasMeetings ? 7 : 6);
 
   await as('seed:test', 'seed');
   await sql(`INSERT INTO tickets(project, code, summary, tags) VALUES
@@ -133,6 +134,22 @@ await test('a fresh base with account demo writes demo rows in every table and p
   assert.deepEqual(await one(`SELECT public.doc_retire('acme/apps', 'docs/superpowers/plans/2030-01-25-demo.md') AS r`), { r: [0, 1] });
 
   // Every table got demo rows, not a single new row of another account.
+  if (hasMeetings) {
+    await sql(`INSERT INTO graph.node(kind, key) VALUES ('meeting_series', 'synthetic'), ('meeting', 'import/synthetic/first')`);
+    await sql(`INSERT INTO graph.meeting_series(series, node_id, title, readers, properties)
+      SELECT 'synthetic', id, 'Synthetic series', ARRAY['alice'], '[]' FROM graph.node
+      WHERE account = 'demo' AND kind = 'meeting_series' AND key = 'synthetic'`);
+    await sql(`INSERT INTO graph.meeting_occurrence(series, occurrence, node_id, title, starts_at, properties)
+      SELECT 'synthetic', 'first', id, 'Synthetic meeting', now(), '[]' FROM graph.node
+      WHERE account = 'demo' AND kind = 'meeting' AND key = 'import/synthetic/first'`);
+    await sql(`INSERT INTO graph.meeting_capture(series, occurrence, external_id, source, segments)
+      VALUES ('synthetic', 'first', 'cap', 'test', '[{"text":"Example"}]')`);
+    await sql(`INSERT INTO graph.meeting_ticket(series, occurrence, ticket_seq, relation, capture_id, segment_index)
+      VALUES ('synthetic', 'first', $1, 'discussed_in', 'cap', 0)`, [a]);
+    await sql(`INSERT INTO graph.meeting_ticket_annotation(series, occurrence, ticket_seq, properties)
+      VALUES ('synthetic', 'first', $1, '[]')`, [a]);
+  }
+
   const demo = await countBy(sql, tables, 'demo');
   for (const { t: name } of tables) assert.ok(demo[name] > 0, `${name}: no demo rows`);
   assert.deepEqual(await others(), before, 'no new rows of other accounts');

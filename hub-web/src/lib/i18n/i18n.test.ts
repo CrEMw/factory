@@ -14,7 +14,7 @@ test('every locale has exactly the keys of en', () => {
 });
 
 test('keys carry a group prefix and messages are not empty', () => {
-  for (const key of keys) assert.match(key, /^(core|plan|tickets|docs|auth|agents)\.[\w.-]+$/, key);
+  for (const key of keys) assert.match(key, /^(core|plan|tickets|docs|auth|agents|meetings)\.[\w.-]+$/, key);
   for (const locale of LOCALES) {
     for (const key of keys) for (const text of texts(dictionaries[locale][key])) assert.ok(text.length > 0, `${locale} ${key}`);
   }

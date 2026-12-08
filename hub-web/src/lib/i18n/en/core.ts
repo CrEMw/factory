@@ -9,6 +9,7 @@ export default {
   'core.nav.next': 'Next',
   'core.nav.backlog': 'Backlog',
   'core.nav.docs': 'Documents',
+  'core.nav.meetings': 'Meetings',
   'core.nav.components': 'Components',
   'core.nav.people': 'People',
   'core.nav.agents': 'Agents'

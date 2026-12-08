@@ -2925,3 +2925,328 @@ mod adopt_tests {
         s.drop().await;
     }
 }
+
+#[tokio::test]
+#[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
+async fn meeting_import_retries_reconcile_and_respect_readers() {
+    let db = db().await;
+    let open = app(db.clone(), callers::Callers::default());
+    let person = format!("meeting-{}", std::process::id());
+    new_person(&open, &person).await;
+    assert_eq!(
+        bind(&open, &person, "human", true, &person).await.0,
+        StatusCode::CREATED
+    );
+    crate::ticket_seed::seed(
+        &db,
+        &[(
+            "meetings.jsonl".into(),
+            r#"{"legacy_id":"MEET-1","project":"meeting-test","summary":"Synthetic example"}"#
+                .into(),
+        )],
+    )
+    .await
+    .unwrap();
+    let ticket: String =
+        sqlx::query_scalar("select code from public.tickets where legacy_id = 'MEET-1'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    let callers = callers::CallerSet::new([
+        ("hub-web", "web-fixture-secret-synthetic-material"),
+        ("hub-meetings", "meetings-fixture-secret-synthetic-material"),
+    ])
+    .unwrap();
+    let signed = app(db.clone(), callers::Callers::from_set(callers));
+    let request =
+        |method: &'static str, path: String, caller: &'static str, user: String, body: Value| {
+            let app = signed.clone();
+            async move {
+                let mut request = Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("content-type", "application/json")
+                    .header(callers::CALLER_HEADER, caller)
+                    .header(
+                        "authorization",
+                        if caller == "hub-web" {
+                            "Bearer web-fixture-secret-synthetic-material"
+                        } else {
+                            "Bearer meetings-fixture-secret-synthetic-material"
+                        },
+                    );
+                if caller == "hub-web" {
+                    request = request
+                        .header(tx::ACTOR_KIND_HEADER, "human")
+                        .header(tx::ACTOR_HEADER, format!("user:{user}"));
+                }
+                let response = app
+                    .oneshot(request.body(Body::from(body.to_string())).unwrap())
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                (
+                    status,
+                    serde_json::from_slice::<Value>(&body).unwrap_or_default(),
+                )
+            }
+        };
+    let path = "/api/meetings/synthetic/first";
+    let input = json!({
+        "series_title":"Synthetic series", "title":"Synthetic occurrence", "starts_at":"2026-01-05T13:00:00Z",
+        "readers":[person], "captures":[{"source":"test", "external_id":"cap-1", "segments":[{
+            "start_ms":100, "end_ms":250, "speaker":"Fixture", "text":"Synthetic evidence", "embedding":[0.5, 0.6],
+            "properties":[{"key":"origin","value":"fixture"}]
+        }]}], "ticket_links":[{"legacy_id":"MEET-1","relation":"discussed_in","capture_id":"cap-1","segment_index":0}],
+        "embeddings":{"series":[0.1, 0.2],"occurrence":[0.3, 0.4]},
+        "series_properties":[{"key":"origin","value":"fixture"}],
+        "ticket_annotations":[{"legacy_id":"MEET-1","embedding":[0.1,0.2],"properties":[{"key":"version","value":1}]}]
+    });
+    let series_path = "/api/meeting-series/synthetic";
+    let grant = json!({"title":"Synthetic series","readers":[person]});
+    assert_eq!(
+        call(&open, "PUT", series_path, "human", grant.clone())
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        request(
+            "PUT",
+            series_path.into(),
+            "hub-web",
+            person.clone(),
+            grant.clone()
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        request(
+            "PUT",
+            series_path.into(),
+            "hub-meetings",
+            String::new(),
+            grant
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let r = call(&open, "PUT", path, "agent", input.clone()).await;
+    assert_eq!(r.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        request("PUT", path.into(), "hub-web", person.clone(), input.clone())
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    for _ in 0..2 {
+        let r = request(
+            "PUT",
+            path.into(),
+            "hub-meetings",
+            String::new(),
+            input.clone(),
+        )
+        .await;
+        assert_eq!(r.0, StatusCode::OK, "{}", r.1);
+    }
+    let graph_nodes: i64 = sqlx::query_scalar(
+        "select count(*) from graph.node where (kind, key) in (('meeting_series', 'synthetic'), ('meeting', 'import/synthetic/first'))",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(graph_nodes, 2, "retries reuse the graph nodes");
+    let edge_request = json!({
+        "src":{"kind":"ticket","key":ticket}, "rel":"mentioned_in",
+        "dst":{"kind":"meeting","key":"import/synthetic/first"}
+    });
+    assert_eq!(
+        call(&open, "POST", "/api/edges", "agent", edge_request)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    let list_path = format!("/api/meetings?ticket={ticket}");
+    assert_eq!(
+        request(
+            "GET",
+            list_path.clone(),
+            "hub-web",
+            "unbound".into(),
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    let r = request(
+        "GET",
+        list_path.clone(),
+        "hub-web",
+        person.clone(),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(r.1["total"], 1);
+    assert_eq!(r.1["items"][0]["occurrence"], "first");
+    let r = request(
+        "GET",
+        "/api/meetings?ticket=meet-1".into(),
+        "hub-web",
+        person.clone(),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(
+        r.1["total"], 1,
+        "a legacy ticket key resolves to the same occurrence"
+    );
+    let r = request("GET", path.into(), "hub-web", person.clone(), Value::Null).await;
+    assert_eq!(r.1["ticket_links"][0]["code"], ticket);
+    assert_eq!(r.1["ticket_links"].as_array().unwrap().len(), 1);
+    assert_eq!(r.1["captures"][0]["segment_count"], 1);
+    assert!(r.1["captures"][0].get("segments").is_none());
+    let r = request(
+        "GET",
+        format!("{path}?include_transcript=true"),
+        "hub-web",
+        person.clone(),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(
+        r.1["captures"][0]["segments"][0]["text"],
+        "Synthetic evidence"
+    );
+    assert!(r.1["captures"][0]["segments"][0].get("embedding").is_none());
+    let r = request(
+        "GET",
+        "/api/meetings/tickets?project=meeting-test".into(),
+        "hub-meetings",
+        String::new(),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(r.1["items"][0]["code"], ticket);
+    let mut invalid = input.clone();
+    invalid["ticket_links"][0]["segment_index"] = json!(1);
+    assert_eq!(
+        request("PUT", path.into(), "hub-meetings", String::new(), invalid)
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    let r = request("GET", path.into(), "hub-web", person.clone(), Value::Null).await;
+    assert_eq!(r.1["ticket_links"].as_array().unwrap().len(), 1);
+    let mut corrected = input;
+    corrected["captures"] = json!([]);
+    corrected["ticket_links"] = json!([]);
+    assert_eq!(
+        request(
+            "PUT",
+            path.into(),
+            "hub-meetings",
+            String::new(),
+            corrected.clone()
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let r = request(
+        "GET",
+        list_path.clone(),
+        "hub-web",
+        person.clone(),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(
+        r.1["total"], 1,
+        "an absent capture and its link are retained"
+    );
+    let empty_path = "/api/meetings/synthetic/calendar-only";
+    let mut empty = corrected.clone();
+    empty["ticket_annotations"] = json!([]);
+    assert_eq!(
+        request(
+            "PUT",
+            empty_path.into(),
+            "hub-meetings",
+            String::new(),
+            empty
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let r = request(
+        "GET",
+        empty_path.into(),
+        "hub-web",
+        person.clone(),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(r.0, StatusCode::OK);
+    assert_eq!(r.1["captures"], json!([]));
+    assert_eq!(r.1["ticket_links"], json!([]));
+    corrected["removed_capture_ids"] = json!(["cap-1"]);
+    corrected["ticket_annotations"] = json!([]);
+    assert_eq!(
+        request(
+            "PUT",
+            path.into(),
+            "hub-meetings",
+            String::new(),
+            corrected.clone()
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let r = request("GET", list_path, "hub-web", person.clone(), Value::Null).await;
+    assert_eq!(r.1["total"], 0);
+    let r = request("GET", path.into(), "hub-web", person.clone(), Value::Null).await;
+    assert_eq!(r.1["captures"], json!([]));
+    assert_eq!(r.1["ticket_links"], json!([]));
+    let revoke = json!({"title":"Renamed series","readers":[]});
+    assert_eq!(
+        request(
+            "PUT",
+            series_path.into(),
+            "hub-meetings",
+            String::new(),
+            revoke
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let r = request(
+        "GET",
+        path.into(),
+        "hub-meetings",
+        String::new(),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(r.1["series_title"], "Renamed series");
+    assert_eq!(
+        r.1["series_properties"],
+        json!([{"key":"origin","value":"fixture"}])
+    );
+    assert_eq!(
+        request("GET", path.into(), "hub-web", person, Value::Null)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+}

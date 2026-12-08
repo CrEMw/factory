@@ -9,6 +9,7 @@ mod graph;
 mod graph_view;
 mod logins;
 mod mailbox;
+mod meetings;
 mod migrations;
 mod people;
 #[cfg(test)]
@@ -546,6 +547,14 @@ fn app(db: PgPool, callers: callers::Callers) -> Router {
         .route(
             "/api/components",
             get(people::list_components).post(people::create_component),
+        )
+        .route("/api/meeting-series/{series}", put(meetings::put_series))
+        .route("/api/meetings", get(meetings::list))
+        .route(meetings::TICKETS_PATH, get(meetings::tickets))
+        .route(
+            "/api/meetings/{series}/{occurrence}",
+            get(meetings::detail)
+                .merge(put(meetings::put).layer(DefaultBodyLimit::max(meetings::BODY_LIMIT))),
         )
         .route("/api/graph", get(graph_view::get_graph))
         .route("/api/edges", post(graph::create_edge))

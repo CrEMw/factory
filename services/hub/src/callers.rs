@@ -274,8 +274,19 @@ impl Callers {
     }
 }
 
-/// Route table: a `docs-*` caller may only call document sync, and document sync is only for them.
+/// Route restrictions for service callers with a limited API scope.
 pub fn route_allowed(caller: &str, method: &Method, path: &str) -> bool {
+    if crate::meetings::is_series_route(path) {
+        return caller == crate::meetings::CALLER && method == Method::PUT;
+    }
+    if caller == crate::meetings::CALLER {
+        return crate::meetings::is_route(path) && matches!(*method, Method::GET | Method::PUT);
+    }
+    if crate::meetings::is_route(path) {
+        return caller == "hub-web"
+            && method == Method::GET
+            && path != crate::meetings::TICKETS_PATH;
+    }
     let sync = path == "/api/documents/sync";
     if caller.starts_with(crate::documents::DOCS_CALLER_PREFIX) {
         sync && method == Method::POST
@@ -290,6 +301,13 @@ fn header_str(req: &Request, name: impl header::AsHeaderName) -> Option<&str> {
 
 /// Layer on all `/api/*` routes: 401 without a valid name and secret.
 pub async fn require(State(callers): State<Callers>, mut req: Request, next: Next) -> Response {
+    if !callers.enforced() && crate::meetings::is_route(req.uri().path()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+        )
+            .into_response();
+    }
     let name = header_str(&req, CALLER_HEADER).unwrap_or("").trim();
     let span = tracing::Span::current();
     let caller = if callers.enforced() {

@@ -9,6 +9,7 @@
   setLocale(untrack(() => data.locale));
 
   const docs = $derived(page.url.pathname.startsWith('/d'));
+  const meetings = $derived(page.url.pathname.startsWith('/meetings'));
   const agents = $derived(page.url.pathname.startsWith('/agents'));
   const people = $derived(page.url.pathname.startsWith('/people'));
   const components = $derived(page.url.pathname.startsWith('/components'));
@@ -16,7 +17,7 @@
   const plan = $derived(page.url.pathname.startsWith('/plan'));
   const next = $derived(page.url.pathname.startsWith('/next'));
   const backlog = $derived(page.url.pathname.startsWith('/backlog'));
-  const tickets = $derived(!docs && !agents && !people && !components && !graph && !plan && !next && !backlog);
+  const tickets = $derived(!docs && !meetings && !agents && !people && !components && !graph && !plan && !next && !backlog);
 </script>
 
 <header class="top">
@@ -28,6 +29,7 @@
     <a href="/next" aria-current={next ? 'page' : undefined}>{t('core.nav.next')}</a>
     <a href="/backlog" aria-current={backlog ? 'page' : undefined}>{t('core.nav.backlog')}</a>
     <a href="/d" aria-current={docs ? 'page' : undefined}>{t('core.nav.docs')}</a>
+    <a href="/meetings" aria-current={meetings ? 'page' : undefined}>{t('core.nav.meetings')}</a>
     <a href="/components" aria-current={components ? 'page' : undefined}>{t('core.nav.components')}</a>
     <a href="/people" aria-current={people ? 'page' : undefined}>{t('core.nav.people')}</a>
     <a href="/agents" aria-current={agents ? 'page' : undefined}>{t('core.nav.agents')}</a>

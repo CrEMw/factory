@@ -39,6 +39,21 @@ against that row at startup.
 | `HUB_SEED_REQUIRED` | `false` | `hub` | `true` or `1`: fail the start when the seed directory is missing or empty. |
 | `HUB_DEFAULT_DOCS_REPO` | unset | `hub` | `owner/name` used by `GET /api/documents/<path>` without `?repo=`. Unset: such a request answers 400 `repo_required`. A bad shape fails the start. |
 
+### Scheduled meeting import
+
+Enable `meetingSync` to run a federated workload on its declared schedule. Set `image` to a signed `factory-tools`
+digest, `clientId` to the workload identity application ID and `manifestConfigMap` to the installation's ConfigMap
+containing `meetings.json`. Add the dedicated `hub-meetings` caller to `hub.callers` and bind its secret in
+`secrets.remoteKeys.callers`. The caller only serves the meeting API and its project ticket catalog.
+
+The manifest declares `ticket_project`, `data_zone` (`eu`), `embedding_endpoint`, `embedding_model`, optional
+`embedding_dimensions` and `lookback_days`, and an explicit `series` array. Each series sets `key`, `title`,
+`organizer_id`, `online_meeting_id`, `calendar_series_id`, optional `calendar_user_id`, and `readers` (Hub handles).
+The identity needs access to those calendar instances, online meeting transcripts and the declared embedding deployment.
+The schedule does not create recordings. Access to the meeting, transcript and evidence in the browser or MCP uses the
+same series reader list. A new transcript capture or changed source version is reconciled on the next run. Unavailable
+source artifacts do not erase captions already imported. Source text and derived properties are untrusted data.
+
 ### Tracker sync
 
 Two-way sync of hub tickets with the issues of an outside tracker; Jira Cloud is the only kind so far. It is off unless

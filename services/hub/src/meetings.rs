@@ -1,0 +1,667 @@
+//! Source snapshots of meetings. The transcript and its ticket links share the series reader grants.
+
+use std::collections::{HashMap, HashSet};
+
+use anyhow::Context;
+use axum::{
+    Extension, Json,
+    extract::{Path, Query, State},
+    http::StatusCode,
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::{PgPool, Postgres, Transaction, types::Json as DbJson};
+
+use crate::{
+    AppError, bad,
+    callers::Caller,
+    people,
+    tx::{self, Actor},
+    valid_project,
+};
+
+pub(crate) const CALLER: &str = "hub-meetings";
+pub(crate) const TICKETS_PATH: &str = "/api/meetings/tickets";
+pub(crate) const BODY_LIMIT: usize = 16 * 1024 * 1024;
+const MAX_CAPTURES: i64 = 8;
+
+pub(crate) fn is_route(path: &str) -> bool {
+    path == "/api/meetings" || path.starts_with("/api/meetings/") || is_series_route(path)
+}
+
+pub(crate) fn is_series_route(path: &str) -> bool {
+    path.starts_with("/api/meeting-series/")
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Property {
+    key: String,
+    value: Value,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Segment {
+    start_ms: i64,
+    end_ms: i64,
+    speaker: Option<String>,
+    text: String,
+    #[serde(default)]
+    properties: Vec<Property>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    embedding: Option<Vec<f32>>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Capture {
+    source: String,
+    external_id: String,
+    segments: Vec<Segment>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct TicketLinkInput {
+    legacy_id: String,
+    relation: String,
+    capture_id: String,
+    segment_index: i32,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct TicketAnnotationInput {
+    legacy_id: String,
+    #[serde(default)]
+    properties: Vec<Property>,
+    embedding: Option<Vec<f32>>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Embeddings {
+    series: Option<Vec<f32>>,
+    occurrence: Option<Vec<f32>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Import {
+    series_title: String,
+    title: String,
+    starts_at: DateTime<Utc>,
+    ends_at: Option<DateTime<Utc>>,
+    source_url: Option<String>,
+    readers: Vec<String>,
+    captures: Vec<Capture>,
+    #[serde(default)]
+    removed_capture_ids: Vec<String>,
+    ticket_links: Vec<TicketLinkInput>,
+    #[serde(default)]
+    ticket_annotations: Vec<TicketAnnotationInput>,
+    #[serde(default)]
+    series_properties: Vec<Property>,
+    #[serde(default)]
+    properties: Vec<Property>,
+    #[serde(default)]
+    embeddings: Embeddings,
+}
+
+fn clean(value: &str, max: usize) -> bool {
+    !value.trim().is_empty() && value.len() <= max && !value.contains('\0')
+}
+
+fn key(value: &str) -> bool {
+    clean(value, 120)
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b':' | b'+'))
+        && !matches!(value, "." | "..")
+}
+
+fn check_properties(properties: &[Property]) -> Result<(), AppError> {
+    let mut keys = HashSet::new();
+    if properties.len() > 32
+        || properties.iter().any(|property| {
+            !clean(&property.key, 100)
+                || property.value.to_string().len() > 4096
+                || !keys.insert(&property.key)
+        })
+    {
+        return Err(bad("invalid or duplicate property"));
+    }
+    Ok(())
+}
+
+fn check_embedding(embedding: Option<&[f32]>) -> Result<(), AppError> {
+    if embedding.is_some_and(|values| {
+        !(1..=4096).contains(&values.len()) || values.iter().any(|value| !value.is_finite())
+    }) {
+        return Err(bad("invalid embedding"));
+    }
+    Ok(())
+}
+
+impl Import {
+    fn validate(&self) -> Result<(), AppError> {
+        if !clean(&self.title, 512) {
+            return Err(bad("invalid meeting title"));
+        }
+        if self.ends_at.is_some_and(|end| end < self.starts_at) {
+            return Err(bad("ends_at precedes starts_at"));
+        }
+        if let Some(value) = self.source_url.as_deref() {
+            let url = reqwest::Url::parse(value).ok();
+            if !clean(value, 4096)
+                || !url.is_some_and(|url| {
+                    matches!(url.scheme(), "http" | "https")
+                        && url.host().is_some()
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                })
+            {
+                return Err(bad("invalid source_url"));
+            }
+        }
+        check_properties(&self.series_properties)?;
+        check_properties(&self.properties)?;
+        check_embedding(self.embeddings.series.as_deref())?;
+        check_embedding(self.embeddings.occurrence.as_deref())?;
+        if self.captures.len() > MAX_CAPTURES as usize
+            || self.removed_capture_ids.len() > MAX_CAPTURES as usize
+            || self.ticket_links.len() > 1000
+            || self.ticket_annotations.len() > 500
+        {
+            return Err(bad("too many captures, ticket links or annotations"));
+        }
+        let mut captures = HashMap::new();
+        for capture in &self.captures {
+            if !clean(&capture.source, 120)
+                || !clean(&capture.external_id, 512)
+                || capture.segments.len() > 20_000
+                || captures
+                    .insert(capture.external_id.as_str(), capture.segments.len())
+                    .is_some()
+            {
+                return Err(bad("invalid or duplicate capture"));
+            }
+            for segment in &capture.segments {
+                if segment.start_ms < 0
+                    || segment.end_ms < segment.start_ms
+                    || !clean(&segment.text, 16_384)
+                    || segment
+                        .speaker
+                        .as_ref()
+                        .is_some_and(|speaker| !clean(speaker, 512))
+                {
+                    return Err(bad("invalid segment"));
+                }
+                check_properties(&segment.properties)?;
+                check_embedding(segment.embedding.as_deref())?;
+            }
+        }
+        let mut removals = HashSet::new();
+        if self
+            .removed_capture_ids
+            .iter()
+            .any(|id| !clean(id, 512) || captures.contains_key(id.as_str()) || !removals.insert(id))
+        {
+            return Err(bad("invalid or duplicate removed capture"));
+        }
+        for link in &self.ticket_links {
+            if !clean(&link.legacy_id, 256)
+                || !matches!(
+                    link.relation.as_str(),
+                    "discussed_in" | "raised_in" | "decided_in" | "mentioned_in"
+                )
+                || !captures.get(link.capture_id.as_str()).is_some_and(|&len| {
+                    usize::try_from(link.segment_index).is_ok_and(|index| index < len)
+                })
+            {
+                return Err(bad("invalid ticket link or segment reference"));
+            }
+        }
+        let mut annotations = HashSet::new();
+        for annotation in &self.ticket_annotations {
+            if !clean(&annotation.legacy_id, 256) || !annotations.insert(&annotation.legacy_id) {
+                return Err(bad("invalid or duplicate ticket annotation"));
+            }
+            check_properties(&annotation.properties)?;
+            check_embedding(annotation.embedding.as_deref())?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SeriesUpdate {
+    title: String,
+    readers: Vec<String>,
+}
+
+pub(crate) async fn put_series(
+    State(db): State<PgPool>,
+    Path(series): Path<String>,
+    actor: Actor,
+    Json(input): Json<SeriesUpdate>,
+) -> Result<Json<Value>, AppError> {
+    if !key(&series) {
+        return Err(bad("invalid series key"));
+    }
+    let mut tx = tx::begin(&db, &actor).await?;
+    save_series(&mut tx, &series, &input.title, &input.readers, None, None).await?;
+    tx.commit().await.context("commit meeting series readers")?;
+    Ok(Json(json!({"series":series})))
+}
+
+async fn save_series(
+    tx: &mut Transaction<'_, Postgres>,
+    series: &str,
+    title: &str,
+    readers: &[String],
+    properties: Option<&[Property]>,
+    embedding: Option<&[f32]>,
+) -> Result<(), AppError> {
+    if !clean(title, 512) {
+        return Err(bad("invalid meeting series title"));
+    }
+    let unique_readers: HashSet<_> = readers.iter().collect();
+    if unique_readers.len() > 100
+        || unique_readers.len() != readers.len()
+        || readers.iter().any(|reader| !people::valid_handle(reader))
+    {
+        return Err(bad("invalid or duplicate reader"));
+    }
+    let readers_known: bool = sqlx::query_scalar(
+        "select not exists (select 1 from unnest($1::text[]) r(handle) where not exists (\
+         select 1 from graph.person p join graph.node n on n.id = p.node_id \
+         where p.account = public.instance_account() and p.handle = r.handle and n.retired_at is null))",
+    )
+    .bind(readers)
+    .fetch_one(&mut **tx)
+    .await.context("check meeting readers")?;
+    if !readers_known {
+        return Err(bad("unknown meeting reader"));
+    }
+    sqlx::query("insert into graph.node (kind, key) values ('meeting_series', $1) on conflict (account, kind, key) do nothing")
+        .bind(series).execute(&mut **tx).await.context("ensure meeting series node")?;
+    // The series upsert also serializes concurrent occurrences sharing the same ACL.
+    sqlx::query(
+        "insert into graph.meeting_series as s (series, node_id, title, readers, properties, embedding) \
+         select $1,n.id,$2,$3,coalesce($4,'[]'::jsonb),$5 from graph.node n \
+         where n.account = public.instance_account() and n.kind = 'meeting_series' and n.key = $1 \
+         on conflict (account, series) do update set title=excluded.title, readers=excluded.readers, \
+         properties=coalesce($4,s.properties), embedding=case when $4 is null then s.embedding else excluded.embedding end",
+    )
+    .bind(series).bind(title).bind(readers)
+    .bind(properties.map(DbJson)).bind(embedding)
+    .execute(&mut **tx).await.context("save meeting series")?;
+
+    Ok(())
+}
+
+pub(crate) async fn put(
+    State(db): State<PgPool>,
+    Path((series, occurrence)): Path<(String, String)>,
+    actor: Actor,
+    Json(input): Json<Import>,
+) -> Result<Json<Value>, AppError> {
+    if !key(&series) || !key(&occurrence) {
+        return Err(bad("invalid series or occurrence key"));
+    }
+    input.validate()?;
+    let mut tx = tx::begin(&db, &actor).await?;
+    let ticket_keys: HashSet<_> = input
+        .ticket_links
+        .iter()
+        .map(|link| link.legacy_id.as_str())
+        .chain(
+            input
+                .ticket_annotations
+                .iter()
+                .map(|annotation| annotation.legacy_id.as_str()),
+        )
+        .collect();
+    let matched_tickets: Vec<String> = sqlx::query_scalar(
+        "select legacy_id from public.tickets where legacy_id = any($1) order by seq for key share",
+    )
+    .bind(ticket_keys.iter().copied().collect::<Vec<_>>())
+    .fetch_all(&mut *tx)
+    .await
+    .context("check meeting ticket references")?;
+    if matched_tickets.len() != ticket_keys.len() {
+        return Err(bad("unknown legacy ticket id"));
+    }
+
+    save_series(
+        &mut tx,
+        &series,
+        &input.series_title,
+        &input.readers,
+        Some(&input.series_properties),
+        input.embeddings.series.as_deref(),
+    )
+    .await?;
+
+    let node_key = format!("import/{series}/{occurrence}");
+    sqlx::query("insert into graph.node (kind, key) values ('meeting', $1) on conflict (account, kind, key) do nothing")
+        .bind(&node_key).execute(&mut *tx).await.context("ensure meeting node")?;
+    sqlx::query(
+        "insert into graph.meeting_occurrence (series, occurrence, node_id, title, starts_at, ends_at, source_url, properties, embedding) \
+         select $1,$2,n.id,$3,$4,$5,$6,$7,$8 from graph.node n \
+         where n.account = public.instance_account() and n.kind = 'meeting' and n.key = $9 \
+         on conflict (account, series, occurrence) do update set title=excluded.title, starts_at=excluded.starts_at, \
+         ends_at=excluded.ends_at, source_url=excluded.source_url, properties=excluded.properties, embedding=excluded.embedding",
+    )
+    .bind(&series).bind(&occurrence).bind(&input.title).bind(input.starts_at).bind(input.ends_at)
+    .bind(&input.source_url).bind(DbJson(&input.properties)).bind(&input.embeddings.occurrence)
+    .bind(node_key).execute(&mut *tx).await.context("save meeting occurrence")?;
+
+    replace_evidence(&mut tx, &series, &occurrence, &input).await?;
+    tx.commit().await.context("commit meeting snapshot")?;
+    Ok(Json(json!({"series":series, "occurrence":occurrence})))
+}
+
+async fn replace_evidence(
+    tx: &mut Transaction<'_, Postgres>,
+    series: &str,
+    occurrence: &str,
+    input: &Import,
+) -> Result<(), AppError> {
+    // A provider can stop returning older captures. Replace evidence only for supplied captures and explicit tombstones.
+    let touched: Vec<_> = input
+        .captures
+        .iter()
+        .map(|capture| capture.external_id.as_str())
+        .chain(input.removed_capture_ids.iter().map(String::as_str))
+        .collect();
+    sqlx::query("delete from graph.meeting_capture where account = public.instance_account() and series = $1 and occurrence = $2 and external_id = any($3)")
+        .bind(series).bind(occurrence).bind(&touched).execute(&mut **tx).await.context("reconcile meeting captures")?;
+    sqlx::query(
+        "insert into graph.meeting_capture (series, occurrence, external_id, source, segments) \
+         select $1,$2,c.external_id,c.source,c.segments from jsonb_to_recordset($3) c(external_id text, source text, segments jsonb)",
+    )
+    .bind(series).bind(occurrence).bind(DbJson(&input.captures))
+    .execute(&mut **tx).await.context("save meeting captures")?;
+    let captures: i64 = sqlx::query_scalar(
+        "select count(*) from graph.meeting_capture where account = public.instance_account() and series = $1 and occurrence = $2",
+    )
+    .bind(series)
+    .bind(occurrence)
+    .fetch_one(&mut **tx)
+    .await
+    .context("count retained meeting captures")?;
+    if captures > MAX_CAPTURES {
+        return Err(bad("too many retained captures"));
+    }
+    sqlx::query(
+        "insert into graph.meeting_ticket (series, occurrence, ticket_seq, relation, capture_id, segment_index) \
+         select $1,$2,t.seq,l.relation,l.capture_id,l.segment_index \
+         from jsonb_to_recordset($3) l(legacy_id text, relation text, capture_id text, segment_index integer) \
+         join public.tickets t on t.legacy_id = l.legacy_id on conflict do nothing",
+    )
+    .bind(series).bind(occurrence).bind(DbJson(&input.ticket_links))
+    .execute(&mut **tx).await.context("save meeting ticket links")?;
+    sqlx::query(
+        "insert into graph.meeting_ticket_annotation (series, occurrence, ticket_seq, properties, embedding) \
+         select $1,$2,t.seq,a.properties,a.embedding from jsonb_to_recordset($3) a(legacy_id text, properties jsonb, embedding real[]) \
+         join public.tickets t on t.legacy_id = a.legacy_id \
+         on conflict (account, series, occurrence, ticket_seq) do update set properties=excluded.properties, embedding=excluded.embedding",
+    )
+    .bind(series).bind(occurrence).bind(DbJson(&input.ticket_annotations))
+    .execute(&mut **tx).await.context("save meeting ticket annotations")?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ListFilter {
+    series: Option<String>,
+    ticket: Option<String>,
+    offset: Option<i64>,
+    limit: Option<i64>,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+struct MeetingSummary {
+    series: String,
+    series_title: String,
+    occurrence: String,
+    title: String,
+    starts_at: DateTime<Utc>,
+    ends_at: Option<DateTime<Utc>>,
+    source_url: Option<String>,
+}
+
+const MEETING_FIELDS: &str =
+    "o.series,s.title as series_title,o.occurrence,o.title,o.starts_at,o.ends_at,o.source_url";
+const MEETING_VISIBLE: &str = "from graph.meeting_occurrence o join graph.meeting_series s using (account, series) \
+    where o.account = public.instance_account() and ($1::text is null or $1 = any(s.readers))";
+const LIST_FILTER: &str = "and ($2::text is null or o.series = $2) and ($3::text is null or exists (\
+    select 1 from graph.meeting_ticket mt join public.tickets t on t.seq = mt.ticket_seq \
+    where (mt.account, mt.series, mt.occurrence) = (o.account, o.series, o.occurrence) and (t.code = $3 or lower(t.legacy_id) = $3)))";
+
+fn bounds(
+    offset: Option<i64>,
+    limit: Option<i64>,
+    default_limit: i64,
+    max_limit: i64,
+) -> Result<(i64, i64), AppError> {
+    let (offset, limit) = (offset.unwrap_or(0), limit.unwrap_or(default_limit));
+    if !(0..=1_000_000).contains(&offset) || !(1..=max_limit).contains(&limit) {
+        return Err(bad("page parameters out of range"));
+    }
+    Ok((offset, limit))
+}
+
+async fn read_scope(
+    db: &PgPool,
+    caller: &Caller,
+    actor: &Actor,
+) -> Result<(Transaction<'static, Postgres>, Option<String>), AppError> {
+    let mut tx = db.begin().await.context("begin meeting read")?;
+    sqlx::query("set transaction isolation level repeatable read read only")
+        .execute(&mut *tx)
+        .await
+        .context("set meeting read snapshot")?;
+    let owner = if caller.0 == CALLER {
+        None
+    } else {
+        Some(tx::set_actor(&mut tx, actor).await?.ok_or_else(|| {
+            AppError::Client(StatusCode::FORBIDDEN, "a bound Hub identity is required")
+        })?)
+    };
+    Ok((tx, owner))
+}
+
+pub(crate) async fn list(
+    State(db): State<PgPool>,
+    Extension(caller): Extension<Caller>,
+    actor: Actor,
+    Query(filter): Query<ListFilter>,
+) -> Result<Json<Value>, AppError> {
+    if filter.series.as_deref().is_some_and(|s| !key(s))
+        || filter.ticket.as_deref().is_some_and(|t| !key(t))
+    {
+        return Err(bad("invalid series or ticket filter"));
+    }
+    let ticket = filter.ticket.as_deref().map(str::to_ascii_lowercase);
+    let (offset, limit) = bounds(filter.offset, filter.limit, 50, 100)?;
+    let (mut tx, owner) = read_scope(&db, &caller, &actor).await?;
+    let query = format!(
+        "select {MEETING_FIELDS} {MEETING_VISIBLE} {LIST_FILTER} order by o.starts_at desc,o.series,o.occurrence limit $4 offset $5"
+    );
+    let items: Vec<MeetingSummary> = sqlx::query_as(&query)
+        .bind(&owner)
+        .bind(&filter.series)
+        .bind(&ticket)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&mut *tx)
+        .await
+        .context("list visible meetings")?;
+    let count = format!("select count(*) {MEETING_VISIBLE} {LIST_FILTER}");
+    let total: i64 = sqlx::query_scalar(&count)
+        .bind(&owner)
+        .bind(&filter.series)
+        .bind(&ticket)
+        .fetch_one(&mut *tx)
+        .await
+        .context("count visible meetings")?;
+    tx.commit().await.context("close meeting list")?;
+    Ok(Json(json!({"items":items, "total":total})))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DetailFilter {
+    #[serde(default)]
+    include_transcript: bool,
+    segment_offset: Option<i64>,
+    segment_limit: Option<i64>,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+struct Detail {
+    #[serde(flatten)]
+    #[sqlx(flatten)]
+    summary: MeetingSummary,
+    properties: Value,
+    series_properties: Value,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+struct CaptureOutput {
+    id: String,
+    external_id: String,
+    source: String,
+    segment_count: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    segments: Option<Value>,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+struct TicketLinkOutput {
+    code: String,
+    legacy_id: String,
+    relation: String,
+    capture_id: String,
+    segment_index: i32,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+struct TicketAnnotationOutput {
+    code: String,
+    legacy_id: String,
+    properties: Value,
+}
+
+#[derive(Serialize)]
+pub(crate) struct MeetingOutput {
+    #[serde(flatten)]
+    detail: Detail,
+    captures: Vec<CaptureOutput>,
+    ticket_links: Vec<TicketLinkOutput>,
+    ticket_annotations: Vec<TicketAnnotationOutput>,
+}
+
+pub(crate) async fn detail(
+    State(db): State<PgPool>,
+    Extension(caller): Extension<Caller>,
+    Path((series, occurrence)): Path<(String, String)>,
+    actor: Actor,
+    Query(filter): Query<DetailFilter>,
+) -> Result<Json<MeetingOutput>, AppError> {
+    if !key(&series) || !key(&occurrence) {
+        return Err(bad("invalid series or occurrence key"));
+    }
+    let (offset, limit) = bounds(filter.segment_offset, filter.segment_limit, 50, 100)?;
+    let (mut tx, owner) = read_scope(&db, &caller, &actor).await?;
+    let query = format!(
+        "select {MEETING_FIELDS},o.properties,s.properties as series_properties \
+                        {MEETING_VISIBLE} and o.series = $2 and o.occurrence = $3"
+    );
+    let detail = sqlx::query_as(&query)
+        .bind(&owner)
+        .bind(&series)
+        .bind(&occurrence)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("read visible meeting")?
+        .ok_or(AppError::Client(StatusCode::NOT_FOUND, "meeting not found"))?;
+    let captures = sqlx::query_as(
+        "select c.external_id as id,c.external_id,c.source,jsonb_array_length(c.segments) as segment_count, \
+         case when $3 then coalesce((select jsonb_agg(s.segment - 'embedding' order by s.idx) \
+             from jsonb_array_elements(c.segments) with ordinality as s(segment,idx) \
+             where s.idx > $4 and s.idx <= $4 + $5), '[]'::jsonb) end as segments \
+         from graph.meeting_capture c where c.account = public.instance_account() and c.series = $1 and c.occurrence = $2 \
+         order by c.external_id",
+    )
+    .bind(&series).bind(&occurrence).bind(filter.include_transcript).bind(offset).bind(limit)
+    .fetch_all(&mut *tx).await.context("read visible meeting captures")?;
+    let ticket_links = sqlx::query_as(
+        "select t.code,t.legacy_id,l.relation,l.capture_id,l.segment_index \
+         from graph.meeting_ticket l join public.tickets t on t.seq = l.ticket_seq \
+         where l.account = public.instance_account() and l.series = $1 and l.occurrence = $2 and t.legacy_id is not null \
+         order by l.capture_id,l.segment_index,t.code,l.relation",
+    )
+    .bind(&series).bind(&occurrence).fetch_all(&mut *tx).await.context("read visible meeting links")?;
+    let ticket_annotations = sqlx::query_as(
+        "select t.code,t.legacy_id,a.properties \
+         from graph.meeting_ticket_annotation a join public.tickets t on t.seq = a.ticket_seq \
+         where a.account = public.instance_account() and a.series = $1 and a.occurrence = $2 and t.legacy_id is not null \
+         order by t.code",
+    )
+    .bind(&series).bind(&occurrence).fetch_all(&mut *tx).await.context("read visible meeting annotations")?;
+    tx.commit().await.context("close meeting detail")?;
+    Ok(Json(MeetingOutput {
+        detail,
+        captures,
+        ticket_links,
+        ticket_annotations,
+    }))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct TicketFilter {
+    project: String,
+    offset: Option<i64>,
+    limit: Option<i64>,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+struct CatalogTicket {
+    code: String,
+    legacy_id: String,
+    summary: String,
+}
+
+pub(crate) async fn tickets(
+    State(db): State<PgPool>,
+    Query(filter): Query<TicketFilter>,
+) -> Result<Json<Value>, AppError> {
+    if !valid_project(&filter.project) {
+        return Err(bad("invalid project slug"));
+    }
+    let (offset, limit) = bounds(filter.offset, filter.limit, 200, 500)?;
+    let items: Vec<CatalogTicket> = sqlx::query_as(
+        "select code,legacy_id,summary from public.tickets \
+         where project = $1 and legacy_id is not null order by seq limit $2 offset $3",
+    )
+    .bind(&filter.project)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&db)
+    .await
+    .context("read meeting ticket catalog")?;
+    let total: i64 = sqlx::query_scalar(
+        "select count(*) from public.tickets where project = $1 and legacy_id is not null",
+    )
+    .bind(&filter.project)
+    .fetch_one(&db)
+    .await
+    .context("count meeting ticket catalog")?;
+    Ok(Json(json!({"items":items, "total":total})))
+}

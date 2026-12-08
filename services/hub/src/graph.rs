@@ -211,7 +211,8 @@ pub fn db_error(e: sqlx::Error, what: &'static str) -> AppError {
 async fn node_id(tx: &mut Transaction<'_, Postgres>, n: &NodeRef) -> Result<Option<i64>, AppError> {
     let id: Option<(i64,)> = sqlx::query_as(
         "select n.id from graph.node n where n.account = (select public.instance_account()) and n.kind = $1 and n.key = \
-         case when $1 = 'ticket' then (select t.seq::text from tickets t where t.code = $2) else $2 end",
+         case when $1 = 'ticket' then (select t.seq::text from tickets t where t.code = $2) else $2 end \
+         and not exists (select 1 from graph.meeting_occurrence mo where mo.node_id = n.id)",
     )
     .bind(&n.kind)
     .bind(&n.key)
