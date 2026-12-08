@@ -629,6 +629,10 @@ fn build_app(db: PgPool, callers: callers::Callers, monitor: bool) -> Router {
         )
         .route("/api/graph", get(graph_view::get_graph))
         .route("/api/delivery-graph", get(delivery_graph::get))
+        .route(
+            delivery_graph::IMPORT_PATH,
+            post(delivery_graph::import).layer(DefaultBodyLimit::max(delivery_graph::IMPORT_LIMIT)),
+        )
         .route("/api/edges", post(graph::create_edge))
         .route("/api/edges/{id}/confirm", post(graph::confirm_edge))
         .route("/api/edges/{id}/close", post(graph::close_edge))
@@ -863,6 +867,7 @@ mod tests {
 
     const WEB_SECRET: &str = "0123456789abcdef0123456789abcdef-web";
     const DOCS_SECRET: &str = "0123456789abcdef0123456789abcdef-docs";
+    const DELIVERY_SECRET: &str = "0123456789abcdef0123456789abcdef-delivery";
 
     fn guarded_app() -> Router {
         build_app(
@@ -872,11 +877,74 @@ mod tests {
                     ("hub-web", WEB_SECRET),
                     ("hub-ingest", "0123456789abcdef0123456789abcdef-ingest"),
                     ("docs-demo", DOCS_SECRET),
+                    ("hub-delivery", DELIVERY_SECRET),
                 ])
                 .unwrap(),
             ),
             false,
         )
+    }
+
+    #[tokio::test]
+    async fn delivery_import_is_open_only_to_the_verified_delivery_caller() {
+        let import = "/api/delivery-graph/import";
+        let request = |method: &str, uri: &str, caller: &str, secret: &str, body: String| {
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("x-hub-caller", caller)
+                .header("authorization", format!("Bearer {secret}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let post = |caller, secret| request("POST", import, caller, secret, "{}".into());
+        let r = test_app()
+            .oneshot(post("hub-delivery", DELIVERY_SECRET))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        let r = guarded_app()
+            .oneshot(post("hub-delivery", WEB_SECRET))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        let r = guarded_app()
+            .oneshot(post("hub-web", WEB_SECRET))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        let r = guarded_app()
+            .oneshot(request(
+                "GET",
+                "/api/tickets",
+                "hub-delivery",
+                DELIVERY_SECRET,
+                String::new(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        let r = guarded_app()
+            .oneshot(post("hub-delivery", DELIVERY_SECRET))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            axum::body::to_bytes(r.into_body(), 100).await.unwrap(),
+            "invalid delivery graph"
+        );
+        let r = guarded_app()
+            .oneshot(request(
+                "POST",
+                import,
+                "hub-delivery",
+                DELIVERY_SECRET,
+                " ".repeat(512 * 1024 + 1),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     // A request that passes the caller check and is rejected by the handler before the database: tests have no database,

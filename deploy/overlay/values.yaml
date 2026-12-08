@@ -120,6 +120,16 @@ meetingSync:
   image: ''
   clientId: ''
   manifestConfigMap: ''
+deliverySync:
+  enabled: false
+  suspend: false
+  schedule: '17 * * * *'
+  image: ''
+  config: {}
+  remoteKeys:
+    githubPrivateKey: ''
+    jiraClientId: ''
+    jiraClientSecret: ''
 otel:
   # OTEL_EXPORTER_OTLP_ENDPOINT of hub and hub-web; empty: no telemetry is sent.
   endpoint: ""

@@ -276,6 +276,12 @@ impl Callers {
 
 /// Route restrictions for service callers with a limited API scope.
 pub fn route_allowed(caller: &str, method: &Method, path: &str) -> bool {
+    if path == crate::delivery_graph::IMPORT_PATH || caller == crate::delivery_graph::IMPORT_CALLER
+    {
+        return path == crate::delivery_graph::IMPORT_PATH
+            && caller == crate::delivery_graph::IMPORT_CALLER
+            && method == Method::POST;
+    }
     if path == crate::graph_records::NODES_PATH || path == crate::graph::EDGE_BY_ID_PATH {
         return caller == "hub-web" && method == Method::POST;
     }
@@ -320,7 +326,9 @@ pub async fn require(State(callers): State<Callers>, mut req: Request, next: Nex
             || req.uri().path().starts_with("/api/property-graph/")
             || matches!(
                 req.uri().path(),
-                crate::property_graph::PATH | crate::graph_events::PATH
+                crate::property_graph::PATH
+                    | crate::graph_events::PATH
+                    | crate::delivery_graph::IMPORT_PATH
             ))
     {
         return (

@@ -621,6 +621,62 @@ async fn delivery_graph_returns_an_empty_page_for_an_unknown_repository() {
 
 #[tokio::test]
 #[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
+async fn trusted_caller_imports_delivery_evidence_without_restarting_hub() {
+    if migrations::Source::from_env().unwrap() != migrations::Source::Baseline {
+        return;
+    }
+    let db = db().await;
+    let open = app(db.clone(), callers::Callers::default());
+    new_ticket(
+        &open,
+        "delivery import project",
+        json!({"project":"delivery-import"}),
+    )
+    .await;
+    let secret = "delivery-fixture-secret-synthetic-material";
+    let signed = app(
+        db,
+        callers::Callers::from_set(callers::CallerSet::new([("hub-delivery", secret)]).unwrap()),
+    );
+    let import = |body: Value| {
+        signed.clone().oneshot(
+            Request::post("/api/delivery-graph/import")
+                .header(callers::CALLER_HEADER, "hub-delivery")
+                .header("authorization", format!("Bearer {secret}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+    };
+    let unknown = import(json!({"project":"nonexistent-delivery-project","repositories":[]}))
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), StatusCode::BAD_REQUEST);
+    let seed = json!({"project":"delivery-import","repositories":[
+        {"name":"example/delivery-import","pull_requests":[{"number":4,
+         "issues":["https://example.atlassian.net/browse/TEST-4"],"replit_tasks":["task-4"]}]}
+    ]});
+    for _ in 0..2 {
+        assert_eq!(
+            import(seed.clone()).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+    }
+    let (status, graph) = call(
+        &open,
+        "GET",
+        "/api/delivery-graph?project=delivery-import",
+        "human",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(graph["total"], 1);
+    assert_eq!(graph["edges"].as_array().unwrap().len(), 4);
+}
+
+#[tokio::test]
+#[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
 async fn delivery_seed_is_idempotent_and_graph_pages_pull_requests() {
     if migrations::Source::from_env().unwrap() != migrations::Source::Baseline {
         return;
@@ -719,11 +775,15 @@ async fn delivery_seed_is_idempotent_and_graph_pages_pull_requests() {
     assert_eq!(last["edges"].as_array().unwrap().len(), 2);
 
     crate::delivery_graph::seed(&db, Some(&text)).await.unwrap();
-    let writes: i64 =
-        sqlx::query_scalar("select count(*) from graph.edge where created_by = 'seed:delivery'")
-            .fetch_one(&db)
-            .await
-            .unwrap();
+    let writes: i64 = sqlx::query_scalar(
+        "select count(*) from graph.edge e join graph.node n on e.src = n.id \
+        where e.created_by = 'seed:delivery' and n.key in (\
+        'https://github.com/example/delivery', 'https://github.com/example/delivery-empty', \
+        'https://github.com/example/delivery/pull/1', 'https://github.com/example/delivery/pull/2')",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
     assert_eq!(writes, 9);
     let (_, repeated) = load(0).await;
     assert_eq!(page, repeated);
@@ -737,7 +797,9 @@ async fn delivery_seed_is_idempotent_and_graph_pages_pull_requests() {
     assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
     assert_eq!(error["error"], "delivery_seed_required");
     let relationship: i64 = sqlx::query_scalar(
-        "select id from graph.edge where created_by = 'seed:delivery' and rel = 'tracks'",
+        "select e.id from graph.edge e join graph.node n on e.src = n.id \
+        where e.created_by = 'seed:delivery' and e.rel = 'tracks' \
+        and n.key = 'https://github.com/example/delivery/pull/1'",
     )
     .fetch_one(&db)
     .await
