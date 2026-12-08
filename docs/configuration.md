@@ -46,15 +46,23 @@ digest, `clientId` to the workload identity application ID and `manifestConfigMa
 containing `meetings.json`. Add the dedicated `hub-meetings` caller to `hub.callers` and bind its secret in
 `secrets.remoteKeys.callers`. The caller only serves the meeting API and its project ticket catalog.
 
-The manifest declares `ticket_project`, `data_zone` (`eu`), `embedding_endpoint`, `embedding_model`, optional
-`embedding_dimensions` and `lookback_days`, and an explicit `series` array. Each series sets `key`, `title`,
-`organizer_id`, `online_meeting_id`, `calendar_series_id`, optional `calendar_user_id`, and `readers` (immutable signed-in account IDs).
-The identity needs access to those calendar instances, online meeting transcripts and the declared embedding deployment.
-The schedule does not create recordings. Access to the meeting, transcript and evidence in the browser or MCP uses the
-same series reader list. A new transcript capture or changed source version is reconciled on the next run. Unavailable
-source artifacts do not erase captions already imported. Source text and derived properties are untrusted data.
-Run one manifest per installation. Removing a series or setting its readers to an empty list revokes access on the
-next run before any provider requests, while retaining the stored captures.
+The installation configuration sets `ticket_project`, `data_zone` (`eu`), `embedding_endpoint`, `embedding_model`, and
+optional `embedding_dimensions` and `lookback_days`. The worker reads active series from the Hub graph on each run.
+Register a series through the dedicated caller with `PUT /api/meeting-series/:key`. Send its `title`, `readers` (immutable
+signed-in account IDs) and `binding` (`organizer_id`, `online_meeting_id`, `calendar_series_id` and optional
+`calendar_user_id`). The workload identity needs access to the selected calendar, its Teams transcripts and the
+embedding deployment. Teams recording remains configured in Teams.
+
+Series readers control access to occurrences, transcripts and ticket links in the browser and MCP. An empty reader list
+revokes access and excludes the series from subsequent import runs. The Hub rejects imports from an earlier series
+revision after a reader or binding change. Source text and derived properties are untrusted data.
+
+An explicit `series` array keeps an upgraded installation on its existing manifest flow for unbound series. A series
+without imported occurrences can keep its key when registered with a binding. When legacy evidence already exists,
+register the binding under a new key. The original node retains its evidence and access rules. Remove `series` from
+the worker configuration once the graph owns the series you want the worker to sync.
+The database protects graph-owned series during a binary rollback. Resume their imports with a graph-aware Hub and
+worker.
 
 ### Tracker sync
 

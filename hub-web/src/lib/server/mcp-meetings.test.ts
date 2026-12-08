@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { mock, test } from 'node:test';
 import { agentMeetingReader } from '#lib/server/mcp';
-import { meetingListPath, meetingPath } from '#lib/server/meetings';
+import { meetingListPath, meetingPath, meetingSeriesPath } from '#lib/server/meetings';
 
 test('meeting tool paths keep identifiers in their own URL segments and opt in to transcript pages', () => {
   assert.equal(meetingListPath({ series: 'setup & review', ticket: 'AIM-123' }), '/api/meetings?series=setup+%26+review&ticket=AIM-123');
+  assert.equal(meetingSeriesPath({ series: 'weekly', limit: 25 }), '/api/meetings/series?series=weekly&limit=25');
   assert.equal(meetingPath('weekly/plan', '1?next'), '/api/meetings/weekly%2Fplan/1%3Fnext');
   assert.throws(() => meetingPath('weekly', '..'), /Invalid meeting identifier/);
   assert.equal(

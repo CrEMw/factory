@@ -10,16 +10,12 @@ const isUserId = (value) => typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$
 const isText = (value) => typeof value === 'string' && value.trim() !== '' && !/[\x00-\x1f\x7f]/.test(value);
 const isPathId = (value) => isText(value) && value !== '.' && value !== '..';
 
-function validateManifest(manifest) {
-  if (!Array.isArray(manifest?.series)) {
+function validateSeries(items) {
+  if (!Array.isArray(items)) {
     throw new Error('Meeting manifest needs an explicit series allowlist');
   }
-  if (manifest.lookback_days !== undefined &&
-      (!Number.isInteger(manifest.lookback_days) || manifest.lookback_days < 1 || manifest.lookback_days > 365)) {
-    throw new Error('Meeting manifest lookback_days must be an integer from 1 to 365');
-  }
   const keys = new Set();
-  for (const series of manifest.series) {
+  for (const series of items) {
     if (!series || typeof series.key !== 'string' || !/^[a-z0-9][a-z0-9-]{0,39}$/.test(series.key) ||
         keys.has(series.key) || !isText(series.title)) {
       throw new Error('Meeting manifest series needs a unique key and title');
@@ -36,11 +32,41 @@ function validateManifest(manifest) {
     }
     keys.add(series.key);
   }
+}
+
+function validateManifest(manifest) {
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
+    throw new Error('Meeting manifest must be an object');
+  }
+  if (manifest.lookback_days !== undefined &&
+      (!Number.isInteger(manifest.lookback_days) || manifest.lookback_days < 1 || manifest.lookback_days > 365)) {
+    throw new Error('Meeting manifest lookback_days must be an integer from 1 to 365');
+  }
   return manifest;
 }
 
 export async function loadMeetingManifest(path) {
-  return validateManifest(JSON.parse(await readFile(path, 'utf8')));
+  const manifest = validateManifest(JSON.parse(await readFile(path, 'utf8')));
+  if (manifest.series !== undefined) validateSeries(manifest.series);
+  return manifest;
+}
+
+export function parseHubMeetingSeries(response) {
+  try {
+    if (!Array.isArray(response?.items)) throw new Error('Expected series items');
+    const series = response.items.map(({ key, title, readers, binding, series_revision }) => {
+      if (!binding || !Number.isSafeInteger(series_revision) || series_revision < 1) {
+        throw new Error('Expected a binding and revision');
+      }
+      const { organizer_id, online_meeting_id, calendar_series_id, calendar_user_id } = binding;
+      return { key, title, readers, series_revision, organizer_id, online_meeting_id, calendar_series_id,
+        calendar_user_id: calendar_user_id ?? undefined };
+    });
+    validateSeries(series);
+    return series;
+  } catch {
+    throw new Error('Invalid meeting series response');
+  }
 }
 
 export async function getGraphAccessToken({ env = process.env, fetchImpl = fetch,
@@ -181,6 +207,7 @@ function matchCaptures(events, rows) {
 
 export async function collectMeetingTranscripts(manifest, { token, fetchImpl = fetch, now = new Date() } = {}) {
   validateManifest(manifest);
+  validateSeries(manifest.series);
   if (!isText(token)) throw new Error('A Microsoft Graph access token is required');
   const until = new Date(now);
   if (!Number.isFinite(until.valueOf())) throw new Error('Invalid meeting sync date');

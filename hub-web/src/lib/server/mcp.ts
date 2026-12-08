@@ -3,7 +3,7 @@
 import { createMcpHandler, McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
 import { actorHeaders, hubFetch, type Actor, type Claim } from '#lib/server/hub';
-import { MAX_MEETING_OFFSET, meetingListPath, meetingPath } from '#lib/server/meetings';
+import { MAX_MEETING_OFFSET, meetingListPath, meetingPath, meetingSeriesPath } from '#lib/server/meetings';
 
 /**
  * Document repo owner/name by the hub rule (services/hub/src/query.rs, valid_repo). hub-web keeps no repo list:
@@ -219,6 +219,19 @@ export function hubMcpServer(userId?: string, repos: string[] = knownDocRepos(),
   const s = new McpServer({ name: mcpServerName(), version: '0.4.0' });
   const write = agentWriter(userId, clientId);
   const readMeeting = agentMeetingReader(userId, clientId);
+
+  s.registerTool(
+    'list_meeting_series',
+    {
+      description: 'List accessible meeting series from the Hub graph, including series with no imported occurrences.',
+      inputSchema: z.object({
+        series: meetingId.optional(),
+        limit: z.number().int().min(1).max(100).optional(),
+        offset: meetingOffset.optional()
+      })
+    },
+    async (filters) => readMeeting(meetingSeriesPath(filters))
+  );
 
   s.registerTool(
     'list_meetings',

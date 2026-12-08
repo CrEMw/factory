@@ -23,6 +23,7 @@ use crate::{
 
 pub(crate) const CALLER: &str = "hub-meetings";
 pub(crate) const SERIES_PATH: &str = "/api/meeting-series";
+pub(crate) const VISIBLE_SERIES_PATH: &str = "/api/meetings/series";
 pub(crate) const TICKETS_PATH: &str = "/api/meetings/tickets";
 pub(crate) const BODY_LIMIT: usize = 16 * 1024 * 1024;
 const MAX_CAPTURES: i64 = 8;
@@ -95,12 +96,13 @@ struct Embeddings {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Import {
-    series_title: String,
+    series_title: Option<String>,
+    series_revision: Option<i64>,
     title: String,
     starts_at: DateTime<Utc>,
     ends_at: Option<DateTime<Utc>>,
     source_url: Option<String>,
-    readers: Vec<String>,
+    readers: Option<Vec<String>>,
     captures: Vec<Capture>,
     #[serde(default)]
     removed_capture_ids: Vec<String>,
@@ -250,26 +252,103 @@ impl Import {
     }
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SeriesBinding {
+    organizer_id: String,
+    online_meeting_id: String,
+    calendar_series_id: String,
+    calendar_user_id: Option<String>,
+}
+
+impl SeriesBinding {
+    fn validate(&self) -> Result<(), AppError> {
+        let ids = [
+            Some(self.organizer_id.as_str()),
+            Some(self.online_meeting_id.as_str()),
+            Some(self.calendar_series_id.as_str()),
+            self.calendar_user_id.as_deref(),
+        ];
+        if ids.into_iter().flatten().any(|id| {
+            !clean(id, 1024)
+                || id != id.trim()
+                || matches!(id, "." | "..")
+                || id.chars().any(char::is_control)
+        }) {
+            return Err(bad("invalid meeting source binding"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SeriesUpdate {
     title: String,
     readers: Vec<String>,
+    binding: Option<SeriesBinding>,
 }
 
 pub(crate) async fn put_series(
     State(db): State<PgPool>,
     Path(series): Path<String>,
     actor: Actor,
-    Json(input): Json<SeriesUpdate>,
+    Json(mut input): Json<SeriesUpdate>,
 ) -> Result<Json<Value>, AppError> {
-    if !key(&series) {
+    if !key(&series) || (input.binding.is_some() && !valid_project(&series)) {
         return Err(bad("invalid series key"));
     }
+    if let Some(binding) = &input.binding {
+        binding.validate()?;
+    }
+    check_series_metadata(&input.title, &input.readers)?;
+    input.readers.sort_unstable();
     let mut tx = begin_series_write(&db, &actor).await?;
-    save_series(&mut tx, &series, &input.title, &input.readers, None, None).await?;
-    tx.commit().await.context("commit meeting series readers")?;
-    Ok(Json(json!({"series":series})))
+    ensure_series_node(&mut tx, &series).await?;
+    let revision: i64 = sqlx::query_scalar(
+        "insert into graph.meeting_series as s (series, node_id, title, readers, properties, binding, series_revision) \
+         select $1,n.id,$2,$3,'[]'::jsonb,$4,case when $4::jsonb is null then 0 else 1 end from graph.node n \
+         where n.account = public.instance_account() and n.kind = 'meeting_series' and n.key = $1 \
+         on conflict (account, series) do update set title=excluded.title, readers=excluded.readers, \
+         binding=coalesce(excluded.binding,s.binding), \
+         series_revision=s.series_revision + case when coalesce(excluded.binding,s.binding) is not null and \
+           (s.title,s.readers,s.binding) is distinct from (excluded.title,excluded.readers,coalesce(excluded.binding,s.binding)) \
+           then 1 else 0 end \
+         where excluded.binding is null or s.binding = excluded.binding or not exists (\
+             select 1 from graph.meeting_occurrence o where o.account = s.account and o.series = s.series) \
+         returning series_revision",
+    )
+    .bind(&series)
+    .bind(&input.title)
+    .bind(&input.readers)
+    .bind(input.binding.as_ref().map(DbJson))
+    .fetch_optional(&mut *tx)
+    .await.context("save meeting series configuration")?
+    .ok_or(AppError::Client(StatusCode::CONFLICT, "meeting source is fixed after import"))?;
+    tx.commit()
+        .await
+        .context("commit meeting series configuration")?;
+    Ok(Json(json!({"series":series, "series_revision":revision})))
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+struct BoundSeries {
+    key: String,
+    title: String,
+    readers: Vec<String>,
+    binding: DbJson<SeriesBinding>,
+    series_revision: i64,
+}
+
+pub(crate) async fn bound_series(State(db): State<PgPool>) -> Result<Json<Value>, AppError> {
+    let items: Vec<BoundSeries> = sqlx::query_as(
+        "select series as key,title,readers,binding,series_revision from graph.meeting_series \
+         where account = public.instance_account() and binding is not null and cardinality(readers) > 0 \
+         order by series",
+    )
+    .fetch_all(&db)
+    .await.context("read active meeting source bindings")?;
+    Ok(Json(json!({"items":items})))
 }
 
 #[derive(Deserialize)]
@@ -296,12 +375,14 @@ pub(crate) async fn put_series_manifest(
         return Err(bad("invalid or duplicate series key"));
     }
     let mut tx = begin_series_write(&db, &actor).await?;
+    let mut upserted = 0;
     for item in &input.items {
-        save_series(&mut tx, &item.key, &item.title, &item.readers, None, None).await?;
+        upserted +=
+            save_legacy_series(&mut tx, &item.key, &item.title, &item.readers, None, None).await?;
     }
     let cleared = sqlx::query(
         "update graph.meeting_series set readers = '{}' where account = public.instance_account() \
-         and not (series = any($1)) and cardinality(readers) > 0",
+         and binding is null and not (series = any($1)) and cardinality(readers) > 0",
     )
     .bind(keys.into_iter().collect::<Vec<_>>())
     .execute(&mut *tx)
@@ -311,9 +392,7 @@ pub(crate) async fn put_series_manifest(
     tx.commit()
         .await
         .context("commit meeting series manifest")?;
-    Ok(Json(
-        json!({"upserted":input.items.len(), "cleared":cleared}),
-    ))
+    Ok(Json(json!({"upserted":upserted, "cleared":cleared})))
 }
 
 async fn begin_series_write(
@@ -322,19 +401,17 @@ async fn begin_series_write(
 ) -> Result<Transaction<'static, Postgres>, AppError> {
     let mut tx = tx::begin(db, actor).await?;
     // Serialize the desired-state pass with occurrence imports and individual series updates.
-    sqlx::query("select pg_advisory_xact_lock(hashtextextended('graph.meeting_series:' || public.instance_account(), 0))")
-        .execute(&mut *tx).await.context("lock meeting series writes")?;
+    sqlx::query(
+        "select pg_advisory_xact_lock(hashtextextended('graph.meeting_series:' || public.instance_account(), 0)), \
+         set_config('factory.graph_owned_meeting_series', 'on', true)",
+    )
+    .execute(&mut *tx)
+    .await
+    .context("authorize and lock meeting series writes")?;
     Ok(tx)
 }
 
-async fn save_series(
-    tx: &mut Transaction<'_, Postgres>,
-    series: &str,
-    title: &str,
-    readers: &[String],
-    properties: Option<&[Property]>,
-    embedding: Option<&[f32]>,
-) -> Result<(), AppError> {
+fn check_series_metadata(title: &str, readers: &[String]) -> Result<(), AppError> {
     if !clean(title, 512) {
         return Err(bad("invalid meeting series title"));
     }
@@ -345,19 +422,94 @@ async fn save_series(
     {
         return Err(bad("invalid or duplicate reader"));
     }
+    Ok(())
+}
+
+async fn ensure_series_node(
+    tx: &mut Transaction<'_, Postgres>,
+    series: &str,
+) -> Result<(), AppError> {
     sqlx::query("insert into graph.node (kind, key) values ('meeting_series', $1) on conflict (account, kind, key) do nothing")
         .bind(series).execute(&mut **tx).await.context("ensure meeting series node")?;
-    sqlx::query(
+    Ok(())
+}
+
+async fn save_legacy_series(
+    tx: &mut Transaction<'_, Postgres>,
+    series: &str,
+    title: &str,
+    readers: &[String],
+    properties: Option<&[Property]>,
+    embedding: Option<&[f32]>,
+) -> Result<u64, AppError> {
+    check_series_metadata(title, readers)?;
+    ensure_series_node(tx, series).await?;
+    let result = sqlx::query(
         "insert into graph.meeting_series as s (series, node_id, title, readers, properties, embedding) \
          select $1,n.id,$2,$3,coalesce($4,'[]'::jsonb),$5 from graph.node n \
          where n.account = public.instance_account() and n.kind = 'meeting_series' and n.key = $1 \
          on conflict (account, series) do update set title=excluded.title, readers=excluded.readers, \
-         properties=coalesce($4,s.properties), embedding=case when $4 is null then s.embedding else excluded.embedding end",
+         properties=coalesce($4,s.properties), embedding=case when $4 is null then s.embedding else excluded.embedding end \
+         where s.binding is null",
     )
     .bind(series).bind(title).bind(readers)
     .bind(properties.map(DbJson)).bind(embedding)
-    .execute(&mut **tx).await.context("save meeting series")?;
+    .execute(&mut **tx).await.context("save legacy meeting series")?;
+    Ok(result.rows_affected())
+}
 
+async fn save_imported_series(
+    tx: &mut Transaction<'_, Postgres>,
+    series: &str,
+    input: &Import,
+) -> Result<(), AppError> {
+    let current: Option<(i64, bool)> = sqlx::query_as(
+        "select series_revision, cardinality(readers) > 0 from graph.meeting_series \
+         where account = public.instance_account() and series = $1 and binding is not null",
+    )
+    .bind(series)
+    .fetch_optional(&mut **tx)
+    .await
+    .context("read meeting series revision")?;
+    match (current, input.series_revision) {
+        (None, None) => {
+            let title = input
+                .series_title
+                .as_deref()
+                .ok_or_else(|| bad("series_title is required for legacy import"))?;
+            let readers = input
+                .readers
+                .as_deref()
+                .ok_or_else(|| bad("readers are required for legacy import"))?;
+            save_legacy_series(
+                tx,
+                series,
+                title,
+                readers,
+                Some(&input.series_properties),
+                input.embeddings.series.as_deref(),
+            )
+            .await?;
+        }
+        (Some((revision, true)), Some(observed)) if revision == observed => {
+            sqlx::query(
+                "update graph.meeting_series set properties = $2, embedding = $3 \
+                        where account = public.instance_account() and series = $1",
+            )
+            .bind(series)
+            .bind(DbJson(&input.series_properties))
+            .bind(&input.embeddings.series)
+            .execute(&mut **tx)
+            .await
+            .context("save meeting series evidence metadata")?;
+        }
+        _ => {
+            return Err(AppError::Client(
+                StatusCode::CONFLICT,
+                "meeting series revision is stale or unavailable",
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -372,6 +524,7 @@ pub(crate) async fn put(
     }
     input.validate()?;
     let mut tx = begin_series_write(&db, &actor).await?;
+    save_imported_series(&mut tx, &series, &input).await?;
     let ticket_keys: HashSet<_> = input
         .ticket_links
         .iter()
@@ -393,16 +546,6 @@ pub(crate) async fn put(
     if matched_tickets.len() != ticket_keys.len() {
         return Err(bad("unknown legacy ticket id"));
     }
-
-    save_series(
-        &mut tx,
-        &series,
-        &input.series_title,
-        &input.readers,
-        Some(&input.series_properties),
-        input.embeddings.series.as_deref(),
-    )
-    .await?;
 
     let node_key = format!("import/{series}/{occurrence}");
     sqlx::query("insert into graph.node (kind, key) values ('meeting', $1) on conflict (account, kind, key) do nothing")
@@ -549,6 +692,53 @@ async fn read_scope(
         .await
         .context("set meeting read snapshot")?;
     Ok((tx, reader))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SeriesFilter {
+    series: Option<String>,
+    offset: Option<i64>,
+    limit: Option<i64>,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+struct VisibleSeries {
+    key: String,
+    title: String,
+    properties: Value,
+}
+
+pub(crate) async fn visible_series(
+    State(db): State<PgPool>,
+    Extension(caller): Extension<Caller>,
+    actor: Actor,
+    Query(filter): Query<SeriesFilter>,
+) -> Result<Json<Value>, AppError> {
+    if filter.series.as_deref().is_some_and(|s| !key(s)) {
+        return Err(bad("invalid series filter"));
+    }
+    let (offset, limit) = bounds(filter.offset, filter.limit, 50, 100)?;
+    let (mut tx, reader) = read_scope(&db, &caller, &actor).await?;
+    let scope = "from graph.meeting_series where account = public.instance_account() \
+        and ($1::text is null or $1 = any(readers)) and ($2::text is null or series = $2)";
+    let items: Vec<VisibleSeries> = sqlx::query_as(&format!(
+        "select series as key,title,properties {scope} order by series limit $3 offset $4"
+    ))
+    .bind(&reader)
+    .bind(&filter.series)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&mut *tx)
+    .await
+    .context("list visible meeting series")?;
+    let total: i64 = sqlx::query_scalar(&format!("select count(*) {scope}"))
+        .bind(&reader)
+        .bind(&filter.series)
+        .fetch_one(&mut *tx)
+        .await
+        .context("count visible meeting series")?;
+    tx.commit().await.context("close meeting series list")?;
+    Ok(Json(json!({"items":items, "total":total})))
 }
 
 pub(crate) async fn list(

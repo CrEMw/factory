@@ -277,7 +277,9 @@ impl Callers {
 /// Route restrictions for service callers with a limited API scope.
 pub fn route_allowed(caller: &str, method: &Method, path: &str) -> bool {
     if crate::meetings::is_series_route(path) {
-        return caller == crate::meetings::CALLER && method == Method::PUT;
+        return caller == crate::meetings::CALLER
+            && (method == Method::PUT
+                || (path == crate::meetings::SERIES_PATH && method == Method::GET));
     }
     if caller == crate::meetings::CALLER {
         return crate::meetings::is_route(path) && matches!(*method, Method::GET | Method::PUT);

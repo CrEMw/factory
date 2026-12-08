@@ -6,6 +6,13 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-08
+
+### Added
+
+- The Hub graph can own meeting series bindings and reader grants. The scheduled job reads its series from the graph,
+  and authorized readers can list series before their first occurrence is imported.
+
 ## [0.6.0] - 2026-12-08
 
 ### Added

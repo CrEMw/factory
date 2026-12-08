@@ -4,6 +4,7 @@
   let { data } = $props();
   const when = dateFormat({ dateStyle: 'medium', timeStyle: 'short' });
   const seriesGroups = $derived(Object.entries(Object.groupBy(data.result.items, (row) => row.series)));
+  const standaloneSeries = $derived(data.seriesNodes.filter((series) => !seriesGroups.some(([key]) => key === series.key)));
 
   function href(series?: string, offset?: number) {
     const search = new URLSearchParams();
@@ -41,9 +42,21 @@
         </ul>
       </section>
     {/if}
-  {:else}
-    <p class="muted">{t('meetings.empty')}</p>
   {/each}
+  {#each standaloneSeries as series (series.key)}
+    <section class="card series">
+      <h2>
+        {#if data.series}
+          {series.title}
+        {:else}
+          <a href={href(series.key)}>{series.title}</a>
+        {/if}
+      </h2>
+    </section>
+  {/each}
+  {#if !seriesGroups.length && (data.series || !standaloneSeries.length)}
+    <p class="muted">{t('meetings.empty')}</p>
+  {/if}
   {#if data.offset || data.result.total > data.limit}
     <nav class="chips" aria-label={t('meetings.pages')}>
       {#if data.offset > 0}

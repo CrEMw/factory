@@ -14,6 +14,8 @@ export type MeetingSummary = {
 
 export type MeetingPage = { items: MeetingSummary[]; total: number };
 export type MeetingProperty = { key: string; value: unknown };
+export type MeetingSeries = { key: string; title: string; properties: MeetingProperty[] };
+export type MeetingSeriesPage = { items: MeetingSeries[]; total: number };
 export type MeetingSegment = {
   start_ms: number;
   end_ms: number;
@@ -59,6 +61,10 @@ export function meetingListPath(params: { series?: string; ticket?: string; offs
   return `/api/meetings${query(params)}`;
 }
 
+export function meetingSeriesPath(params: { series?: string; offset?: number; limit?: number }): string {
+  return `/api/meetings/series${query(params)}`;
+}
+
 export function meetingPath(
   series: string,
   occurrence: string,
@@ -69,11 +75,16 @@ export function meetingPath(
   return transcript ? `${path}${query({ include_transcript: 'true', ...transcript })}` : path;
 }
 
-export async function getMeetingJson<T>(fetch: typeof globalThis.fetch, path: string, actor: Actor | undefined): Promise<T> {
+export async function getMeetingJson<T>(
+  fetch: typeof globalThis.fetch, path: string, actor: Actor | undefined, fallbackForOldHub?: T
+): Promise<T> {
   if (!actor) error(401, t('meetings.signIn'));
   const response = await hubFetch(fetch, path, { headers: actorHeaders(actor) });
   if (!response.ok) {
-    if (await missingRoute(response)) error(503, t('tickets.error.rollingOut'));
+    if (await missingRoute(response)) {
+      if (fallbackForOldHub !== undefined) return fallbackForOldHub;
+      error(503, t('tickets.error.rollingOut'));
+    }
     if (response.status === 401 || response.status === 403) error(response.status, t('meetings.accessDenied'));
     if (response.status === 404) error(404, t('meetings.notFound'));
     if (response.status === 400) error(400, t('meetings.invalidRequest'));

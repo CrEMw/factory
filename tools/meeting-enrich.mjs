@@ -12,9 +12,11 @@ const orderedCaptures = (items) => [...items].sort((a, b) =>
   a.source.localeCompare(b.source) || a.external_id.localeCompare(b.external_id));
 
 export function meetingRevision(payload, { model, dimensions, ticketProject }) {
-  return hash([VERSION, model, dimensions, ticketProject, payload.series_title, payload.title,
+  const input = [VERSION, model, dimensions, ticketProject, payload.series_title, payload.title,
     payload.starts_at, payload.ends_at ?? null, payload.source_url ?? null,
-    [...payload.readers].sort(), orderedCaptures(payload.captures)]);
+    [...payload.readers].sort(), orderedCaptures(payload.captures)];
+  if (payload.series_revision !== undefined) input.push(payload.series_revision);
+  return hash(input);
 }
 
 function uniqueTitles(catalog) {
