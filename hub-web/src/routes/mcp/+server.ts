@@ -9,6 +9,9 @@ import type { RequestHandler } from './$types';
 let protectedHandler: ((req: Request) => Promise<Response>) | undefined;
 
 function handler() {
+  const keysOrigin = process.env.NODE_ENV === 'development'
+    ? auth.options.baseURL
+    : `http://127.0.0.1:${process.env.PORT ?? '8001'}`;
   protectedHandler ??= requireMcpAuth(
     auth,
     // sub (the user) reaches the tools via authInfo: mailbox writes on their behalf.
@@ -18,8 +21,8 @@ function handler() {
       }),
     {
     resource: `${auth.options.baseURL}/mcp`,
-    // Keys come from the pod itself: the external hub address (tailnet) is unreachable from the cluster.
-    jwksUrl: `http://127.0.0.1:${process.env.PORT ?? '8001'}/api/auth/jwks`
+    // Vite serves Better Auth on the configured origin. Production fetches keys within the pod.
+    jwksUrl: `${keysOrigin}/api/auth/jwks`
   });
   return protectedHandler;
 }

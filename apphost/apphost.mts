@@ -2,6 +2,10 @@
 // What is missing here (limits, nodeSelector, secretKeyRef, rollout strategy, tls.hosts): TypeScript SDK 13.6.5 cannot
 // express it, so deploy/overlay adds these fields through tools/chart.sh. Details in docs/chart.md.
 // Install values are read from .Values (defaults in deploy/overlay/values.yaml); '{{= X }}' yields an unquoted value.
+import { randomBytes } from 'node:crypto';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CertificateTrustScope, createBuilder, OtlpProtocol, ProbeType } from './.aspire/modules/aspire.mjs';
 
@@ -38,6 +42,7 @@ else await hub.withHttpHealthCheck({ path: '/health' });
 
 // Local database: hub-web reads it too (Better Auth tables in the auth schema).
 let localDb: Awaited<ReturnType<Awaited<ReturnType<typeof builder.addPostgres>>['addDatabase']>> | undefined;
+let localCallers: string | undefined;
 
 if (publish) {
   // In the cluster CNPG runs the database. HUBDB_URI comes from the secret hub-db-hub (role hub, deploy/overlay); the hub pod
@@ -200,6 +205,11 @@ if (publish) {
   }
   await hub.withReference(hubdb);
   await hub.waitForCompletion(migrate);
+  localCallers = await mkdtemp(join(tmpdir(), 'factory-callers-'));
+  await writeFile(join(localCallers, 'hub-web'), randomBytes(32).toString('hex'), { mode: 0o600 });
+  await hub.withEnvironment('HUB_CALLERS_DIR', localCallers);
+  await hub.withEnvironment('HUB_CALLERS_REQUIRED', 'true');
+  await hub.withEnvironment('PGOPTIONS', '-c role=hub');
   // The example seeds (examples/seed: people, components, the repository registry, one plan scope). In the cluster an
   // install sets HUB_SEED_DIR and the like in its values (hub.env); they do not come from here.
   await hub.withEnvironment('HUB_SEED_DIR', fileURLToPath(new URL('../examples/seed', import.meta.url)));
@@ -277,6 +287,8 @@ if (publish) {
   await web.withEnvironment('BETTER_AUTH_SECRET', secret);
   await web.withReference(localDb!);
   await web.waitFor(localDb!);
+  await web.withEnvironment('HUB_CALLER_SECRET_FILE', join(localCallers!, 'hub-web'));
+  await web.withEnvironment('PGOPTIONS', '-c role=hub_web');
   await web.withEnvironment('ORIGIN', await web.getEndpoint('http'));
   // Without Tailscale in front of the local hub-web, sign-in uses this login.
   await web.withEnvironment('AUTH_DEV_LOGIN', 'dev@local');
@@ -324,4 +336,8 @@ if (publish) {
   // while Tailscale takes the name from tls.hosts. So tls.hosts comes from the overlay.
 }
 
-await builder.build().run();
+try {
+  await builder.build().run();
+} finally {
+  if (localCallers) await rm(localCallers, { recursive: true, force: true });
+}

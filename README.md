@@ -64,6 +64,7 @@ This starts Postgres in a container, `hub-migrate` (`hub migrate`), then `hub` a
 dashboard; Aspire prints the addresses. The local run uses the demo account `demo`, the time zone `UTC`, the example
 seed in `examples/seed` and a fixed development sign-in (`AUTH_DEV_LOGIN`). To run in the background use
 `.tools/aspire run --detach`, then `.tools/aspire describe` and `.tools/aspire stop`.
+AppHost generates a local caller secret and runs the services with the `hub` and `hub_web` database roles.
 
 ## Configuration
 
