@@ -3686,9 +3686,158 @@ async fn meeting_import_retries_reconcile_and_respect_readers() {
         json!([{"key":"origin","value":"fixture"}])
     );
     assert_eq!(
-        request("GET", path.into(), "hub-web", reader_id, Value::Null)
-            .await
-            .0,
+        request(
+            "GET",
+            path.into(),
+            "hub-web",
+            reader_id.clone(),
+            Value::Null
+        )
+        .await
+        .0,
         StatusCode::NOT_FOUND
+    );
+
+    let service = |method, route: &str, body| {
+        request(method, route.into(), "hub-meetings", String::new(), body)
+    };
+    let viewer =
+        |route: &str, user: &str| request("GET", route.into(), "hub-web", user.into(), Value::Null);
+    let bound_url = "/api/meeting-series/bound-fixture";
+    let occurrence = "/api/meetings/bound-fixture/first";
+    let listing = "/api/meetings/series?series=bound-fixture";
+    let binding = json!({
+        "organizer_id":"organizer-fixture", "online_meeting_id":"meeting/opaque==",
+        "calendar_series_id":"calendar-fixture", "calendar_user_id":null,
+    });
+    let config = json!({"title":"Canonical series","readers":[reader_id],"binding":binding});
+    let mut invalid_config = config.clone();
+    invalid_config["binding"]["calendar_series_id"] = json!("..");
+    assert_eq!(
+        service("PUT", bound_url, invalid_config).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    for _ in 0..2 {
+        let response = service("PUT", bound_url, config.clone()).await;
+        assert_eq!(
+            response,
+            (
+                StatusCode::OK,
+                json!({"series":"bound-fixture","series_revision":1})
+            )
+        );
+    }
+    let expected = json!({"items":[{"key":"bound-fixture","title":"Canonical series",
+        "readers":[reader_id],"binding":binding,"series_revision":1}]});
+    assert_eq!(
+        service("GET", manifest, Value::Null).await,
+        (StatusCode::OK, expected.clone())
+    );
+    assert_eq!(viewer(manifest, &reader_id).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        call(&open, "GET", manifest, "agent", Value::Null).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        viewer(listing, &reader_id).await,
+        (
+            StatusCode::OK,
+            json!({"items":[{"key":"bound-fixture","title":"Canonical series","properties":[]}],"total":1})
+        )
+    );
+    assert_eq!(
+        viewer(&format!("{listing}&limit=1&offset=1"), &reader_id).await,
+        (StatusCode::OK, json!({"items":[],"total":1}))
+    );
+    assert_eq!(
+        viewer(listing, "fixture-denied").await,
+        (StatusCode::OK, json!({"items":[],"total":0}))
+    );
+
+    let stale_manifest = json!({"items":[{"key":"bound-fixture","title":"Legacy title","readers":["fixture-denied"]}]});
+    for legacy in [stale_manifest, json!({"items":[]})] {
+        assert_eq!(
+            service("PUT", manifest, legacy).await,
+            (StatusCode::OK, json!({"upserted":0,"cleared":0}))
+        );
+    }
+    assert_eq!(
+        service("GET", manifest, Value::Null).await,
+        (StatusCode::OK, expected)
+    );
+
+    let mut imported = json!({"title":"Synthetic occurrence","starts_at":"2026-01-05T13:00:00Z",
+        "captures":[],"ticket_links":[],"series_properties":[{"key":"origin","value":"fixture"}]});
+    assert_eq!(
+        service("PUT", occurrence, imported.clone()).await.0,
+        StatusCode::CONFLICT
+    );
+    imported["series_revision"] = json!(2);
+    assert_eq!(
+        service("PUT", occurrence, imported.clone()).await.0,
+        StatusCode::CONFLICT
+    );
+    imported["series_revision"] = json!(1);
+    assert_eq!(
+        service("PUT", occurrence, imported.clone()).await.0,
+        StatusCode::OK
+    );
+    imported["series_title"] = json!("Untrusted worker title");
+    imported["readers"] = json!(["fixture-denied"]);
+    assert_eq!(
+        service("PUT", occurrence, imported.clone()).await.0,
+        StatusCode::OK
+    );
+    let r = viewer(occurrence, &reader_id).await;
+    assert_eq!(r.0, StatusCode::OK);
+    assert_eq!(r.1["series_title"], "Canonical series");
+    assert_eq!(
+        viewer(occurrence, "fixture-denied").await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    let mut changed_binding = config;
+    changed_binding["binding"]["calendar_series_id"] = json!("different-calendar");
+    assert_eq!(
+        service("PUT", bound_url, changed_binding).await.0,
+        StatusCode::CONFLICT
+    );
+    let update = json!({"title":"Renamed bound series","readers":[reader_id]});
+    let r = service("PUT", bound_url, update).await;
+    assert_eq!(
+        r,
+        (
+            StatusCode::OK,
+            json!({"series":"bound-fixture","series_revision":2})
+        )
+    );
+    assert_eq!(
+        service("PUT", occurrence, imported.clone()).await.0,
+        StatusCode::CONFLICT
+    );
+    let r = service("GET", manifest, Value::Null).await;
+    assert_eq!(r.1["items"][0]["binding"], binding);
+    assert_eq!(r.1["items"][0]["series_revision"], 2);
+
+    let revoke = json!({"title":"Renamed bound series","readers":[]});
+    assert_eq!(
+        service("PUT", bound_url, revoke).await,
+        (
+            StatusCode::OK,
+            json!({"series":"bound-fixture","series_revision":3})
+        )
+    );
+    assert_eq!(
+        service("GET", manifest, Value::Null).await,
+        (StatusCode::OK, json!({"items":[]}))
+    );
+    assert_eq!(
+        viewer(listing, &reader_id).await,
+        (StatusCode::OK, json!({"items":[],"total":0}))
+    );
+    imported["series_revision"] = json!(3);
+    assert_eq!(
+        service("PUT", occurrence, imported).await.0,
+        StatusCode::CONFLICT
     );
 }

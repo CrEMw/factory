@@ -130,6 +130,10 @@ test('loads an explicit allowlist and exchanges a workload identity assertion', 
     assert.deepEqual((await loadMeetingManifest(configFile)).series[0].readers, []);
     await writeFile(configFile, JSON.stringify({ series: [] }));
     assert.deepEqual((await loadMeetingManifest(configFile)).series, []);
+    await writeFile(configFile, JSON.stringify({ lookback_days: 14 }));
+    assert.deepEqual(await loadMeetingManifest(configFile), { lookback_days: 14 });
+    await writeFile(configFile, JSON.stringify({ series: null }));
+    await assert.rejects(loadMeetingManifest(configFile), /allowlist/);
     const assertionFile = join(temp, 'assertion');
     await writeFile(assertionFile, 'example-assertion\n');
     const tenantId = '00000000-0000-0000-0000-000000000001';

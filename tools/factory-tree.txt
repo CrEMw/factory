@@ -227,6 +227,7 @@ services/hub/baseline/1002_import_tickets.sql
 services/hub/baseline/1003_tracker_sync.sql
 services/hub/baseline/1004_delivery_graph.sql
 services/hub/baseline/1005_meetings.sql
+services/hub/baseline/1006_meeting_series_bindings.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/pg-schema.sql

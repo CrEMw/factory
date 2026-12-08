@@ -54,6 +54,9 @@ test('revision changes for captions, access and model, and ignores artifact arri
   assert.notEqual(meetingRevision({ ...payload, readers: ['bob'] }, params), original);
   assert.notEqual(meetingRevision(payload, { ...params, model: 'embedding-v2' }), original);
   assert.notEqual(meetingRevision({ ...payload, captures: [] }, params), original);
+  assert.notEqual(meetingRevision({ ...payload, series_revision: 1 }, params), original);
+  assert.notEqual(meetingRevision({ ...payload, series_revision: 2 }, params),
+    meetingRevision({ ...payload, series_revision: 1 }, params));
   const captures = [...payload.captures, { ...payload.captures[0], external_id: 'other' }];
   assert.equal(meetingRevision({ ...payload, captures }, params),
     meetingRevision({ ...payload, captures: [...captures].reverse() }, params));

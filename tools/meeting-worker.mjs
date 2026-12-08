@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
-import { collectMeetingTranscripts, getGraphAccessToken, loadMeetingManifest } from './meeting-sync.mjs';
+import { collectMeetingTranscripts, getGraphAccessToken, loadMeetingManifest, parseHubMeetingSeries } from './meeting-sync.mjs';
 import { createEmbeddingClient, enrichMeeting, meetingRevision } from './meeting-enrich.mjs';
 
 const hubOrigin = 'http://hub-service:8000';
@@ -73,23 +73,38 @@ export async function publishMeetings({ meetings, ticketProject, model, dimensio
   return { published, unchanged, failed };
 }
 
-async function main() {
-  const manifest = await loadMeetingManifest(process.env.MEETING_MANIFEST ?? '/config/meetings.json');
+export async function runMeetingSync({ manifest, secret, fetchImpl = fetch, getAccessToken = getGraphAccessToken, now }) {
   const model = manifest.embedding_model;
   const dimensions = manifest.embedding_dimensions ?? 256;
   if (manifest.data_zone !== 'eu') throw new Error('meeting analysis requires an EU deployment');
-  const secret = (await readFile(process.env.HUB_MEETINGS_SECRET_FILE ?? '/secrets/hub/token', 'utf8')).trim();
-  const hub = client(secret, fetch);
-  await hub('/api/meeting-series', { items: manifest.series.map(({ key, title, readers }) => ({ key, title, readers })) });
-  const active = manifest.series.filter(({ readers }) => readers.length > 0);
-  if (!active.length) return;
-  const graphToken = await getGraphAccessToken();
-  const { meetings, skipped } = await collectMeetingTranscripts({ ...manifest, series: active }, { token: graphToken });
-  const embed = createEmbeddingClient({ endpoint: manifest.embedding_endpoint, model, dimensions,
-    token: await getGraphAccessToken({ scope: tokenScope }) });
+  const hub = client(secret, fetchImpl);
+  const graphOwned = manifest.series === undefined;
+  const series = graphOwned ? parseHubMeetingSeries(await hub('/api/meeting-series')) : manifest.series;
+  if (!graphOwned) {
+    await hub('/api/meeting-series', { items: series.map(({ key, title, readers }) => ({ key, title, readers })) });
+  }
+  const active = series.filter(({ readers }) => readers.length > 0);
+  if (!active.length) return { published: 0, unchanged: 0, failed: 0, unavailable: 0 };
+
+  const graphToken = await getAccessToken({ fetchImpl });
+  const { meetings, skipped } = await collectMeetingTranscripts({ ...manifest, series: active },
+    { token: graphToken, fetchImpl, now });
+  if (graphOwned) {
+    const revisions = new Map(active.map(({ key, series_revision }) => [key, series_revision]));
+    for (const { series, payload } of meetings) payload.series_revision = revisions.get(series);
+  }
+  const embed = createEmbeddingClient({ endpoint: manifest.embedding_endpoint, model, dimensions, fetchImpl,
+    token: await getAccessToken({ fetchImpl, scope: tokenScope }) });
   const counts = await publishMeetings({ meetings, ticketProject: manifest.ticket_project,
-    model, dimensions, embed, secret });
-  console.log(JSON.stringify({ event: 'meeting_sync', ...counts, unavailable: skipped.length }));
+    model, dimensions, embed, secret, fetchImpl });
+  return { ...counts, unavailable: skipped.length };
+}
+
+async function main() {
+  const manifest = await loadMeetingManifest(process.env.MEETING_MANIFEST ?? '/config/meetings.json');
+  const secret = (await readFile(process.env.HUB_MEETINGS_SECRET_FILE ?? '/secrets/hub/token', 'utf8')).trim();
+  const counts = await runMeetingSync({ manifest, secret });
+  console.log(JSON.stringify({ event: 'meeting_sync', ...counts }));
   if (counts.failed) process.exitCode = 1;
 }
 
@@ -97,7 +112,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   main().catch((error) => {
     // Error details from external providers may include transcript text or sensitive URLs.
     const message = error instanceof Error ? error.message : '';
-    const safe = /^(meeting worker Hub HTTP \d{3}|meeting embeddings HTTP \d{3}|Graph workload identity token exchange failed \(HTTP \d{3}\)|Microsoft Graph list failed \(HTTP \d{3}\))$/.exec(message);
+    const safe = /^(Invalid meeting series response|meeting worker Hub HTTP \d{3}|meeting embeddings HTTP \d{3}|Graph workload identity token exchange failed \(HTTP \d{3}\)|Microsoft Graph list failed \(HTTP \d{3}\))$/.exec(message);
     console.error(safe?.[0] ?? 'Meeting sync failed; check the declared series, workload identity and Hub configuration.');
     process.exitCode = 1;
   });
