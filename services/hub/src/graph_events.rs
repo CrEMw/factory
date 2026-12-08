@@ -18,6 +18,7 @@ use sqlx::PgPool;
 use crate::{AppError, bad, callers::Caller, meetings, property_graph::VISIBLE, tx::Actor};
 
 pub(crate) const PATH: &str = "/api/graph-events";
+const CURSOR_PREFIX: &str = "v2.";
 
 #[derive(Deserialize)]
 pub(crate) struct Filter {
@@ -26,30 +27,71 @@ pub(crate) struct Filter {
 }
 
 struct Position {
+    delivered: i64,
+    legacy: Option<LegacyPosition>,
+}
+
+struct LegacyPosition {
     xid: u64,
     id: i64,
     initial_snapshot: String,
 }
 
+fn invalid_cursor() -> AppError {
+    bad("invalid graph event cursor")
+}
+
+impl LegacyPosition {
+    fn decode(plain: &[u8]) -> Result<Self, AppError> {
+        let (position, snapshot) = plain.split_at_checked(16).ok_or_else(invalid_cursor)?;
+        Ok(Self {
+            xid: u64::from_be_bytes(position[..8].try_into().map_err(|_| invalid_cursor())?),
+            id: i64::from_be_bytes(position[8..].try_into().map_err(|_| invalid_cursor())?),
+            initial_snapshot: std::str::from_utf8(snapshot)
+                .map_err(|_| invalid_cursor())?
+                .trim_end_matches('\0')
+                .to_owned(),
+        })
+    }
+
+    fn append_bytes(&self, bytes: &mut Vec<u8>) {
+        bytes.extend(self.xid.to_be_bytes());
+        bytes.extend(self.id.to_be_bytes());
+        bytes.extend(self.initial_snapshot.as_bytes());
+    }
+}
+
 fn decode(key: &LessSafeKey, reader: &str, cursor: &str) -> Result<Position, AppError> {
-    let invalid = || bad("invalid graph event cursor");
-    let mut bytes = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| invalid())?;
-    let (nonce, data) = bytes.split_at_mut_checked(NONCE_LEN).ok_or_else(invalid)?;
-    let nonce = Nonce::try_assume_unique_for_key(nonce).map_err(|_| invalid())?;
+    let versioned = cursor.strip_prefix(CURSOR_PREFIX);
+    let mut bytes = URL_SAFE_NO_PAD
+        .decode(versioned.unwrap_or(cursor))
+        .map_err(|_| invalid_cursor())?;
+    let (nonce, data) = bytes
+        .split_at_mut_checked(NONCE_LEN)
+        .ok_or_else(invalid_cursor)?;
+    let nonce = Nonce::try_assume_unique_for_key(nonce).map_err(|_| invalid_cursor())?;
+    let aad = match versioned {
+        Some(_) => format!("graph-events-v2\0{reader}"),
+        None => reader.to_owned(),
+    };
     let plain = key
-        .open_in_place(nonce, Aad::from(reader.as_bytes()), data)
-        .map_err(|_| invalid())?;
-    let (position, initial_snapshot) = plain.split_at_checked(16).ok_or_else(invalid)?;
-    let xid = u64::from_be_bytes(position[..8].try_into().map_err(|_| invalid())?);
-    let id = i64::from_be_bytes(position[8..].try_into().map_err(|_| invalid())?);
-    let initial_snapshot = std::str::from_utf8(initial_snapshot)
-        .map_err(|_| invalid())?
-        .trim_end_matches('\0')
-        .to_owned();
+        .open_in_place(nonce, Aad::from(aad.as_bytes()), data)
+        .map_err(|_| invalid_cursor())?;
+
+    if versioned.is_none() {
+        return Ok(Position {
+            delivered: 0,
+            legacy: Some(LegacyPosition::decode(plain)?),
+        });
+    }
+    let (delivered, legacy) = plain.split_at_checked(8).ok_or_else(invalid_cursor)?;
     Ok(Position {
-        xid,
-        id,
-        initial_snapshot,
+        delivered: i64::from_be_bytes(delivered.try_into().map_err(|_| invalid_cursor())?),
+        legacy: legacy
+            .iter()
+            .any(|byte| *byte != 0)
+            .then(|| LegacyPosition::decode(legacy))
+            .transpose()?,
     })
 }
 
@@ -59,19 +101,25 @@ fn encode(
     position: &Position,
     scoped: bool,
 ) -> anyhow::Result<String> {
+    let mut data = position.delivered.to_be_bytes().to_vec();
+    if let Some(legacy) = &position.legacy {
+        legacy.append_bytes(&mut data);
+    }
+    // Keep scoped cursors fixed-size, including those resumed from an old snapshot.
+    if scoped {
+        anyhow::ensure!(data.len() <= 3080, "graph event snapshot is too large");
+        data.resize(3080, 0);
+    }
+    let aad = format!("graph-events-v2\0{reader}");
+    Ok(format!("{CURSOR_PREFIX}{}", seal(key, &aad, data)?))
+}
+
+fn seal(key: &LessSafeKey, aad: &str, mut data: Vec<u8>) -> anyhow::Result<String> {
     let mut nonce = [0; NONCE_LEN];
     rand::fill(&mut nonce).map_err(|_| anyhow::anyhow!("generate graph event cursor nonce"))?;
-    // Pad the snapshot as well as positions in scoped mode so cursor length reveals no other actors' writes.
-    let mut data = position.xid.to_be_bytes().to_vec();
-    data.extend(position.id.to_be_bytes());
-    data.extend(position.initial_snapshot.as_bytes());
-    if scoped {
-        anyhow::ensure!(data.len() <= 3072, "graph event snapshot is too large");
-        data.resize(3072, 0);
-    }
     key.seal_in_place_append_tag(
         Nonce::assume_unique_for_key(nonce),
-        Aad::from(reader.as_bytes()),
+        Aad::from(aad.as_bytes()),
         &mut data,
     )
     .map_err(|_| anyhow::anyhow!("seal graph event cursor"))?;
@@ -80,20 +128,19 @@ fn encode(
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
-// Limit to a finalized transaction prefix. A later commit cannot appear behind a cursor already sent to a reader.
-// The initial snapshot removes previously committed events stranded behind the first active transaction at start.
+// Old cursors keep their original history cutoff while using the new delivery order.
 const EVENTS: &str = "
-select e.xid::text, e.id, e.kind, src.public_id
+select e.delivery_position, e.kind, src.public_id
 from graph.event e
 join visible src on src.id = e.node_id
 left join visible dst on dst.id = e.other_node_id
 where e.account = public.instance_account()
   and graph.visible(e.circle_labels)
   and (e.other_node_id is null or dst.id is not null)
-  and (e.xid, e.id) > ($2::text::xid8, $3)
-  and e.xid < $4::text::xid8
-  and not pg_visible_in_snapshot(e.xid, $5::text::pg_snapshot)
-order by e.xid, e.id limit $6";
+  and e.delivery_position > $2 and e.delivery_position <= $3
+  and ($4::text is null or ((e.xid, e.id) > ($4::text::xid8, $5)
+       and not pg_visible_in_snapshot(e.xid, $6::text::pg_snapshot)))
+order by e.delivery_position limit $7";
 
 pub(crate) async fn get(
     State(db): State<PgPool>,
@@ -102,19 +149,26 @@ pub(crate) async fn get(
     Query(filter): Query<Filter>,
 ) -> Result<Json<Value>, AppError> {
     let (_, limit) = meetings::bounds(None, filter.limit, 50, 100)?;
-    let (mut tx, reader) = meetings::read_scope(&db, &caller, &actor).await?;
-    let reader = reader.ok_or(AppError::Client(
+    let reader = meetings::graph_reader(&caller, &actor)?.ok_or(AppError::Client(
         StatusCode::FORBIDDEN,
         "a verified sign-in is required",
     ))?;
-    let (secret, snapshot, safe, scoped): (Vec<u8>, String, String, bool) = sqlx::query_as(
-        "select secret, s::text, pg_snapshot_xmin(s)::text, graph.scoped() from graph.event_cursor_key \
-         cross join (select pg_current_snapshot() as s) snapshot",
-    )
-    .fetch_one(&mut *tx)
-    .await
-    .context("read graph event snapshot")?;
-    let safe_xid = safe.parse().context("read graph event watermark")?;
+    let mut publish = db
+        .begin_with("begin isolation level read committed")
+        .await
+        .context("begin graph event publication")?;
+    let tail: i64 = sqlx::query_scalar("select graph.publish_events()")
+        .fetch_one(&mut *publish)
+        .await
+        .context("publish committed graph events")?;
+    publish.commit().await.context("commit graph events")?;
+
+    let (mut tx, _) = meetings::read_scope(&db, &caller, &actor).await?;
+    let (secret, scoped): (Vec<u8>, bool) =
+        sqlx::query_as("select secret, graph.scoped() from graph.event_cursor_key")
+            .fetch_one(&mut *tx)
+            .await
+            .context("read graph event cursor key")?;
     let cursor_reader = if scoped {
         format!("{reader}/{}", actor.kind)
     } else {
@@ -126,9 +180,8 @@ pub(crate) async fn get(
     );
     let Some(after) = filter.after.as_deref() else {
         let start = Position {
-            xid: safe_xid,
-            id: 0,
-            initial_snapshot: snapshot,
+            delivered: tail,
+            legacy: None,
         };
         tx.commit().await.context("close graph event snapshot")?;
         return Ok(Json(
@@ -136,28 +189,31 @@ pub(crate) async fn get(
         ));
     };
     let mut position = decode(&key, &cursor_reader, after)?;
-    let events: Vec<(String, i64, String, String)> = sqlx::query_as(&format!("{VISIBLE}{EVENTS}"))
+    if position.delivered > tail {
+        return Err(invalid_cursor());
+    }
+    let legacy = position.legacy.as_ref();
+    let events: Vec<(i64, String, String)> = sqlx::query_as(&format!("{VISIBLE}{EVENTS}"))
         .bind(&reader)
-        .bind(position.xid.to_string())
-        .bind(position.id)
-        .bind(&safe)
-        .bind(&position.initial_snapshot)
+        .bind(position.delivered)
+        .bind(tail)
+        .bind(legacy.map(|old| old.xid.to_string()))
+        .bind(legacy.map(|old| old.id))
+        .bind(legacy.map(|old| old.initial_snapshot.as_str()))
         .bind(limit)
         .fetch_all(&mut *tx)
         .await
         .context("read visible graph events")?;
     tx.commit().await.context("close graph event snapshot")?;
     let mut items = Vec::with_capacity(events.len());
-    for (xid, id, kind, node_id) in events {
-        position.xid = xid.parse().context("read graph event transaction ID")?;
-        position.id = id;
+    for (delivered, kind, node_id) in events {
+        position.delivered = delivered;
         let cursor = encode(&key, &cursor_reader, &position, scoped)?;
         items.push(json!({"cursor":cursor, "kind":kind, "nodeId":node_id}));
     }
     if items.len() < limit as usize {
-        // A short page scanned the whole finalized prefix. This bound reveals no hidden event positions.
-        position.xid = safe_xid;
-        position.id = 0;
+        // A short page scanned the published prefix, including positions hidden from this reader.
+        position.delivered = tail;
     }
     let cursor = encode(&key, &cursor_reader, &position, scoped)?;
     Ok(Json(json!({"cursor":cursor, "items":items})))
@@ -191,7 +247,7 @@ mod pg_tests {
 
     #[tokio::test]
     #[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
-    async fn events_hold_transaction_order_and_check_both_edge_ends() {
+    async fn events_deliver_committed_writes_and_check_both_edge_ends() {
         let uri = std::env::var("HUB_TEST_DB_URI").unwrap();
         let admin = PgPool::connect(&uri).await.unwrap();
         let name = format!("hub_graph_events_{}", std::process::id());
@@ -219,6 +275,11 @@ mod pg_tests {
             .await
             .unwrap();
 
+        let mut unrelated = admin.begin().await.unwrap();
+        sqlx::query("select pg_current_xact_id()")
+            .execute(&mut *unrelated)
+            .await
+            .unwrap();
         let mut slow = db.begin().await.unwrap();
         let late_id: String = sqlx::query_scalar(
             "insert into graph.node (kind, key) values ('project', 'slow') returning id::text",
@@ -230,6 +291,22 @@ mod pg_tests {
             .execute(&db)
             .await
             .unwrap();
+        let (secret, snapshot, xmin): (Vec<u8>, String, String) = sqlx::query_as(
+            "select secret, s::text, pg_snapshot_xmin(s)::text from graph.event_cursor_key \
+             cross join (select pg_current_snapshot() as s) snapshot",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &secret).unwrap());
+        let mut legacy_bytes = Vec::new();
+        LegacyPosition {
+            xid: xmin.parse().unwrap(),
+            id: 0,
+            initial_snapshot: snapshot.clone(),
+        }
+        .append_bytes(&mut legacy_bytes);
+        let legacy = json!(seal(&key, "reader", legacy_bytes).unwrap());
         let start = poll(&db, "reader", None, 100).await;
         let outside = poll(&db, "outside", None, 100).await;
         assert_eq!(start["items"], json!([]));
@@ -240,14 +317,52 @@ mod pg_tests {
         .fetch_one(&db)
         .await
         .unwrap();
-        let blocked = poll(&db, "reader", Some(&start["cursor"]), 100).await;
-        assert_eq!(blocked["items"], json!([]));
+        let (page, resumed) = tokio::join!(
+            poll(&db, "reader", Some(&start["cursor"]), 1),
+            poll(&db, "reader", Some(&legacy), 1)
+        );
+        assert_eq!(page["items"][0]["nodeId"], fast_id);
+        assert_eq!(resumed["items"][0]["nodeId"], fast_id);
+        assert!(
+            resumed["cursor"]
+                .as_str()
+                .unwrap()
+                .starts_with(CURSOR_PREFIX)
+        );
+
+        let mut rolled_back = db.begin().await.unwrap();
+        sqlx::query("insert into graph.node (kind, key) values ('project', 'rolled-back')")
+            .execute(&mut *rolled_back)
+            .await
+            .unwrap();
+        rolled_back.rollback().await.unwrap();
         slow.commit().await.unwrap();
-        let page = poll(&db, "reader", Some(&blocked["cursor"]), 1).await;
-        assert_eq!(page["items"][0]["nodeId"], late_id);
-        let next = poll(&db, "reader", Some(&page["cursor"]), 100).await;
+        let next = poll(&db, "reader", Some(&page["items"][0]["cursor"]), 100).await;
         assert_eq!(next["items"].as_array().unwrap().len(), 1);
-        assert_eq!(next["items"][0]["nodeId"], fast_id);
+        assert_eq!(next["items"][0]["nodeId"], late_id);
+        let resumed = poll(&db, "reader", Some(&resumed["cursor"]), 100).await;
+        assert_eq!(resumed["items"].as_array().unwrap().len(), 1);
+        assert_eq!(resumed["items"][0]["nodeId"], late_id);
+        unrelated.rollback().await.unwrap();
+
+        // An older server delivered the slow write first. Its cursor must still find fast.
+        let (xid, id): (String, i64) =
+            sqlx::query_as("select xid::text, id from graph.event where node_id::text = $1")
+                .bind(&late_id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        let mut legacy_bytes = Vec::new();
+        LegacyPosition {
+            xid: xid.parse().unwrap(),
+            id,
+            initial_snapshot: snapshot,
+        }
+        .append_bytes(&mut legacy_bytes);
+        let legacy = json!(seal(&key, "reader", legacy_bytes).unwrap());
+        let resumed = poll(&db, "reader", Some(&legacy), 100).await;
+        assert_eq!(resumed["items"].as_array().unwrap().len(), 1);
+        assert_eq!(resumed["items"][0]["nodeId"], fast_id);
 
         let mut writer = tx::begin(&db, &Actor::seed("seed:graph-events"))
             .await

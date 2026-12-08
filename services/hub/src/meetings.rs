@@ -694,11 +694,7 @@ pub(crate) fn bounds(
     Ok((offset, limit))
 }
 
-pub(crate) async fn read_scope(
-    db: &PgPool,
-    caller: &Caller,
-    actor: &Actor,
-) -> Result<(Transaction<'static, Postgres>, Option<String>), AppError> {
+pub(crate) fn graph_reader(caller: &Caller, actor: &Actor) -> Result<Option<String>, AppError> {
     let missing_identity =
         || AppError::Client(StatusCode::FORBIDDEN, "a verified sign-in is required");
     let reader = match caller.0.as_str() {
@@ -711,6 +707,15 @@ pub(crate) async fn read_scope(
         ),
         _ => return Err(missing_identity()),
     };
+    Ok(reader)
+}
+
+pub(crate) async fn read_scope(
+    db: &PgPool,
+    caller: &Caller,
+    actor: &Actor,
+) -> Result<(Transaction<'static, Postgres>, Option<String>), AppError> {
+    let reader = graph_reader(caller, actor)?;
     let mut tx = db.begin().await.context("begin meeting read")?;
     sqlx::query("set transaction isolation level repeatable read read only")
         .execute(&mut *tx)
