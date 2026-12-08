@@ -6,6 +6,14 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-08
+
+### Added
+
+- The MCP `get_graph` delivery view lists repositories, pull requests, Jira issues and Replit tasks. Migration
+  `1004_delivery_graph.sql` adds the node and relationship types. The optional `delivery.json` installation seed
+  imports verified references and owns their relationships.
+
 ## [0.4.0] - 2026-12-04
 
 ### Added

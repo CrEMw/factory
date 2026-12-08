@@ -189,6 +189,7 @@ pub fn db_error(e: sqlx::Error, what: &'static str) -> AppError {
             }
             Some("GRHUM") => simple(StatusCode::FORBIDDEN, "confirm_requires_human"),
             Some("GRHCL") => simple(StatusCode::FORBIDDEN, "close_requires_human"),
+            Some("GRDEL") => simple(StatusCode::FORBIDDEN, "delivery_seed_required"),
             Some("GRRET") => simple(StatusCode::CONFLICT, "retired"),
             Some("GRSHP") => simple(StatusCode::UNPROCESSABLE_ENTITY, "unknown_shape"),
             Some("GRSLF") => simple(StatusCode::UNPROCESSABLE_ENTITY, "self_link"),
