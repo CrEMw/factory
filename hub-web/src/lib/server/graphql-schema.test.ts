@@ -125,3 +125,112 @@ test('a standard GraphQL subscription forwards its cursor and selects change fie
   for await (const event of result) seen.push(JSON.parse(JSON.stringify(event)));
   assert.deepEqual(seen, [{ data: { changes: { cursor: '11', kind: 'created', nodeId: '1' } } }]);
 });
+
+test('mutations write properties through Hub and return the new ontology type', async () => {
+  const schema = createGraphqlSchema({ ...ontology, node_kinds: [...ontology.node_kinds,
+    { name: 'Review Record', label: 'review_record', properties: { review_score: { type: 'integer', required: true } } }
+  ] });
+  const requests: unknown[][] = [];
+  const context: GraphqlContext = { ...fixture(), async request(method, path, body) {
+    requests.push([method, path, body]);
+    const node = { id: '7', name: 'Report', label: 'review_record' };
+    if (path === '/api/property-graph/nodes') return { ...node, properties: { review_score: 2 } };
+    if (path === '/api/property-graph/nodes/7') return { ...node, properties: { review_score: 3 } };
+    return { code: 'example-1' };
+  } };
+  const result = await graphql({ schema, contextValue: context, source: `mutation {
+    createNode(input: { label: "review_record", name: "Report", properties: { review_score: 2 } }) {
+      id label ... on ReviewRecord { reviewScore }
+    }
+    updateNode(id: "7", input: { properties: { review_score: 3 } }) { name ... on ReviewRecord { reviewScore } }
+    createTicket(input: { project: "example", summary: "Task", properties: { customKey: true } })
+    updateTicket(code: "Example-1", input: { properties: { customKey: false } })
+  }` });
+  assert.equal(result.errors, undefined);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.data)), {
+    createNode: { id: '7', label: 'review_record', reviewScore: 2 },
+    updateNode: { name: 'Report', reviewScore: 3 },
+    createTicket: { code: 'example-1' }, updateTicket: { code: 'example-1' }
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(requests)), [
+    ['POST', '/api/property-graph/nodes', { label: 'review_record', name: 'Report', properties: { review_score: 2 } }],
+    ['PATCH', '/api/property-graph/nodes/7', { properties: { review_score: 3 } }],
+    ['POST', '/api/tickets', { project: 'example', summary: 'Task', properties: { customKey: true } }],
+    ['PATCH', '/api/tickets/example-1', { properties: { customKey: false } }]
+  ]);
+});
+
+test('a scoped schema exposes only graph operations and discoverable circles', async () => {
+  const catalog = { ...ontology, scoped: true, circles: ['reviewers'] };
+  const schema = createGraphqlSchema(catalog);
+  assert.deepEqual(Object.keys(schema.getQueryType()!.getFields()).sort(),
+    ['changeCursor', 'edges', 'node', 'nodes', 'ontology']);
+  assert.deepEqual(Object.keys(schema.getMutationType()!.getFields()).sort(),
+    ['createNode', 'linkNodes', 'updateNode']);
+  assert.deepEqual(Object.keys(schema.getSubscriptionType()!.getFields()), ['changes']);
+  const result = await graphql({ schema, source: '{ ontology { scoped circles } }' });
+  assert.equal(result.errors, undefined);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.data)), { ontology: { scoped: true, circles: ['reviewers'] } });
+});
+
+test('a required circle property can be absent on another record of the same type', async () => {
+  const schema = createGraphqlSchema({ ...ontology, scoped: true });
+  const context: GraphqlContext = { ...fixture(), async request(_method, path) {
+    if (path.includes('kind=edge')) {
+      return { items: [{ id: '10', label: 'discussed_in', name: 'Discussed in',
+        from_label: 'ticket', to_label: 'meeting', properties: {} }], total: 1 };
+    }
+    return { items: [{ id: '1', label: 'ticket', name: 'Example ticket', properties: {} }], total: 1 };
+  } };
+  const result = await graphql({ schema, contextValue: context, source: `{
+    nodes { items { ... on Ticket { summary } } }
+    edges { items { ... on DiscussedInTicketToMeetingEdge { segmentIndex } } }
+    ontology { nodeKinds { fields { required } } }
+  }` });
+  assert.equal(result.errors, undefined);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.data)), {
+    nodes: { items: [{ summary: null }] },
+    edges: { items: [{ segmentIndex: null }] },
+    ontology: { nodeKinds: [{ fields: [{ required: true }] }, { fields: [{ required: true }] },
+      { fields: [] }, { fields: [] }] }
+  });
+});
+
+test('only scoped node creation accepts circle labels and a writer circle', async () => {
+  const schema = createGraphqlSchema({ ...ontology, scoped: true });
+  const requests: unknown[][] = [];
+  const context: GraphqlContext = { ...fixture(), async request(method, path, body) {
+    requests.push([method, path, body]);
+    return { id: '1', label: 'ticket', name: 'Example ticket', properties: {} };
+  } };
+  const source = `mutation {
+    createNode(input: { label: "ticket", name: "Example ticket", circleLabels: ["reviewers"], writerCircle: "reviewers" }) { id }
+  }`;
+  const result = await graphql({ schema, contextValue: context, source });
+  assert.equal(result.errors, undefined);
+  assert.deepEqual(JSON.parse(JSON.stringify(requests)), [['POST', '/api/property-graph/nodes',
+    { label: 'ticket', name: 'Example ticket', circle_labels: ['reviewers'], writer_circle: 'reviewers' }]]);
+  const outsideScope = await graphql({ schema: createGraphqlSchema(ontology), contextValue: context, source });
+  assert.ok(outsideScope.errors?.length);
+  const relabel = await graphql({ schema, contextValue: context, source: `mutation {
+    updateNode(id: "1", input: { circleLabels: ["other"] }) { id }
+    linkNodes(input: { from: "1", to: "2", label: "discussed_in", circleLabels: ["other"] })
+  }` });
+  assert.equal(relabel.errors?.length, 2);
+  assert.equal(requests.length, 1);
+});
+
+test('updating a scoped node routes its opaque UUID to the Hub', async () => {
+  const schema = createGraphqlSchema({ ...ontology, scoped: true });
+  const id = 'a4d1681d-047a-4f66-87ea-fe69d44db652';
+  const context: GraphqlContext = { ...fixture(), async request(method, path, body) {
+    assert.deepEqual([method, path, body], ['PATCH', `/api/property-graph/nodes/${id}`, { name: 'Updated ticket' }]);
+    return { id, label: 'ticket', name: 'Updated ticket', properties: {} };
+  } };
+  const result = await graphql({ schema, contextValue: context,
+    source: 'mutation Update($id: ID!) { updateNode(id: $id, input: { name: "Updated ticket" }) { id } }',
+    variableValues: { id }
+  });
+  assert.equal(result.errors, undefined);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.data)), { updateNode: { id } });
+});

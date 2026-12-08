@@ -12,6 +12,7 @@ const migrations = await migrationFiles();
 const hasMeetings = migrations.some((file) => file.endsWith('_meetings.sql'));
 const hasOntology = migrations.some((file) => file.endsWith('_graph_ontology.sql'));
 const hasGraphEvents = migrations.some((file) => file.endsWith('_graph_events.sql'));
+const hasOntologyValidation = migrations.some((file) => file.endsWith('_ontology_validation.sql'));
 const root = new URL('../', import.meta.url);
 const read = (path) => readFile(new URL(path, root), 'utf8');
 const code = (c) => (e) => e.code === c;
@@ -53,7 +54,7 @@ const countBy = async (sql, tables, account) => {
 await test('every account column defaults to public.instance_account()', async (t) => {
   const { sql } = await fresh(t);
   const tables = await accountTables(sql);
-  assert.equal(tables.length, (hasMeetings ? 24 : 19) + Number(hasOntology) + Number(hasGraphEvents), tables.map((x) => x.t).join(' '));
+  assert.equal(tables.length, (hasMeetings ? 24 : 19) + Number(hasOntology) + Number(hasGraphEvents) + Number(hasOntologyValidation), tables.map((x) => x.t).join(' '));
   for (const { t: name, d } of tables) assert.match(d ?? '', /^(public\.)?instance_account\(\)$/, name);
   assert.deepEqual(
     await sql(`SELECT column_default AS d FROM information_schema.columns
@@ -97,6 +98,11 @@ await test('a fresh base with account demo writes demo rows in every table and p
   await sql(`SELECT public.seed_instance('demo', 'UTC', 20, NULL, ARRAY['docs/superpowers'])`);
   const kinds = (account) => sql(`SELECT kind FROM graph.node_kind WHERE account = $1 ORDER BY kind`, [account]);
   assert.deepEqual(await kinds('demo'), await kinds('template'));
+
+  if (hasOntologyValidation) {
+    await sql(`INSERT INTO graph.node_kind(kind) VALUES ('custom_kind')`);
+    await sql(`INSERT INTO graph.node_write_policy(kind) VALUES ('custom_kind')`);
+  }
 
   await as('seed:test', 'seed');
   await sql(`INSERT INTO tickets(project, code, summary, tags) VALUES

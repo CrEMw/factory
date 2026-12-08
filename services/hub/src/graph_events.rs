@@ -44,6 +44,7 @@ fn decode(key: &LessSafeKey, reader: &str, cursor: &str) -> Result<Position, App
     let id = i64::from_be_bytes(position[8..].try_into().map_err(|_| invalid())?);
     let initial_snapshot = std::str::from_utf8(initial_snapshot)
         .map_err(|_| invalid())?
+        .trim_end_matches('\0')
         .to_owned();
     Ok(Position {
         xid,
@@ -52,13 +53,22 @@ fn decode(key: &LessSafeKey, reader: &str, cursor: &str) -> Result<Position, App
     })
 }
 
-fn encode(key: &LessSafeKey, reader: &str, position: &Position) -> anyhow::Result<String> {
+fn encode(
+    key: &LessSafeKey,
+    reader: &str,
+    position: &Position,
+    scoped: bool,
+) -> anyhow::Result<String> {
     let mut nonce = [0; NONCE_LEN];
     rand::fill(&mut nonce).map_err(|_| anyhow::anyhow!("generate graph event cursor nonce"))?;
-    // Both positions have fixed width so ciphertext size cannot expose sequence or transaction gaps.
+    // Pad the snapshot as well as positions in scoped mode so cursor length reveals no other actors' writes.
     let mut data = position.xid.to_be_bytes().to_vec();
     data.extend(position.id.to_be_bytes());
     data.extend(position.initial_snapshot.as_bytes());
+    if scoped {
+        anyhow::ensure!(data.len() <= 3072, "graph event snapshot is too large");
+        data.resize(3072, 0);
+    }
     key.seal_in_place_append_tag(
         Nonce::assume_unique_for_key(nonce),
         Aad::from(reader.as_bytes()),
@@ -73,11 +83,12 @@ fn encode(key: &LessSafeKey, reader: &str, position: &Position) -> anyhow::Resul
 // Limit to a finalized transaction prefix. A later commit cannot appear behind a cursor already sent to a reader.
 // The initial snapshot removes previously committed events stranded behind the first active transaction at start.
 const EVENTS: &str = "
-select e.xid::text, e.id, e.kind, e.node_id::text
+select e.xid::text, e.id, e.kind, src.public_id
 from graph.event e
 join visible src on src.id = e.node_id
 left join visible dst on dst.id = e.other_node_id
 where e.account = public.instance_account()
+  and graph.visible(e.circle_labels)
   and (e.other_node_id is null or dst.id is not null)
   and (e.xid, e.id) > ($2::text::xid8, $3)
   and e.xid < $4::text::xid8
@@ -96,14 +107,19 @@ pub(crate) async fn get(
         StatusCode::FORBIDDEN,
         "a verified sign-in is required",
     ))?;
-    let (secret, snapshot, safe): (Vec<u8>, String, String) = sqlx::query_as(
-        "select secret, s::text, pg_snapshot_xmin(s)::text from graph.event_cursor_key \
+    let (secret, snapshot, safe, scoped): (Vec<u8>, String, String, bool) = sqlx::query_as(
+        "select secret, s::text, pg_snapshot_xmin(s)::text, graph.scoped() from graph.event_cursor_key \
          cross join (select pg_current_snapshot() as s) snapshot",
     )
     .fetch_one(&mut *tx)
     .await
     .context("read graph event snapshot")?;
     let safe_xid = safe.parse().context("read graph event watermark")?;
+    let cursor_reader = if scoped {
+        format!("{reader}/{}", actor.kind)
+    } else {
+        reader.clone()
+    };
     let key = LessSafeKey::new(
         UnboundKey::new(&AES_256_GCM, &secret)
             .map_err(|_| anyhow::anyhow!("read graph event cursor key"))?,
@@ -116,10 +132,10 @@ pub(crate) async fn get(
         };
         tx.commit().await.context("close graph event snapshot")?;
         return Ok(Json(
-            json!({"cursor":encode(&key, &reader, &start)?, "items":[]}),
+            json!({"cursor":encode(&key, &cursor_reader, &start, scoped)?, "items":[]}),
         ));
     };
-    let mut position = decode(&key, &reader, after)?;
+    let mut position = decode(&key, &cursor_reader, after)?;
     let events: Vec<(String, i64, String, String)> = sqlx::query_as(&format!("{VISIBLE}{EVENTS}"))
         .bind(&reader)
         .bind(position.xid.to_string())
@@ -135,7 +151,7 @@ pub(crate) async fn get(
     for (xid, id, kind, node_id) in events {
         position.xid = xid.parse().context("read graph event transaction ID")?;
         position.id = id;
-        let cursor = encode(&key, &reader, &position)?;
+        let cursor = encode(&key, &cursor_reader, &position, scoped)?;
         items.push(json!({"cursor":cursor, "kind":kind, "nodeId":node_id}));
     }
     if items.len() < limit as usize {
@@ -143,7 +159,7 @@ pub(crate) async fn get(
         position.xid = safe_xid;
         position.id = 0;
     }
-    let cursor = encode(&key, &reader, &position)?;
+    let cursor = encode(&key, &cursor_reader, &position, scoped)?;
     Ok(Json(json!({"cursor":cursor, "items":items})))
 }
 

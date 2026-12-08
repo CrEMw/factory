@@ -1,5 +1,7 @@
 mod adopt;
 mod callers;
+#[cfg(test)]
+mod circles_pg_tests;
 // Critical chain computation: parts of the module (Plan::buffer, fixture parsing) are used only by tests and the next stage (pages).
 #[allow(dead_code)]
 mod ccpm;
@@ -8,6 +10,7 @@ mod delivery_graph;
 mod documents;
 mod graph;
 mod graph_events;
+mod graph_records;
 mod graph_view;
 mod logins;
 mod mailbox;
@@ -123,6 +126,7 @@ struct NewTicket {
     /// Component slugs.
     #[serde(default)]
     components: Option<Vec<String>>,
+    properties: Option<serde_json::Value>,
 }
 
 /// Ticket update: only the given fields change. priority: null clears the priority.
@@ -140,6 +144,7 @@ struct TicketPatch {
     assignee: Option<Option<String>>,
     /// The full set of components: extra ones are removed, missing ones are added.
     components: Option<Vec<String>>,
+    properties: Option<serde_json::Value>,
 }
 
 // Distinguishes "no field" (None) from "priority: null" (Some(None)).
@@ -169,6 +174,18 @@ impl IntoResponse for AppError {
             Self::Client(status, msg) => (status, msg).into_response(),
             Self::Json(status, body) => (status, Json(body)).into_response(),
             Self::Internal(err) => {
+                if let Some(sqlx::Error::Database(cause)) = err.downcast_ref::<sqlx::Error>() {
+                    match cause.code().as_deref() {
+                        Some("GPRVL") => return (
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            Json(serde_json::json!({"error":"ontology_validation", "message":cause.message()})),
+                        ).into_response(),
+                        Some("GRCIR") | Some("GRDEN") => return (
+                            StatusCode::FORBIDDEN, "graph write not authorized",
+                        ).into_response(),
+                        _ => (),
+                    }
+                }
                 // {:#} on anyhow prints the whole chain of causes on one line.
                 tracing::error!(error = format!("{err:#}"), "request failed");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
@@ -347,6 +364,7 @@ async fn create_ticket(
     actor: tx::Actor,
     Json(new): Json<NewTicket>,
 ) -> Result<(StatusCode, Json<TicketOut>), AppError> {
+    graph::check_properties(new.properties.as_ref())?;
     let project = new.project.as_deref().unwrap_or("").trim();
     let summary = new.summary.trim();
     if project.is_empty() || summary.is_empty() {
@@ -404,6 +422,7 @@ async fn create_ticket(
         match row {
             Ok(ticket) => {
                 let ticket: Ticket = ticket;
+                set_ticket_properties(&mut tx, ticket.seq, new.properties.as_ref()).await?;
                 // Assignee and components in the same transaction: an unknown person cancels the creation too.
                 people::apply(&mut tx, ticket.seq, &fields).await?;
                 let fields = people::ticket_fields(&mut *tx, ticket.seq).await?;
@@ -431,6 +450,7 @@ async fn update_ticket(
     Path(code): Path<String>,
     Json(patch): Json<TicketPatch>,
 ) -> Result<Json<TicketOut>, AppError> {
+    graph::check_properties(patch.properties.as_ref())?;
     let project = patch.project.as_deref().map(str::trim);
     if project.is_some_and(|p| !valid_project(p)) {
         return Err(bad(
@@ -484,10 +504,30 @@ async fn update_ticket(
     let Some(ticket) = row else {
         return Err(AppError::Client(StatusCode::NOT_FOUND, "no such ticket"));
     };
+    set_ticket_properties(&mut tx, ticket.seq, patch.properties.as_ref()).await?;
     people::apply(&mut tx, ticket.seq, &fields).await?;
     let fields = people::ticket_fields(&mut *tx, ticket.seq).await?;
     tx.commit().await.context("commit ticket")?;
     Ok(Json(TicketOut { ticket, fields }))
+}
+
+async fn set_ticket_properties(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    seq: i64,
+    properties: Option<&serde_json::Value>,
+) -> Result<(), AppError> {
+    if let Some(properties) = properties {
+        sqlx::query(
+            "update graph.node n set properties = n.properties || $2 \
+             from graph.ticket t where t.account = public.instance_account() and t.ticket_seq = $1 and n.id = t.node_id",
+        )
+        .bind(seq)
+        .bind(properties)
+        .execute(&mut **tx)
+        .await
+        .context("save ticket graph properties")?;
+    }
+    Ok(())
 }
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -517,7 +557,29 @@ async fn list_documents(State(db): State<PgPool>) -> Result<Json<Vec<DocumentRow
 
 /// `/health` is open for probes; the other routes are only for known callers (callers.rs).
 fn app(db: PgPool, callers: callers::Callers) -> Router {
-    let api = Router::new()
+    build_app(db, callers, true)
+}
+
+async fn legacy_routes(
+    State(db): State<PgPool>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<Response, AppError> {
+    let scoped: bool = sqlx::query_scalar("select graph.scoped()")
+        .fetch_one(&db)
+        .await
+        .context("read graph access mode")?;
+    if scoped {
+        return Err(AppError::Client(
+            StatusCode::FORBIDDEN,
+            "use the scoped graph API",
+        ));
+    }
+    Ok(next.run(request).await)
+}
+
+fn build_app(db: PgPool, callers: callers::Callers, monitor: bool) -> Router {
+    let legacy = Router::new()
         .route("/api/tickets", get(list_tickets).post(create_ticket))
         .route("/api/tickets/{code}", get(get_ticket).patch(update_ticket))
         .route("/api/tickets/{code}/links", get(graph::ticket_links))
@@ -566,9 +628,6 @@ fn app(db: PgPool, callers: callers::Callers) -> Router {
                 .merge(put(meetings::put).layer(DefaultBodyLimit::max(meetings::BODY_LIMIT))),
         )
         .route("/api/graph", get(graph_view::get_graph))
-        .route("/api/ontology", get(ontology::get))
-        .route(graph_events::PATH, get(graph_events::get))
-        .route(property_graph::PATH, get(property_graph::get))
         .route("/api/delivery-graph", get(delivery_graph::get))
         .route("/api/edges", post(graph::create_edge))
         .route("/api/edges/{id}/confirm", post(graph::confirm_edge))
@@ -591,7 +650,23 @@ fn app(db: PgPool, callers: callers::Callers) -> Router {
         .route("/api/mailbox/feed", get(mailbox::feed))
         // Forge calls through hub-web (tracker.rs): 404 without tracker.toml, 401 without a valid invocation token.
         .route("/api/jira/events", post(tracker::events))
-        .route("/api/jira/tick", post(tracker::tick))
+        .route("/api/jira/tick", post(tracker::tick));
+    let legacy = if monitor {
+        legacy.route_layer(axum::middleware::from_fn_with_state(
+            db.clone(),
+            legacy_routes,
+        ))
+    } else {
+        legacy
+    };
+    let api = Router::new()
+        .route("/api/ontology", get(ontology::get))
+        .route(graph_events::PATH, get(graph_events::get))
+        .route(property_graph::PATH, get(property_graph::get))
+        .route(graph_records::NODES_PATH, post(graph_records::create_node))
+        .route(graph_records::NODE_PATH, patch(graph_records::patch_node))
+        .route(graph::EDGE_BY_ID_PATH, post(graph::create_edge_by_id))
+        .merge(legacy)
         .route_layer(axum::middleware::from_fn_with_state(
             callers,
             callers::require,
@@ -609,6 +684,52 @@ async fn shutdown() {
         _ = term.recv() => {}
         _ = tokio::signal::ctrl_c() => {}
     }
+}
+
+async fn start_legacy(
+    db: &PgPool,
+    account: &str,
+) -> anyhow::Result<Option<std::sync::Arc<tracker::Tracker>>> {
+    // Seeds from the HUB_SEED_DIR directory (seed.rs) are read before the database: a missing required directory or an
+    // unreadable file makes hub fail right away. So does an invalid default documents repository.
+    let seeds = seed::Seeds::from_env()?;
+    let default_repo = documents::default_repo()?;
+    if default_repo.is_none() {
+        tracing::warn!(
+            "HUB_DEFAULT_DOCS_REPO is not set: GET /api/documents/<path> without ?repo= answers 400"
+        );
+    }
+
+    // Registry of document repositories (repositories.toml): first, before accepting syncs.
+    documents::seed(db, seeds.repositories.as_deref())
+        .await
+        .context("seed repositories")?;
+    // Tickets by external key: before components, so that a new component picks up the seeded tickets by tag.
+    ticket_seed::seed(db, &seeds.tickets)
+        .await
+        .context("seed tickets")?;
+    // People and components: ticket tags yield components.
+    people::seed(db, &seeds)
+        .await
+        .context("seed people and components")?;
+    // Links from ticket text: after the seeds. A cycle or a database error does not
+    // fail the start (ERROR log and hub.seed.links.* metrics); only an unparsable file does.
+    graph_view::seed(db, &seeds.links)
+        .await
+        .context("seed links")?;
+    delivery_graph::seed(db, seeds.delivery.as_deref())
+        .await
+        .context("seed delivery graph")?;
+    // Initial plan scopes: after links, so that children are already linked; does not create the database.
+    plan_seed::seed(db, seeds.scopes.as_deref())
+        .await
+        .context("seed scopes")?;
+    // Scope plans are recomputed every 5 s from the plan.dirty queue and at 00:05 installation local time.
+    plan::spawn(db.clone());
+    // Tracker sync, only with tracker.toml in the seed directory.
+    tracker::start(db, seeds.tracker.as_deref(), account)
+        .await
+        .context("tracker sync")
 }
 
 async fn run() -> anyhow::Result<()> {
@@ -646,16 +767,6 @@ async fn run() -> anyhow::Result<()> {
     if let Some(dir) = dir {
         callers.spawn_reload(dir);
     }
-    // Seeds from the HUB_SEED_DIR directory (seed.rs) are read before the database: a missing required directory or an
-    // unreadable file makes hub fail right away. So does an invalid default documents repository.
-    let seeds = seed::Seeds::from_env()?;
-    let default_repo = documents::default_repo()?;
-    if default_repo.is_none() {
-        tracing::warn!(
-            "HUB_DEFAULT_DOCS_REPO is not set: GET /api/documents/<path> without ?repo= answers 400"
-        );
-    }
-
     let db = PgPoolOptions::new()
         .max_connections(5)
         .connect(&uri)
@@ -671,36 +782,19 @@ async fn run() -> anyhow::Result<()> {
         .check_instance(&db)
         .await
         .context("check public.instance")?;
-    // Registry of document repositories (repositories.toml): first, before accepting syncs.
-    documents::seed(&db, seeds.repositories.as_deref())
+    let scoped: bool = sqlx::query_scalar("select graph.scoped()")
+        .fetch_one(&db)
         .await
-        .context("seed repositories")?;
-    // Tickets by external key: before components, so that a new component picks up the seeded tickets by tag.
-    ticket_seed::seed(&db, &seeds.tickets)
-        .await
-        .context("seed tickets")?;
-    // People and components: ticket tags yield components.
-    people::seed(&db, &seeds)
-        .await
-        .context("seed people and components")?;
-    // Links from ticket text: after the seeds. A cycle or a database error does not
-    // fail the start (ERROR log and hub.seed.links.* metrics); only an unparsable file does.
-    graph_view::seed(&db, &seeds.links)
-        .await
-        .context("seed links")?;
-    delivery_graph::seed(&db, seeds.delivery.as_deref())
-        .await
-        .context("seed delivery graph")?;
-    // Initial plan scopes: after links, so that children are already linked; does not create the database.
-    plan_seed::seed(&db, seeds.scopes.as_deref())
-        .await
-        .context("seed scopes")?;
-    // Scope plans are recomputed every 5 s from the plan.dirty queue and at 00:05 installation local time.
-    plan::spawn(db.clone());
-    // Tracker sync, only with tracker.toml in the seed directory.
-    let tracker = tracker::start(&db, seeds.tracker.as_deref(), &config.account)
-        .await
-        .context("tracker sync")?;
+        .context("read graph access mode")?;
+    let tracker = if scoped {
+        anyhow::ensure!(
+            callers.names().iter().any(|name| name == "hub-web"),
+            "circle mode requires a verified hub-web caller"
+        );
+        None
+    } else {
+        start_legacy(&db, &config.account).await?
+    };
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     let listener = tokio::net::TcpListener::bind(addr)
@@ -764,14 +858,14 @@ mod tests {
 
     // Without caller secrets (local run): the API is open.
     fn test_app() -> Router {
-        app(lazy_db(), callers::Callers::default())
+        build_app(lazy_db(), callers::Callers::default(), false)
     }
 
     const WEB_SECRET: &str = "0123456789abcdef0123456789abcdef-web";
     const DOCS_SECRET: &str = "0123456789abcdef0123456789abcdef-docs";
 
     fn guarded_app() -> Router {
-        app(
+        build_app(
             lazy_db(),
             callers::Callers::from_set(
                 callers::CallerSet::new([
@@ -781,6 +875,7 @@ mod tests {
                 ])
                 .unwrap(),
             ),
+            false,
         )
     }
 

@@ -1,30 +1,51 @@
 //! The installation's graph types, relation rules and property definitions.
 
 use anyhow::Context;
-use axum::{Json, extract::State};
+use axum::{Extension, Json, extract::State, http::StatusCode};
 use serde_json::Value;
 use sqlx::PgPool;
 use tracing::Instrument;
 
-use crate::{AppError, telemetry};
+use crate::{AppError, callers::Caller, meetings, telemetry, tx::Actor};
 
 /// A single snapshot of the type catalog. It does not read node or edge instances.
-pub(crate) async fn get(State(db): State<PgPool>) -> Result<Json<Value>, AppError> {
+pub(crate) async fn get(
+    State(db): State<PgPool>,
+    Extension(caller): Extension<Caller>,
+    actor: Actor,
+) -> Result<Json<Value>, AppError> {
+    let (mut tx, reader) = meetings::read_scope(&db, &caller, &actor).await?;
+    if reader.is_none() {
+        return Err(AppError::Client(
+            StatusCode::FORBIDDEN,
+            "a verified sign-in is required",
+        ));
+    }
     let catalog = sqlx::query_scalar(
         r#"
         select jsonb_build_object(
+            'scoped', graph.scoped(),
+            'circles', graph.visible_circles(),
             'node_kinds', (
                 select coalesce(jsonb_agg(jsonb_build_object(
                     'name', initcap(replace(n.kind, '_', ' ')),
                     'label', n.kind,
+                    'writable', exists (
+                        select 1 from graph.node_write_policy w where (w.account, w.kind) = (n.account, n.kind)
+                    ) and (
+                        graph.writable(n.circle_labels, n.writer_circle) or exists (
+                            select 1 from unnest(graph.visible_circles()) c(id)
+                            where graph.writable(graph.scope_labels(n.circle_labels) || array[c.id], c.id)
+                        )
+                    ),
                     'properties', coalesce((
                         select jsonb_object_agg(p.key, p.descriptor)
                         from graph.property_definition p
-                        where p.account = n.account and p.node_kind = n.kind
+                        where p.account = n.account and p.node_kind = n.kind and graph.visible(p.circle_labels)
                     ), '{}'::jsonb)
                 ) order by n.kind), '[]'::jsonb)
                 from graph.node_kind n
-                where n.account = (select public.instance_account())
+                where n.account = (select public.instance_account()) and graph.visible(n.circle_labels)
             ),
             'edge_types', (
                 select coalesce(jsonb_agg(jsonb_build_object(
@@ -39,25 +60,29 @@ pub(crate) async fn get(State(db): State<PgPool>) -> Result<Json<Value>, AppErro
                         select jsonb_object_agg(p.key, p.descriptor)
                         from graph.property_definition p
                         where p.account = r.account and p.rel = r.rel
-                          and p.src_kind = r.src_kind and p.dst_kind = r.dst_kind
+                          and p.src_kind = r.src_kind and p.dst_kind = r.dst_kind and graph.visible(p.circle_labels)
                     ), '{}'::jsonb)
                 ) order by r.rel, r.src_kind, r.dst_kind), '[]'::jsonb)
                 from graph.rel_shape r
+                join graph.node_kind src on (src.account,src.kind) = (r.account,r.src_kind)
+                join graph.node_kind dst on (dst.account,dst.kind) = (r.account,r.dst_kind)
                 where r.account = (select public.instance_account())
+                  and graph.visible(r.circle_labels) and graph.visible(src.circle_labels) and graph.visible(dst.circle_labels)
             )
         )
         "#,
     )
-    .fetch_one(&db)
+    .fetch_one(&mut *tx)
     .instrument(telemetry::db_span("select ontology catalog"))
     .await
     .context("select ontology catalog")?;
+    tx.commit().await.context("close ontology snapshot")?;
     Ok(Json(catalog))
 }
 
 #[cfg(test)]
 mod pg_tests {
-    use axum::{Json, extract::State};
+    use axum::{Extension, Json, extract::State};
     use sqlx::PgPool;
 
     use super::get;
@@ -89,10 +114,21 @@ mod pg_tests {
         .await
         .unwrap();
 
-        let Ok(Json(catalog)) = get(State(db)).await else {
+        let Ok(Json(catalog)) = get(
+            State(db),
+            Extension(crate::callers::Caller("hub-web".into())),
+            crate::tx::Actor {
+                id: "user:ontology-test".into(),
+                kind: "human".into(),
+                meta: None,
+            },
+        )
+        .await
+        else {
             panic!("expected the installation ontology");
         };
         let kinds = catalog["node_kinds"].as_array().unwrap();
+        assert_eq!(catalog["scoped"], false);
         let ticket = kinds.iter().find(|row| row["label"] == "ticket").unwrap();
         assert_eq!(ticket["name"], "Ticket");
         assert_eq!(ticket["properties"]["summary"]["type"], "string");
