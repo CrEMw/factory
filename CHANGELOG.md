@@ -6,6 +6,20 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-08
+
+### Added
+
+- An optional single-home circle model with inherited read access and direct write grants. The Hub applies circle
+  labels to graph data, ontology, and subscription events.
+- PostgreSQL enforces declared property types and required values in the applicable circle. Installation owners
+  can register new graph types and properties in the catalog.
+
+### Fixed
+
+- The local Aspire stack signs requests between the web service and Hub and uses their runtime database roles.
+- Local MCP verifies OAuth tokens using the keys served by the configured development origin.
+
 ## [0.8.0] - 2026-12-08
 
 ### Added
