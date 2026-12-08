@@ -102,9 +102,9 @@ the label `hub-ref-<account>-<code>`, the label `hub-cancelled`
 with status cancelled, and the issue property `factory-hub` = `{install, hub_code, change_id, actor, actor_kind, owner,
 claim}` from the last journal row. A ticket without `legacy_id` gets an issue: an issue with its hub-ref label is
 adopted first, else one is created (summary, body as description, labels); the key is written to `legacy_id` as
-`service:tracker`. At start every ticket of a mapped project is marked once, so issues a seed brought in get their
-label and property; a project the worker never handled before first forgets the fields its marks collected, so the
-first push does not write old hub values over newer Jira ones. Failures back off from 5 s to 10 min, a 429 waits for
+`service:tracker`. At start the incremental tracker marks every ticket in a mapped project once to add its label
+and property. Full reconciliation queues unlinked Hub tickets and pairs already-linked tickets during the scan.
+For a project the worker has never handled, it clears the old pending field names before pushing. Failures back off from 5 s to 10 min, a 429 waits for
 `Retry-After`; the row keeps `last_error`. A push Jira will never take (a 400, no transition to the target status, an
 issue gone or hidden from the app) closes the row with `last_error` starting `rejected:` and counts in the metric
 `hub.tracker.push.rejected`. After a push the worker reads the issue once more, which picks up a Jira edit skipped while

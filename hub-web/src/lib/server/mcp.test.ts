@@ -170,6 +170,7 @@ test('getGraph delivery view returns typed nodes, relations and the pull request
     assert.deepEqual(JSON.parse(graph.content[0].text), delivery);
     assert.equal(fetchMock.mock.calls[0].arguments[0], 'http://hub.test/api/delivery-graph?project=demo&repo=acme%2Fwidgets&offset=2&limit=2');
     assert.equal((await getGraph({ view: 'delivery', root: 'abc' })).isError, true);
+    assert.equal((await getGraph({ view: 'delivery', project: 'demo', include_jira: true })).isError, true);
     assert.equal((await getGraph({ project: 'demo', repo: 'acme/widgets' })).isError, true);
     assert.equal(fetchMock.mock.calls.length, 1);
   } finally {

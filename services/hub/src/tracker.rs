@@ -376,10 +376,8 @@ impl Tracker {
         }
     }
 
-    /// Every ticket of a mapped project gets a row once, so the first push labels the issues a seed brought in. A
-    /// project the worker never handled before forgets the fields its rows collected while no tracker ran: its first push
-    /// writes labels and the property, not months-old summaries and statuses over newer Jira values. Live after a dry
-    /// run: the rows the dry run left pending are due now.
+    /// Queue Hub-origin tickets before the worker starts. The incremental tracker also labels existing Jira pairs.
+    /// Clear stale field names for a project the worker has never seen, and rearm pending dry-run rows in live mode.
     async fn prepare(&self, db: &PgPool) -> anyhow::Result<()> {
         sqlx::query(
             "update sync.dirty d set fields = '{}' from tickets t \
@@ -393,10 +391,12 @@ impl Tracker {
         .await
         .context("forget the backlog of new projects")?;
         sqlx::query(
-            "insert into sync.dirty (ticket_seq) select seq from tickets where project = any($1) \
+            "insert into sync.dirty (ticket_seq) select seq from tickets \
+             where project = any($1) and ($2 or legacy_id is null) \
              on conflict do nothing",
         )
         .bind(self.cfg.hub_projects())
+        .bind(!self.cfg.full_reconciliation)
         .execute(db)
         .instrument(telemetry::db_span("seed sync rows"))
         .await
@@ -2771,6 +2771,13 @@ mod pg_tests {
             "WID-740".into(),
             identified_issue("WID-740", 7401, "Jira summary"),
         );
+        write(
+            &db,
+            "seed",
+            "insert into tickets (project, code, summary, legacy_id) values ('trk-poll', $1, 'Seed summary', 'WID-740')",
+            &["trk-poll-a"],
+        )
+        .await;
         t.prepare(&db).await.unwrap();
         let mut holder = db.begin().await.unwrap();
         sqlx::query("select pg_advisory_xact_lock(193702, 0)")
@@ -2792,6 +2799,8 @@ mod pg_tests {
         .fetch_one(&db)
         .await
         .unwrap();
+        assert_eq!(code, "trk-poll-a");
+        assert!(fake.lock().unwrap().writes.is_empty());
         write(
             &db,
             "agent",
