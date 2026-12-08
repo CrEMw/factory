@@ -52,6 +52,7 @@ deploy/chart/templates/hub/db-migrate.yaml
 deploy/chart/templates/hub/db-podmonitor.tpl
 deploy/chart/templates/hub/db.yaml
 deploy/chart/templates/hub/deployment.yaml
+deploy/chart/templates/hub/meeting-sync.tpl
 deploy/chart/templates/hub/seed.yaml
 deploy/chart/templates/hub/service.yaml
 deploy/chart/values.yaml
@@ -77,6 +78,7 @@ deploy/overlay/templates/hub/db-migrate.yaml
 deploy/overlay/templates/hub/db-podmonitor.tpl
 deploy/overlay/templates/hub/db.yaml
 deploy/overlay/templates/hub/deployment.yaml
+deploy/overlay/templates/hub/meeting-sync.tpl
 deploy/overlay/templates/hub/seed.yaml
 deploy/overlay/values.yaml
 docs/chart.md
@@ -117,6 +119,7 @@ hub-web/src/lib/i18n/en/agents.ts
 hub-web/src/lib/i18n/en/auth.ts
 hub-web/src/lib/i18n/en/core.ts
 hub-web/src/lib/i18n/en/docs.ts
+hub-web/src/lib/i18n/en/meetings.ts
 hub-web/src/lib/i18n/en/plan.ts
 hub-web/src/lib/i18n/en/tickets.ts
 hub-web/src/lib/i18n/i18n.test.ts
@@ -165,8 +168,10 @@ hub-web/src/lib/server/logins.ts
 hub-web/src/lib/server/mailbox-gate.test.ts
 hub-web/src/lib/server/mailbox-gate.ts
 hub-web/src/lib/server/markdown.ts
+hub-web/src/lib/server/mcp-meetings.test.ts
 hub-web/src/lib/server/mcp.test.ts
 hub-web/src/lib/server/mcp.ts
+hub-web/src/lib/server/meetings.ts
 hub-web/src/lib/server/oauth-flow.ts
 hub-web/src/routes/+layout.server.ts
 hub-web/src/routes/+layout.svelte
@@ -194,6 +199,10 @@ hub-web/src/routes/login/+page.svelte
 hub-web/src/routes/login/fresh/+page.server.ts
 hub-web/src/routes/login/fresh/+page.svelte
 hub-web/src/routes/mcp/+server.ts
+hub-web/src/routes/meetings/+page.server.ts
+hub-web/src/routes/meetings/+page.svelte
+hub-web/src/routes/meetings/[series]/[occurrence]/+page.server.ts
+hub-web/src/routes/meetings/[series]/[occurrence]/+page.svelte
 hub-web/src/routes/next/+page.server.ts
 hub-web/src/routes/next/+page.svelte
 hub-web/src/routes/people/+page.server.ts
@@ -217,6 +226,7 @@ services/hub/baseline/1001_actor_meta.sql
 services/hub/baseline/1002_import_tickets.sql
 services/hub/baseline/1003_tracker_sync.sql
 services/hub/baseline/1004_delivery_graph.sql
+services/hub/baseline/1005_meetings.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/pg-schema.sql
@@ -253,6 +263,7 @@ services/hub/src/graph_view.rs
 services/hub/src/logins.rs
 services/hub/src/mailbox.rs
 services/hub/src/main.rs
+services/hub/src/meetings.rs
 services/hub/src/migrations.rs
 services/hub/src/people.rs
 services/hub/src/pg_tests.rs
@@ -273,6 +284,9 @@ tools/doc-sync-client.mjs
 tools/doc-sync-client.test.mjs
 tools/factory-tree.txt
 tools/hub-migrations.mjs
+tools/meeting-enrich.mjs
+tools/meeting-sync.mjs
+tools/meeting-worker.mjs
 tools/no-cyrillic.sh
 tools/test-agent-mailbox.mjs
 tools/test-baseline-pglite.mjs
@@ -287,6 +301,9 @@ tools/test-graph-pg.sh
 tools/test-graph.mjs
 tools/test-instance-account.mjs
 tools/test-instance.mjs
+tools/test-meeting-enrich.mjs
+tools/test-meeting-sync.mjs
+tools/test-meeting-worker.mjs
 tools/test-no-cyrillic.mjs
 tools/test-people.mjs
 tools/test-pg-schema.sh

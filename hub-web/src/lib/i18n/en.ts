@@ -17,7 +17,8 @@ import tickets from '#lib/i18n/en/tickets';
 import docs from '#lib/i18n/en/docs';
 import auth from '#lib/i18n/en/auth';
 import agents from '#lib/i18n/en/agents';
+import meetings from '#lib/i18n/en/meetings';
 
-export const en = { ...core, ...plan, ...tickets, ...docs, ...auth, ...agents } satisfies Messages;
+export const en = { ...core, ...plan, ...tickets, ...docs, ...auth, ...agents, ...meetings } satisfies Messages;
 
 export type Key = keyof typeof en;

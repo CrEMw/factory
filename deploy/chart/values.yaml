@@ -128,6 +128,13 @@ hub:
 web:
   # More hub-web env; without HUB_LOCALE hub-web uses its default language.
   env: {}
+meetingSync:
+  enabled: false
+  schedule: '*/30 * * * *'
+  # Use an immutable factory-tools image and a workload identity with access to the declared sources only.
+  image: ''
+  clientId: ''
+  manifestConfigMap: ''
 otel:
   # OTEL_EXPORTER_OTLP_ENDPOINT of hub and hub-web; empty: no telemetry is sent.
   endpoint: ""

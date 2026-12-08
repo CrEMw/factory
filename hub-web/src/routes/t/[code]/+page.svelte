@@ -36,7 +36,10 @@
 <svelte:head><title>{ticket.code}: {ticket.summary} · {data.hubName}</title></svelte:head>
 
 <main>
-  <p class="crumbs"><a href="/?project={encodeURIComponent(ticket.project)}">{ticket.project}</a> / <code>{ticket.code}</code></p>
+  <p class="crumbs">
+    <a href="/?project={encodeURIComponent(ticket.project)}">{ticket.project}</a> / <code>{ticket.code}</code>
+    · <a href="/meetings?ticket={encodeURIComponent(ticket.code)}">{t('meetings.ticketNavigation')}</a>
+  </p>
   <h1>{ticket.summary}</h1>
   <p class="meta">
     <span class="pill {ticket.status}">{ticket.status}</span>

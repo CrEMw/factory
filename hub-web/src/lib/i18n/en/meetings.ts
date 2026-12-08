@@ -1,0 +1,32 @@
+import type { Messages } from '#lib/i18n/types';
+
+export default {
+  'meetings.title': 'Meetings',
+  'meetings.ticketNavigation': 'Meetings for this ticket',
+  'meetings.forTicket': 'Meetings linked to {ticket}',
+  'meetings.empty': 'No accessible meetings match these filters.',
+  'meetings.previous': 'Previous',
+  'meetings.next': 'Next',
+  'meetings.pages': 'Meeting pages',
+  'meetings.transcriptPages': 'Transcript pages',
+  'meetings.signIn': 'Sign in to read meetings.',
+  'meetings.accessDenied': 'Meeting access requires a linked hub account.',
+  'meetings.notFound': 'Meeting not found.',
+  'meetings.invalidRequest': 'Invalid meeting request.',
+  'meetings.unavailable': 'The meeting service is unavailable.',
+  'meetings.seriesProperties': 'Series properties',
+  'meetings.properties': 'Meeting properties',
+  'meetings.ticketLinks': 'Linked tickets',
+  'meetings.ticketAnnotations': 'Ticket properties',
+  'meetings.relation.discussed_in': 'Discussed',
+  'meetings.relation.raised_in': 'Raised',
+  'meetings.relation.decided_in': 'Decided',
+  'meetings.relation.mentioned_in': 'Mentioned',
+  'meetings.evidence': 'Transcript segment {segment}',
+  'meetings.source': 'Open source meeting',
+  'meetings.transcript': 'Transcript',
+  'meetings.showTranscript': 'Show transcript',
+  'meetings.noTranscript': 'No transcript segments on this page.',
+  'meetings.segmentRange': '{from}–{to} of {total} segments',
+  'meetings.unknownSpeaker': 'Unknown speaker'
+} satisfies Messages;
