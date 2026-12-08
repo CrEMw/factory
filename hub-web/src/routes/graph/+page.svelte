@@ -88,7 +88,9 @@
   {:else if !graph}
     <p class="muted">{t('tickets.graph.pick')}</p>
   {:else if graph.nodes.length === 0}
-    <p class="muted">{t('tickets.graph.noLinks', { project: graph.project ?? '' })}</p>
+    {#if !graph.jira?.length}
+      <p class="muted">{t('tickets.graph.noLinks', { project: graph.project ?? '' })}</p>
+    {/if}
   {:else}
     <p class="legend muted small">
       {#each Object.entries(STATUS_NAMES) as [s, name] (s)}<span class="chip st-{s}">{name}</span>{/each}
@@ -123,6 +125,25 @@
       </svg>
     </div>
   {/if}
+
+  {#each graph?.jira ?? [] as snapshot (snapshot.jira_project)}
+    <section aria-label={t('tickets.graph.jira')}>
+      <h2>{t('tickets.graph.jira')} · {snapshot.jira_project}</h2>
+      <p class="muted small">
+        {t('tickets.graph.nodes', { count: snapshot.issues.length })},
+        {t('tickets.graph.edges', { count: snapshot.links.length + snapshot.parents.length })} ·
+        <time datetime={snapshot.synced_at}>{snapshot.synced_at}</time>
+      </p>
+      <ul>
+        {#each snapshot.links as link (link.id)}
+          <li><code>{link.source.key ?? link.source.id}</code> {link.type.outward} <code>{link.target.key ?? link.target.id}</code></li>
+        {/each}
+        {#each snapshot.parents as relationship (relationship.child.id)}
+          <li><code>{relationship.child.key ?? relationship.child.id}</code> {t('tickets.links.kind.partOf')} <code>{relationship.parent.key ?? relationship.parent.id}</code></li>
+        {/each}
+      </ul>
+    </section>
+  {/each}
 </main>
 
 <style>

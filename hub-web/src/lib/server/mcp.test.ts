@@ -126,6 +126,14 @@ test('getGraph: needs project or root, sends the query to hub and slims the answ
     await getGraph({ project: 'demo' });
     assert.equal(urls[1], 'http://hub.test/api/graph?project=demo');
 
+    assert.equal((await getGraph({ project: 'demo', include_jira: true })).content[0].text, ROLLING_OUT);
+    const jira = [{ jira_project: 'DM', links: [{ id: '1' }], parents: [] }];
+    reply = () => new Response(JSON.stringify({ ...graph, jira }), { status: 200 });
+    const source = await getGraph({ project: 'demo', include_jira: true });
+    assert.equal(urls[3], 'http://hub.test/api/graph?project=demo&include_jira=true');
+    assert.deepEqual(JSON.parse(source.content[0].text).jira, jira);
+    assert.equal((await getGraph({ root: 'z3', include_jira: true })).isError, true);
+
     reply = () => new Response('', { status: 404 });
     assert.equal((await getGraph({ project: 'demo' })).content[0].text, ROLLING_OUT);
   } finally {

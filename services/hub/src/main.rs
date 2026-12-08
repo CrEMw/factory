@@ -22,6 +22,7 @@ mod seed;
 mod telemetry;
 mod ticket_seed;
 mod tracker;
+mod tracker_graph;
 mod tx;
 
 use std::net::SocketAddr;

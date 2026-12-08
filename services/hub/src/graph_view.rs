@@ -6,6 +6,9 @@
 //! default 3). Without `root`, `project` is required: project tickets that have such edges, and their neighbours from other
 //! projects one step away. No more than [`MAX_NODES`] nodes are returned (`truncated: true`).
 //!
+//! Project queries with `include_jira=true` also return the last complete typed Jira graph snapshot. It retains
+//! source links and parent assignments independently of the layout, which requires an acyclic dependency graph.
+//!
 //! Layout in hub, not on the page: a node's layer is the length of the longest path to it along confirmed edges
 //! (both rels mean "src before dst"), the order within a layer is by the average order of predecessors, ties by seq.
 //! The same graph always gives the same layout (checked by the tests below).
@@ -294,6 +297,8 @@ pub struct GraphQuery {
     pub project: Option<String>,
     pub root: Option<String>,
     pub depth: Option<String>,
+    #[serde(default)]
+    pub include_jira: bool,
 }
 
 #[derive(sqlx::FromRow)]
@@ -347,6 +352,8 @@ pub struct Graph {
     /// By layer, then by order within the layer.
     pub nodes: Vec<GraphNode>,
     pub edges: Vec<GraphEdge>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jira: Option<Vec<serde_json::Value>>,
 }
 
 /// Request check before the database: (project, root, depth).
@@ -363,6 +370,9 @@ fn parse(q: &GraphQuery) -> Result<(Option<String>, Option<String>, usize), AppE
     }
     if project.is_none() && root.is_none() {
         return Err(bad("project or root is required"));
+    }
+    if q.include_jira && (project.is_none() || root.is_some()) {
+        return Err(bad("include_jira requires a project without a root"));
     }
     let depth = match non_empty(q.depth.as_deref()) {
         None => DEFAULT_DEPTH,
@@ -493,6 +503,11 @@ pub async fn get_graph(
             })
         })
         .collect();
+    let jira = if q.include_jira {
+        Some(crate::tracker_graph::get(&db, project.as_deref()).await?)
+    } else {
+        None
+    };
     Ok(Json(Graph {
         project,
         root,
@@ -500,6 +515,7 @@ pub async fn get_graph(
         truncated,
         nodes,
         edges,
+        jira,
     }))
 }
 
@@ -619,6 +635,7 @@ mod tests {
             project: p.map(Into::into),
             root: r.map(Into::into),
             depth: d.map(Into::into),
+            ..GraphQuery::default()
         };
         assert!(parse(&q(None, None, None)).is_err());
         assert!(parse(&q(Some("Demo Project"), None, None)).is_err());
@@ -632,5 +649,17 @@ mod tests {
             parse(&q(Some("demo"), None, Some("2"))).unwrap(),
             (Some("demo".into()), None, 2)
         );
+    }
+
+    #[test]
+    fn jira_source_requires_a_project_without_a_root() {
+        let mut query = GraphQuery {
+            project: Some("demo".into()),
+            include_jira: true,
+            ..GraphQuery::default()
+        };
+        assert!(parse(&query).is_ok());
+        query.root = Some("z6".into());
+        assert!(parse(&query).is_err());
     }
 }

@@ -3158,9 +3158,7 @@ mod adopt_tests {
                 .map(|m| (m.version, true))
                 .collect::<Vec<_>>()
         );
-        // The embedded catalog is that of 1000 alone (tools/test-pg-schema.sh); 1001_actor_meta.sql only adds,
-        // 1002_import_tickets.sql adds graph.import_tickets and replaces graph.import_links, 1003_tracker_sync.sql adds
-        // the schema sync and a trigger on public.ticket_change, and 1004_delivery_graph.sql adds the delivery edge guard.
+        // The embedded catalog covers migration 1000. Later migrations add the objects below.
         let diff = s.catalog_diff().await;
         assert!(
             diff.iter()
@@ -3168,7 +3166,9 @@ mod adopt_tests {
                     || l.contains("graph.import_tickets(")
                     || l.contains("graph.import_links(")
                     || (l.starts_with("+ ")
-                        && (l.contains("sync") || l.contains("delivery_edge_guard")))),
+                        && (l.contains("sync")
+                            || l.contains("delivery_edge_guard")
+                            || l.contains("jira_")))),
             "{diff:?}"
         );
         assert_eq!(s.adopt(&expected()).await.unwrap(), Outcome::AlreadyAdopted);

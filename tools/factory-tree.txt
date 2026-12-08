@@ -227,6 +227,8 @@ services/hub/baseline/1002_import_tickets.sql
 services/hub/baseline/1003_tracker_sync.sql
 services/hub/baseline/1004_delivery_graph.sql
 services/hub/baseline/1005_meetings.sql
+services/hub/baseline/1006_tracker_jira_identity.sql
+services/hub/baseline/1007_tracker_jira_graph.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/pg-schema.sql
@@ -274,6 +276,7 @@ services/hub/src/seed.rs
 services/hub/src/telemetry.rs
 services/hub/src/ticket_seed.rs
 services/hub/src/tracker.rs
+services/hub/src/tracker_graph.rs
 services/hub/src/tx.rs
 services/rust-toolchain.toml
 tools/Dockerfile

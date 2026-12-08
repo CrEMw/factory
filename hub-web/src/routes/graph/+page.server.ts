@@ -19,6 +19,7 @@ export const load: PageServerLoad = async ({ fetch, url }) => {
   const q = new URLSearchParams();
   if (project) q.set('project', project);
   if (root) q.set('root', root);
+  else q.set('include_jira', 'true');
   if (depth) q.set('depth', depth);
   const graph = await getOptionalJson<Graph>(fetch, `/api/graph?${q}`);
   return {

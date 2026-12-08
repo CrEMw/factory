@@ -85,6 +85,9 @@ pub struct Config {
     app_id: String,
     #[serde(rename = "project")]
     projects: Vec<Project>,
+    /// Read the complete mapped projects on each Forge tick, including parent and issue links.
+    #[serde(default)]
+    full_reconciliation: bool,
     /// Hub status to the name of a Jira status, all four.
     status: BTreeMap<String, String>,
     /// Hub relation to the name of a Jira link type; other relations stay in the hub.
@@ -214,7 +217,7 @@ impl std::fmt::Display for Rejected {
 
 impl std::error::Error for Rejected {}
 
-/// code, project, summary, status, body, legacy_id and the journal fields of a pending push.
+/// code, project, summary, status, body, legacy key, immutable Jira ID and fields of a pending push.
 type PushRow = (
     String,
     String,
@@ -222,16 +225,20 @@ type PushRow = (
     String,
     String,
     Option<String>,
+    Option<String>,
     Vec<String>,
 );
-/// seq, summary, status, imported_updated_at and whether a push is pending.
-type PullRow = (
-    i64,
-    String,
-    String,
-    Option<chrono::DateTime<chrono::Utc>>,
-    bool,
-);
+#[derive(sqlx::FromRow)]
+struct PullRow {
+    seq: i64,
+    project: String,
+    legacy_id: Option<String>,
+    jira_issue_id: Option<String>,
+    summary: String,
+    status: String,
+    imported_updated_at: Option<chrono::DateTime<chrono::Utc>>,
+    pending: bool,
+}
 
 /// What the events of one queued key said.
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
@@ -304,7 +311,9 @@ impl Tracker {
     }
 
     async fn run(self: Arc<Self>, db: PgPool) {
-        if let Err(e) = self.prepare(&db).await {
+        if !(self.cfg.full_reconciliation && self.dry())
+            && let Err(e) = self.prepare(&db).await
+        {
             tracing::warn!(error = format!("{e:#}"), "tracker prepare failed");
         }
         let mut every = tokio::time::interval(EVERY);
@@ -344,10 +353,11 @@ impl Tracker {
         .context("seed sync rows")?;
         if !self.dry() {
             sqlx::query(
-                "update sync.dirty set next_try = now(), last_error = null \
-                 where last_error = $1 and marked > done",
+                "update sync.dirty d set next_try = now(), last_error = null from tickets t \
+                 where d.ticket_seq = t.seq and d.last_error = $1 and d.marked > d.done and t.project = any($2)",
             )
             .bind(DRY_RUN)
+            .bind(self.cfg.hub_projects())
             .execute(db)
             .instrument(telemetry::db_span("re-arm dry run rows"))
             .await
@@ -378,6 +388,10 @@ impl Tracker {
                 // Not lost: the next tick reads it again.
                 self.reconcile.store(true, Ordering::Relaxed);
             }
+        }
+        // Full-reconciliation dry runs inspect Jira and Hub without marking or processing the durable outbox.
+        if self.cfg.full_reconciliation && self.dry() {
+            return Ok(());
         }
         // Rows of unmapped projects stay pending, as on an install without a tracker: updating them here would lock
         // against the hub's own writes.
@@ -488,16 +502,19 @@ impl Tracker {
     async fn push(&self, db: &PgPool, seq: i64) -> anyhow::Result<()> {
         let row: Option<PushRow> =
             sqlx::query_as(
-                "select t.code, t.project, t.summary, t.status, t.body, t.legacy_id, d.fields \
+                "select t.code, t.project, t.summary, t.status, t.body, t.legacy_id, \
+                        case when t.jira_cloud_id = $2 then t.jira_issue_id end, d.fields \
                  from tickets t join sync.dirty d on d.ticket_seq = t.seq and d.account = public.instance_account() \
                  where t.seq = $1",
             )
             .bind(seq)
+            .bind(self.cfg.full_reconciliation.then_some(&self.cfg.cloud_id))
             .fetch_optional(db)
             .instrument(telemetry::db_span("select ticket to push"))
             .await
             .context("select ticket to push")?;
-        let Some((code, project, summary, status, body, legacy_id, fields)) = row else {
+        let Some((code, project, summary, status, body, legacy_id, jira_issue_id, fields)) = row
+        else {
             return Ok(());
         };
         let Some(p) = self.cfg.by_hub(&project) else {
@@ -515,17 +532,31 @@ impl Tracker {
                 None => return Ok(()),
             },
         };
-        let path = format!("/rest/api/3/issue/{key}");
+        let id_or_key = jira_issue_id.as_deref().unwrap_or(&key);
+        let path = format!("/rest/api/3/issue/{id_or_key}");
         let Some(issue) = self
             .send(
                 Method::GET,
-                &format!("{path}?fields=summary,status,labels,issuelinks&properties={PROPERTY}"),
+                &format!(
+                    "{path}?fields=summary,status,labels,project,issuelinks&properties={PROPERTY}"
+                ),
                 None,
                 false,
             )
             .await?
         else {
             return Err(Rejected(format!("{key}: no such issue, or the app cannot see it")).into());
+        };
+        let jira_key = if self.cfg.full_reconciliation {
+            if issue["fields"]["project"]["key"] != p.jira {
+                return Err(Rejected(format!(
+                    "{key}: issue is outside the configured Jira project"
+                ))
+                .into());
+            }
+            snapshot_key(p, &issue)?
+        } else {
+            &key
         };
         let f = &issue["fields"];
         let labels: Vec<String> = serde_json::from_value(f["labels"].clone()).unwrap_or_default();
@@ -557,11 +588,11 @@ impl Tracker {
                 .as_str()
                 .is_some_and(|n| n.eq_ignore_ascii_case(target))
             {
-                self.transition(&key, target).await?;
+                self.transition(id_or_key, target).await?;
             }
         }
         if fresh || fields.iter().any(|x| x.starts_with("edge:")) {
-            self.push_links(db, seq, &key, f).await?;
+            self.push_links(db, seq, jira_key, f).await?;
         }
         let prop = self.provenance(db, seq, &code).await?;
         if issue["properties"][PROPERTY] != prop {
@@ -575,7 +606,11 @@ impl Tracker {
         }
         if !self.dry() {
             // A Jira edit skipped as pending while this push waited: read the issue once more.
-            self.inbox.lock().unwrap().entry(key).or_default();
+            self.inbox
+                .lock()
+                .unwrap()
+                .entry(jira_key.to_owned())
+                .or_default();
         }
         Ok(())
     }
@@ -591,12 +626,11 @@ impl Tracker {
         body: &str,
         label: &str,
     ) -> anyhow::Result<Option<String>> {
-        let found = self
-            .search(&format!("labels = \"{label}\""), 1)
-            .await?
-            .into_iter()
-            .next()
-            .map(|i| i.0);
+        let mut jql = format!("labels = \"{label}\"");
+        if self.cfg.full_reconciliation {
+            jql = format!("project = {} AND {jql}", p.jira);
+        }
+        let found = self.search(&jql, 1).await?.into_iter().next().map(|i| i.0);
         if self.dry() {
             tracing::info!(seq, adopt = ?found, "tracker dry_run: would create or adopt an issue");
             return Ok(None);
@@ -788,57 +822,111 @@ impl Tracker {
                 false,
             )
             .await?;
+        if let Some(issue) = issue {
+            if self.cfg.full_reconciliation {
+                let Some(project) = issue["fields"]["project"]["key"]
+                    .as_str()
+                    .and_then(|project| self.cfg.by_jira(project))
+                else {
+                    return Ok(());
+                };
+                let key = snapshot_key(project, &issue)?;
+                return self
+                    .apply_issue(db, project, key, &issue, seen.created)
+                    .await;
+            }
+            return self
+                .apply_issue(db, mapped, key, &issue, seen.created)
+                .await;
+        }
+        // A 404 alone may indicate loss of permission. Only a deletion event cancels a ticket.
+        if !seen.deleted {
+            return Ok(());
+        }
         let mut tx = begin(db, "jira", "service:jira").await?;
-        let row: Option<PullRow> = sqlx::query_as(
-            "select t.seq, t.summary, t.status, t.imported_updated_at, \
+        if let Some(row) = self.ticket_by_jira(&mut tx, mapped, key, None).await?
+            && !row.pending
+            && row.status != "cancelled"
+        {
+            if self.dry() {
+                tracing::info!(key, seq = row.seq, "tracker dry_run: would cancel");
+                return Ok(());
+            }
+            sqlx::query(
+                "update tickets set status = 'cancelled', updated_at = now() where seq = $1",
+            )
+            .bind(row.seq)
+            .execute(&mut *tx)
+            .await
+            .context("cancel ticket")?;
+            tx.commit().await.context("commit cancel")?;
+        }
+        Ok(())
+    }
+
+    async fn ticket_by_jira(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        mapped: &Project,
+        key: &str,
+        id: Option<&str>,
+    ) -> anyhow::Result<Option<PullRow>> {
+        sqlx::query_as(
+            "select t.seq, t.project, t.legacy_id, t.jira_issue_id, t.summary, t.status, t.imported_updated_at, \
                    exists (select 1 from sync.dirty d where d.account = public.instance_account() \
-                           and d.ticket_seq = t.seq and d.marked > d.done) \
-                 from tickets t where t.legacy_id = $1 and t.project = $2 for update",
+                           and d.ticket_seq = t.seq and d.marked > d.done) as pending \
+             from tickets t where (t.jira_cloud_id = $3 and t.jira_issue_id = $4) \
+                or (t.legacy_id = $1 and t.project = $2 and ($4::text is null or t.jira_issue_id is null)) \
+             order by (t.jira_issue_id is not null) desc limit 1 for update",
         )
         .bind(key)
         .bind(&mapped.hub)
-        .fetch_optional(&mut *tx)
+        .bind(&self.cfg.cloud_id)
+        .bind(id)
+        .fetch_optional(&mut **tx)
         .await
-        .context("select ticket by key")?;
-        let Some(issue) = issue else {
-            // Deleted in Jira (the event says so: a 404 alone may be a permission): the ticket is cancelled, unless the
-            // hub has a pending write.
-            if let Some((seq, _, status, _, false)) = row
-                && seen.deleted
-                && status != "cancelled"
-            {
-                if self.dry() {
-                    tracing::info!(key, seq, "tracker dry_run: would cancel");
-                    return Ok(());
-                }
-                sqlx::query(
-                    "update tickets set status = 'cancelled', updated_at = now() where seq = $1",
-                )
-                .bind(seq)
-                .execute(&mut *tx)
-                .await
-                .context("cancel ticket")?;
-                tx.commit().await.context("commit cancel")?;
-            }
-            return Ok(());
+        .context("select ticket by Jira identity or legacy key")
+    }
+
+    async fn apply_issue(
+        &self,
+        db: &PgPool,
+        mapped: &Project,
+        legacy_key: &str,
+        issue: &Value,
+        allow_create: bool,
+    ) -> anyhow::Result<()> {
+        let key = if self.cfg.full_reconciliation {
+            snapshot_key(mapped, issue)?
+        } else {
+            legacy_key
         };
+        let id = if self.cfg.full_reconciliation {
+            Some(
+                jira_issue_id(&issue["id"])
+                    .with_context(|| format!("{key}: no valid Jira issue ID"))?,
+            )
+        } else {
+            None
+        };
+        let cloud = id.as_ref().map(|_| self.cfg.cloud_id.as_str());
         let f = &issue["fields"];
-        let updated = f["updated"]
-            .as_str()
-            .and_then(|s| chrono::DateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f%z").ok())
-            .map(|d| d.with_timezone(&chrono::Utc))
-            .with_context(|| format!("{key}: no fields.updated"))?;
+        let updated = issue_updated(f).with_context(|| format!("{key}: no fields.updated"))?;
         let summary = f["summary"].as_str().unwrap_or("").trim().to_owned();
         let labels: Vec<String> = serde_json::from_value(f["labels"].clone()).unwrap_or_default();
         let status = f["status"]["name"]
             .as_str()
             .and_then(|n| self.cfg.hub_status(n, &labels));
+        let mut tx = begin(db, "jira", "service:jira").await?;
+        let row = self
+            .ticket_by_jira(&mut tx, mapped, legacy_key, id.as_deref())
+            .await?;
         match row {
             None => {
                 let project = f["project"]["key"]
                     .as_str()
                     .and_then(|k| self.cfg.by_jira(k));
-                let (true, Some(p)) = (seen.created, project) else {
+                let (true, Some(p)) = (allow_create, project) else {
                     return Ok(());
                 };
                 // The hub's own issue whose key did not reach legacy_id yet: the next push adopts it by this label.
@@ -871,8 +959,9 @@ impl Tracker {
                         continue;
                     }
                     sqlx::query(
-                        "insert into tickets (seq, project, code, summary, status, legacy_id, imported_updated_at) \
-                         overriding system value values ($1, $2, $3, $4, $5, $6, $7)",
+                        "insert into tickets (seq, project, code, summary, status, legacy_id, imported_updated_at, \
+                                              jira_cloud_id, jira_issue_id) \
+                         overriding system value values ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
                     )
                     .bind(seq)
                     .bind(&p.hub)
@@ -881,6 +970,8 @@ impl Tracker {
                     .bind(status.unwrap_or("open"))
                     .bind(key)
                     .bind(updated)
+                    .bind(cloud)
+                    .bind(&id)
                     .execute(&mut *tx)
                     .await
                     .context("insert ticket from Jira")?;
@@ -889,25 +980,50 @@ impl Tracker {
                 }
                 bail!("no free ticket code after 5 tries")
             }
-            Some((seq, old_summary, old_status, imported, pending)) => {
-                if pending || imported.is_some_and(|i| updated <= i) {
+            Some(row) => {
+                let unpaired = id.is_some() && row.jira_issue_id.is_none();
+                let rebind = id.is_some()
+                    && (unpaired
+                        || row.legacy_id.as_deref() != Some(key)
+                        || row.project != mapped.hub);
+                // A seed records the time of its import, not the Jira issue's update time.
+                let imported = if unpaired {
+                    None
+                } else {
+                    row.imported_updated_at
+                };
+                let apply = !row.pending && imported.is_none_or(|i| i < updated);
+                if !apply && !rebind {
                     return Ok(());
                 }
-                let summary = Some(summary).filter(|s| !s.is_empty() && *s != old_summary);
-                let status = status.filter(|s| *s != old_status);
+                let summary = Some(summary).filter(|s| apply && !s.is_empty() && *s != row.summary);
+                let status = status.filter(|s| apply && *s != row.status);
                 if self.dry() {
-                    tracing::info!(key, seq, ?summary, ?status, "tracker dry_run: would apply");
+                    tracing::info!(
+                        key,
+                        seq = row.seq,
+                        rebind,
+                        summary_changed = summary.is_some(),
+                        ?status,
+                        "tracker dry_run: would apply"
+                    );
                     return Ok(());
                 }
                 sqlx::query(
                     "update tickets set summary = coalesce($2, summary), status = coalesce($3, status), \
                        updated_at = case when $2::text is null and $3::text is null then updated_at else now() end, \
-                       imported_updated_at = $4 where seq = $1",
+                       imported_updated_at = $4, jira_cloud_id = coalesce($5, jira_cloud_id), \
+                       jira_issue_id = coalesce($6, jira_issue_id), legacy_id = coalesce($7, legacy_id), \
+                       project = coalesce($8, project) where seq = $1",
                 )
-                .bind(seq)
+                .bind(row.seq)
                 .bind(summary)
                 .bind(status)
-                .bind(updated)
+                .bind(if apply { Some(updated) } else { imported })
+                .bind(cloud)
+                .bind(&id)
+                .bind(rebind.then_some(key))
+                .bind(rebind.then_some(mapped.hub.as_str()))
                 .execute(&mut *tx)
                 .await
                 .context("apply Jira issue")?;
@@ -917,9 +1033,31 @@ impl Tracker {
         }
     }
 
-    /// Queues every issue of the mapped projects updated since the newest import minus 10 minutes (a relative JQL time,
-    /// free of the time zone of the app user): known keys, and unknown keys created in that window.
+    /// Full snapshots when enabled. Otherwise queues issues updated since the newest import minus 10 minutes.
     async fn reconcile(&self, db: &PgPool) -> anyhow::Result<()> {
+        if self.cfg.full_reconciliation {
+            for project in &self.cfg.projects {
+                let issues = self.full_snapshot(project).await?;
+                let aliases = self.renamed_seeds(db, project, &issues).await?;
+                for issue in &issues {
+                    let key = snapshot_key(project, issue)?;
+                    let legacy_key = aliases.get(key).map_or(key, String::as_str);
+                    self.apply_issue(db, project, legacy_key, issue, true)
+                        .await?;
+                }
+                if !self.dry() {
+                    crate::tracker_graph::replace(
+                        db,
+                        &self.cfg.cloud_id,
+                        &project.hub,
+                        &project.jira,
+                        &issues,
+                    )
+                    .await?;
+                }
+            }
+            return Ok(());
+        }
         let (minutes, since): (i64, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
             "select m, now() - make_interval(mins => m::int) from (select coalesce( \
                ceil(extract(epoch from now() - max(imported_updated_at)) / 60)::bigint, 1440) + 10 as m \
@@ -950,6 +1088,133 @@ impl Tracker {
             }
         }
         Ok(())
+    }
+
+    /// Jira resolves previous keys after a move. Try these aliases before creating unknown snapshot tickets.
+    async fn renamed_seeds<'a>(
+        &self,
+        db: &PgPool,
+        project: &Project,
+        issues: &'a [Value],
+    ) -> anyhow::Result<BTreeMap<&'a str, String>> {
+        let existing: BTreeMap<String, bool> = sqlx::query_as::<_, (String, bool)>(
+            "select legacy_id, jira_issue_id is null from tickets where project = $1 and legacy_id is not null",
+        )
+        .bind(&project.hub)
+        .fetch_all(db)
+        .await
+        .context("read legacy keys for Jira reconciliation")?
+        .into_iter()
+        .collect();
+        let mut targets = BTreeMap::new();
+        for issue in issues {
+            targets.insert(snapshot_key(project, issue)?, &issue["id"]);
+        }
+        let mut aliases = BTreeMap::new();
+        if targets.keys().all(|key| existing.contains_key(*key)) {
+            return Ok(aliases);
+        }
+        for (old_key, unpaired) in &existing {
+            if !unpaired || targets.contains_key(old_key.as_str()) || !valid_issue_key(old_key) {
+                continue;
+            }
+            let Some(issue) = self
+                .send(
+                    Method::GET,
+                    &format!("/rest/api/3/issue/{old_key}?fields=project"),
+                    None,
+                    false,
+                )
+                .await?
+            else {
+                continue;
+            };
+            let found_project = issue["fields"]["project"]["key"]
+                .as_str()
+                .with_context(|| format!("{old_key}: no fields.project.key"))?;
+            if found_project != project.jira {
+                continue;
+            }
+            let key = snapshot_key(project, &issue)?;
+            let id = jira_issue_id(&issue["id"])
+                .with_context(|| format!("{key}: no valid Jira issue ID"))?;
+            let Some((&canonical, &snapshot_id)) = targets.get_key_value(key) else {
+                continue;
+            };
+            ensure!(
+                jira_issue_id(snapshot_id).as_deref() == Some(id.as_str()),
+                "{key}: Jira ID differs between alias resolution and the snapshot"
+            );
+            if !existing.contains_key(key) {
+                ensure!(
+                    aliases.insert(canonical, old_key.clone()).is_none(),
+                    "{key}: multiple Hub legacy keys resolve to this Jira issue"
+                );
+            }
+        }
+        Ok(aliases)
+    }
+
+    /// Fetch all pages before applying any rows. A failed, malformed or repeated page is not a snapshot.
+    async fn full_snapshot(&self, project: &Project) -> anyhow::Result<Vec<Value>> {
+        let jql = format!("project = {} ORDER BY key ASC", project.jira);
+        let mut request = json!({
+            "jql": jql,
+            "fields": ["summary", "status", "updated", "labels", "project", "parent", "issuelinks"],
+            "maxResults": 100,
+        });
+        let (mut tokens, mut ids, mut keys) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        let mut issues = Vec::new();
+        loop {
+            let response = self
+                .send(
+                    Method::POST,
+                    "/rest/api/3/search/jql",
+                    Some(request.clone()),
+                    false,
+                )
+                .await?
+                .context("no Jira search response for full reconciliation")?;
+            let page = response["issues"]
+                .as_array()
+                .context("missing Jira search issues")?;
+            for issue in page {
+                let key = snapshot_key(project, issue)?;
+                let id = jira_issue_id(&issue["id"])
+                    .with_context(|| format!("{key}: no valid Jira issue ID"))?;
+                ensure!(
+                    ids.insert(id) && keys.insert(key.to_owned()),
+                    "{key}: repeated issue in Jira search"
+                );
+                let fields = &issue["fields"];
+                ensure!(
+                    fields["summary"]
+                        .as_str()
+                        .is_some_and(|s| !s.trim().is_empty())
+                        && fields["status"]["name"].is_string()
+                        && fields["issuelinks"].is_array()
+                        && fields["labels"]
+                            .as_array()
+                            .is_some_and(|a| a.iter().all(Value::is_string))
+                        && issue_updated(fields).is_some(),
+                    "{key}: incomplete issue in Jira search"
+                );
+                issues.push(issue.clone());
+            }
+            let next = &response["nextPageToken"];
+            if response["isLast"] == true && next.is_null() {
+                return Ok(issues);
+            }
+            let token = next
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .context("incomplete Jira search pagination")?;
+            ensure!(
+                response["isLast"] != true && tokens.insert(token.to_owned()),
+                "inconsistent Jira search pagination"
+            );
+            request["nextPageToken"] = json!(token);
+        }
     }
 
     /// Keys (and creation times) of a JQL search, page by page, at most `limit`.
@@ -1215,7 +1480,7 @@ fn verify_fit(
     Ok(())
 }
 
-fn valid_issue_key(k: &str) -> bool {
+pub(crate) fn valid_issue_key(k: &str) -> bool {
     k.split_once('-').is_some_and(|(p, n)| {
         !p.is_empty()
             && p.len() <= 50
@@ -1225,6 +1490,40 @@ fn valid_issue_key(k: &str) -> bool {
             && n.len() <= 12
             && n.bytes().all(|b| b.is_ascii_digit())
     })
+}
+
+fn jira_issue_id(value: &Value) -> Option<String> {
+    let id = match value {
+        Value::String(s)
+            if (1..=20).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            s.parse().ok()?
+        }
+        _ => value.as_u64()?,
+    };
+    (id > 0).then(|| id.to_string())
+}
+
+fn snapshot_key<'a>(project: &Project, issue: &'a Value) -> anyhow::Result<&'a str> {
+    let key = issue["key"]
+        .as_str()
+        .filter(|k| valid_issue_key(k))
+        .context("invalid Jira issue key")?;
+    ensure!(
+        key.split_once('-')
+            .is_some_and(|(prefix, _)| prefix == project.jira)
+            && issue["fields"]["project"]["key"] == project.jira,
+        "{key}: issue is outside the configured Jira project"
+    );
+    Ok(key)
+}
+
+fn issue_updated(fields: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
+    let stamp = fields["updated"].as_str()?;
+    chrono::DateTime::parse_from_rfc3339(stamp)
+        .or_else(|_| chrono::DateTime::parse_from_str(stamp, "%Y-%m-%dT%H:%M:%S%.f%z"))
+        .ok()
+        .map(|d| d.with_timezone(&chrono::Utc))
 }
 
 /// `POST /api/jira/events`: a Forge product event (issue created, updated, deleted). Answers at once; the worker reads
@@ -1340,6 +1639,27 @@ duplicates = "Duplicate"
         }
         for k in ["", "WID", "wid-1", "WID-", "WID-1a", "WID-1 OR x"] {
             assert!(!valid_issue_key(k), "{k}");
+        }
+    }
+
+    #[test]
+    fn full_reconciliation_is_opt_in_and_issue_ids_are_canonical() {
+        let enabled = TOML.replace(
+            "kind = \"jira\"",
+            "kind = \"jira\"\nfull_reconciliation = true",
+        );
+        assert!(!Config::parse(TOML).unwrap().full_reconciliation);
+        assert!(Config::parse(&enabled).unwrap().full_reconciliation);
+        assert_eq!(jira_issue_id(&json!(10021)), Some("10021".into()));
+        assert_eq!(jira_issue_id(&json!("0010021")), Some("10021".into()));
+        for invalid in [
+            json!("0"),
+            json!("1/2"),
+            json!("+1"),
+            json!(-1),
+            json!(null),
+        ] {
+            assert_eq!(jira_issue_id(&invalid), None);
         }
     }
 
@@ -1484,6 +1804,9 @@ mod pg_tests {
         writes: Vec<String>,
         next: u32,
         throttle: bool,
+        incomplete_snapshot: bool,
+        snapshot_pages_read: usize,
+        aliases: BTreeMap<String, String>,
     }
 
     type Shared = Arc<Mutex<Fake>>;
@@ -1492,6 +1815,12 @@ mod pg_tests {
         json!({"key": key, "fields": {"summary": summary, "status": {"name": status}, "labels": labels,
                "issuelinks": [], "updated": "2030-01-01T00:00:00.000+0000",
                "project": {"key": key.split('-').next().unwrap()}}, "properties": {}})
+    }
+
+    fn identified_issue(key: &str, id: u64, summary: &str) -> Value {
+        let mut identified = issue(key, summary, "In Progress", &[]);
+        identified["id"] = json!(id.to_string());
+        identified
     }
 
     fn throttled(f: &mut Fake) -> Option<axum::response::Response> {
@@ -1510,7 +1839,8 @@ mod pg_tests {
             if let Some(r) = throttled(&mut f) {
                 return r;
             }
-            match f.issues.get(&k) {
+            let key = f.aliases.get(&k).unwrap_or(&k);
+            match f.issues.get(key) {
                 Some(i) => axum::Json(i.clone()).into_response(),
                 None => StatusCode::NOT_FOUND.into_response(),
             }
@@ -1594,9 +1924,38 @@ mod pg_tests {
             axum::Json(json!({"key": key}))
         }
         async fn search(State(s): State<Shared>, body: String) -> axum::Json<Value> {
-            let f = s.lock().unwrap();
+            let mut f = s.lock().unwrap();
             let b: Value = serde_json::from_str(&body).unwrap();
             let jql = b["jql"].as_str().unwrap();
+            if jql.ends_with("ORDER BY key ASC") {
+                assert_eq!(b["maxResults"], 100);
+                assert_eq!(
+                    b["fields"],
+                    json!([
+                        "summary",
+                        "status",
+                        "updated",
+                        "labels",
+                        "project",
+                        "parent",
+                        "issuelinks"
+                    ])
+                );
+                f.snapshot_pages_read += 1;
+                let i: usize = b["nextPageToken"]
+                    .as_str()
+                    .map_or(0, |p| p.parse().unwrap());
+                let page: Vec<&Value> = f.issues.values().skip(i).take(1).collect();
+                if f.incomplete_snapshot && i > 0 {
+                    return axum::Json(json!({"issues": page, "isLast": false}));
+                }
+                let last = i + 1 >= f.issues.len();
+                let mut result = json!({"issues": page, "isLast": last});
+                if !last {
+                    result["nextPageToken"] = json!((i + 1).to_string());
+                }
+                return axum::Json(result);
+            }
             let issues: Vec<Value> = f
                 .issues
                 .values()
@@ -1632,6 +1991,39 @@ mod pg_tests {
         let addr = l.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
         (format!("http://{addr}"), s)
+    }
+
+    #[tokio::test]
+    async fn a_full_jira_snapshot_requires_all_pages() {
+        let (t, fake) = tracker("snapshot", "live").await;
+        let p = &t.cfg.projects[0];
+        fake.lock().unwrap().issues = BTreeMap::from([
+            ("WID-1".into(), identified_issue("WID-1", 10001, "first")),
+            ("WID-2".into(), identified_issue("WID-2", 10002, "second")),
+        ]);
+        let issues = t.full_snapshot(p).await.unwrap();
+        assert_eq!(issues.len(), 2);
+        assert_eq!(fake.lock().unwrap().snapshot_pages_read, 2);
+        fake.lock().unwrap().incomplete_snapshot = true;
+        assert!(
+            t.full_snapshot(p)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("pagination")
+        );
+        {
+            let mut f = fake.lock().unwrap();
+            f.incomplete_snapshot = false;
+            f.issues.get_mut("WID-2").unwrap()["id"] = json!("10001");
+        }
+        assert!(
+            t.full_snapshot(p)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("repeated")
+        );
     }
 
     /// A tracker on the fake for hub project `project` (Jira WID), with a token.
@@ -1971,6 +2363,8 @@ mod pg_tests {
         .await;
         t.process(&db, a).await.unwrap();
         t.process(&db, b).await.unwrap();
+        let (other, _) = tracker("trk-dry-other", "live").await;
+        other.prepare(&db).await.unwrap();
         assert_eq!(fake.lock().unwrap().writes, Vec::<String>::new());
         assert_eq!(
             fake.lock().unwrap().issues["WID-2"]["fields"]["summary"],
@@ -2110,6 +2504,110 @@ mod pg_tests {
         assert_eq!(own, 0);
         t.pull(&db, "WID-5", created).await.unwrap();
         assert_eq!(count().await, 1);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
+    async fn full_reconciliation_adopts_seeds_and_retains_identity_across_a_rename() {
+        let db = crate::pg_tests::db().await;
+        let (mut t, fake) = tracker("trk-complete", "dry_run").await;
+        t.cfg.full_reconciliation = true;
+        let seq = ticket(&db, "trk-complete", "trk-complete-a", Some("WID-730")).await;
+        sqlx::query("update sync.dirty set done = marked where ticket_seq = $1")
+            .bind(seq)
+            .execute(&db)
+            .await
+            .unwrap();
+        write(
+            &db,
+            "seed",
+            "update tickets set imported_updated_at = '2031-01-01' where code = $1",
+            &["trk-complete-a"],
+        )
+        .await;
+        fake.lock().unwrap().issues = BTreeMap::from([
+            (
+                "WID-731".into(),
+                identified_issue("WID-731", 160000001, "current Jira title"),
+            ),
+            (
+                "WID-732".into(),
+                identified_issue("WID-732", 160000002, "historical Jira issue"),
+            ),
+        ]);
+        fake.lock().unwrap().aliases = BTreeMap::from([("WID-730".into(), "WID-731".into())]);
+        let current = || {
+            sqlx::query_as::<_, (String, String, Option<String>, String)>(
+                "select legacy_id, summary, jira_issue_id, status from tickets where seq = $1",
+            )
+            .bind(seq)
+            .fetch_one(&db)
+        };
+        let count = || {
+            sqlx::query_scalar::<_, i64>(
+                "select count(*) from tickets where project = 'trk-complete'",
+            )
+            .fetch_one(&db)
+        };
+        t.reconcile(&db).await.unwrap();
+        assert_eq!(
+            current().await.unwrap(),
+            ("WID-730".into(), "first".into(), None, "open".into())
+        );
+        assert_eq!(count().await.unwrap(), 1);
+
+        t.cfg.mode = Mode::Live;
+        fake.lock().unwrap().incomplete_snapshot = true;
+        assert!(t.reconcile(&db).await.is_err());
+        assert_eq!(current().await.unwrap().2, None);
+        assert_eq!(count().await.unwrap(), 1);
+
+        fake.lock().unwrap().incomplete_snapshot = false;
+        t.reconcile(&db).await.unwrap();
+        assert_eq!(
+            current().await.unwrap(),
+            (
+                "WID-731".into(),
+                "current Jira title".into(),
+                Some("160000001".into()),
+                "doing".into()
+            )
+        );
+        assert_eq!(count().await.unwrap(), 2);
+
+        write(
+            &db,
+            "agent",
+            "update tickets set summary = 'pending Hub edit' where code = $1",
+            &["trk-complete-a"],
+        )
+        .await;
+        {
+            let mut f = fake.lock().unwrap();
+            f.issues.remove("WID-731");
+            f.issues.remove("WID-732");
+            f.issues.insert(
+                "WID-733".into(),
+                identified_issue("WID-733", 160000001, "renamed Jira issue"),
+            );
+        }
+        t.reconcile(&db).await.unwrap();
+        t.reconcile(&db).await.unwrap();
+        assert_eq!(
+            current().await.unwrap(),
+            (
+                "WID-733".into(),
+                "pending Hub edit".into(),
+                Some("160000001".into()),
+                "doing".into()
+            )
+        );
+        assert_eq!(
+            count().await.unwrap(),
+            2,
+            "the rename never creates a duplicate and absence never deletes"
+        );
+        assert!(fake.lock().unwrap().writes.is_empty());
     }
 
     #[tokio::test]
