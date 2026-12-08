@@ -1,7 +1,7 @@
 import {
   GraphQLBoolean, GraphQLError, GraphQLID, GraphQLInputObjectType, GraphQLInt, GraphQLList, GraphQLNonNull, GraphQLString,
   type GraphQLFieldConfig, type GraphQLFieldConfigArgumentMap, type GraphQLFieldConfigMap,
-  type GraphQLInputFieldConfigMap
+  type GraphQLInputFieldConfigMap, type GraphQLInterfaceType
 } from 'graphql';
 import { GraphJson, type GraphqlContext } from '#lib/server/graphql-schema';
 
@@ -43,11 +43,6 @@ function read(path: string | ((args: Args) => string), args: GraphQLFieldConfigA
 
 export function domainQueries(): Fields {
   return {
-    changeCursor: {
-      type: new GraphQLNonNull(GraphQLString),
-      description: 'Current cursor for a new changes subscription.',
-      resolve: async (_root, _args, context) => (await context.request('GET', '/api/graph-events') as { cursor: string }).cursor
-    },
     tickets: read(args => withQuery('/api/ticket-page', { status: 'open,doing', ...args }), {
       ...page, project: text, status: text, priority: text, tag: text, q: text, assignee: text, component: text, sort: text
     }),
@@ -101,11 +96,30 @@ function write(
   };
 }
 
-export function domainMutations(): Fields {
-  const editable = { project: text, summary: text, body: text, priority: text, tags: strings, assignee: text, components: strings };
+export function domainMutations(nodeType: GraphQLInterfaceType, scoped: boolean): Fields {
+  const properties = { type: GraphJson };
+  const nodeIdPattern = scoped ? /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/ : /^[1-9][0-9]{0,18}$/;
+  const graphMutations: Fields = {
+    createNode: { ...write('POST', '/api/property-graph/nodes', {
+      input: input('CreateNodeInput', {
+        label: required, name: required, properties, ...(scoped && { circleLabels: strings, writerCircle: text })
+      })
+    }), type: nodeType },
+    updateNode: { ...write('PATCH', ({ id }) => {
+      if (typeof id !== 'string' || !nodeIdPattern.test(id)) throw new GraphQLError('Invalid node ID');
+      return `/api/property-graph/nodes/${id}`;
+    }, { id, input: input('UpdateNodeInput', { name: text, properties }) }), type: nodeType },
+    linkNodes: write('POST', '/api/property-graph/edges', {
+      input: input('LinkNodesInput', { from: id, to: id, label: required, name: text, state: text, properties })
+    })
+  };
+  if (scoped) return graphMutations;
+
+  const editable = { project: text, summary: text, body: text, priority: text, tags: strings, assignee: text, components: strings, properties };
   const nodeRef = input('GraphNodeRefInput', { kind: required, key: required });
   const requiredInt = { type: new GraphQLNonNull(GraphQLInt) };
   return {
+    ...graphMutations,
     createTicket: write('POST', '/api/tickets', {
       input: input('CreateTicketInput', { ...editable, project: required, summary: required })
     }),

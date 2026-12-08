@@ -716,6 +716,16 @@ pub(crate) async fn read_scope(
         .execute(&mut *tx)
         .await
         .context("set meeting read snapshot")?;
+    if reader.is_some() {
+        sqlx::query(
+            "select set_config('hub.actor', $1, true), set_config('hub.actor_kind', $2, true)",
+        )
+        .bind(&actor.id)
+        .bind(&actor.kind)
+        .execute(&mut *tx)
+        .await
+        .context("set graph reader")?;
+    }
     Ok((tx, reader))
 }
 

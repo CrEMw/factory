@@ -14,7 +14,7 @@
 
 use anyhow::Context;
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, State},
     http::StatusCode,
 };
@@ -24,7 +24,9 @@ use sqlx::{PgPool, Postgres, Transaction, postgres::PgDatabaseError};
 use tracing::Instrument;
 
 use crate::{
-    AppError, bad, telemetry,
+    AppError, bad,
+    callers::Caller,
+    graph_records, property_graph, telemetry,
     tx::{self, Actor},
 };
 
@@ -45,6 +47,19 @@ pub struct NewEdge {
     pub evidence: Option<Value>,
     pub name: Option<String>,
     pub properties: Option<Value>,
+}
+
+pub(crate) const EDGE_BY_ID_PATH: &str = "/api/property-graph/edges";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NewEdgeById {
+    from: String,
+    to: String,
+    label: String,
+    state: Option<String>,
+    name: Option<String>,
+    properties: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -237,6 +252,7 @@ async fn node_id(tx: &mut Transaction<'_, Postgres>, n: &NodeRef) -> Result<Opti
         "select n.id from graph.node n where n.account = (select public.instance_account()) and n.kind = $1 and n.key = \
          case when $1 = 'ticket' then (select t.seq::text from tickets t where t.code = $2) else $2 end \
          and n.kind not in ('meeting_series', 'transcript') \
+         and graph.visible(n.circle_labels) \
          and not exists (select 1 from graph.meeting_occurrence mo where mo.node_id = n.id)",
     )
     .bind(&n.kind)
@@ -264,14 +280,20 @@ pub async fn create_edge(
 ) -> Result<(StatusCode, Json<Edge>), AppError> {
     check(&mut new)?;
     let mut tx = tx::begin(&db, &actor).await?;
+    let out = insert_edge(&mut tx, new).await?;
+    tx.commit().await.context("commit edge")?;
+    Ok((StatusCode::CREATED, Json(out)))
+}
+
+async fn insert_edge(tx: &mut Transaction<'_, Postgres>, new: NewEdge) -> Result<Edge, AppError> {
     let (shape,): (bool,) = sqlx::query_as(
         "select exists (select 1 from graph.rel_shape where account = (select public.instance_account()) and rel = $1 \
-         and src_kind = $2 and dst_kind = $3)",
+         and src_kind = $2 and dst_kind = $3 and graph.visible(circle_labels))",
     )
     .bind(&new.rel)
     .bind(&new.src.kind)
     .bind(&new.dst.kind)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .instrument(telemetry::db_span("select rel shape"))
     .await
     .context("select rel shape")?;
@@ -283,7 +305,7 @@ pub async fn create_edge(
     }
     let mut ids = [0i64; 2];
     for (slot, n) in ids.iter_mut().zip([&new.src, &new.dst]) {
-        *slot = node_id(&mut tx, n).await?.ok_or_else(|| {
+        *slot = node_id(tx, n).await?.ok_or_else(|| {
             err(
                 StatusCode::NOT_FOUND,
                 json!({"error": "unknown_node", "kind": n.kind, "key": n.key}),
@@ -308,13 +330,76 @@ pub async fn create_edge(
     .bind(evidence)
     .bind(new.name.as_deref())
     .bind(new.properties)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .instrument(telemetry::db_span("insert edge"))
     .await
     .map_err(|e| db_error(e, "insert edge"))?;
-    let out = edge(&mut tx, id).await?.context("edge after insert")?;
-    tx.commit().await.context("commit edge")?;
-    Ok((StatusCode::CREATED, Json(out)))
+    Ok(edge(tx, id).await?.context("edge after insert")?)
+}
+
+pub(crate) async fn create_edge_by_id(
+    State(db): State<PgPool>,
+    Extension(caller): Extension<Caller>,
+    actor: Actor,
+    Json(new): Json<NewEdgeById>,
+) -> Result<(StatusCode, Json<Value>), AppError> {
+    graph_records::check_writer(&caller, &actor)?;
+    if !property_graph::valid_id(&new.from) || !property_graph::valid_id(&new.to) {
+        return Err(bad("invalid node id"));
+    }
+    let mut tx = tx::begin(&db, &actor).await?;
+    let nodes: Vec<(String, String, String)> = sqlx::query_as(
+        "select case when graph.scoped() then n.scope_id::text else n.id::text end as public_id, \
+            n.kind,graph.node_label(n.id) from graph.node n join graph.node_kind k using (account,kind) \
+         where n.account = public.instance_account() and n.retired_at is null \
+         and (case when graph.scoped() then n.scope_id::text else n.id::text end) in ($1,$2) \
+         and graph.visible(n.circle_labels) and graph.visible(k.circle_labels) \
+         and n.kind not in ('meeting_series','transcript') \
+         and not exists (select 1 from graph.meeting_occurrence o where o.node_id = n.id)",
+    )
+    .bind(&new.from)
+    .bind(&new.to)
+    .fetch_all(&mut *tx)
+    .await
+    .context("resolve graph link endpoints")?;
+    let reference = |id: &str| {
+        nodes
+            .iter()
+            .find(|node| node.0 == id)
+            .map(|(_, kind, key)| NodeRef {
+                kind: kind.clone(),
+                key: key.clone(),
+            })
+            .ok_or(AppError::Client(StatusCode::NOT_FOUND, "no such node"))
+    };
+    let mut link = NewEdge {
+        src: reference(&new.from)?,
+        dst: reference(&new.to)?,
+        rel: new.label,
+        state: new.state,
+        evidence: None,
+        name: new.name,
+        properties: new.properties,
+    };
+    check(&mut link)?;
+    let edge = insert_edge(&mut tx, link).await?;
+    let (id, properties): (String, Value) = sqlx::query_as(
+        "select case when graph.scoped() then scope_id::text else id::text end, \
+            graph.project_properties(rel, src_kind, dst_kind, circle_labels, properties) \
+         from graph.edge where account = public.instance_account() and id = $1",
+    )
+    .bind(edge.id)
+    .fetch_one(&mut *tx)
+    .await
+    .context("project graph link")?;
+    tx.commit().await.context("commit graph link")?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "id": id, "label": edge.rel, "name": edge.name.as_deref().unwrap_or(&edge.rel),
+            "from": new.from, "to": new.to, "properties": properties
+        })),
+    ))
 }
 
 pub async fn confirm_edge(

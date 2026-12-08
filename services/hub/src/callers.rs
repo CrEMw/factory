@@ -282,6 +282,12 @@ pub fn route_allowed(caller: &str, method: &Method, path: &str) -> bool {
             && caller == crate::delivery_graph::IMPORT_CALLER
             && method == Method::POST;
     }
+    if path == crate::graph_records::NODES_PATH || path == crate::graph::EDGE_BY_ID_PATH {
+        return caller == "hub-web" && method == Method::POST;
+    }
+    if path.starts_with("/api/property-graph/nodes/") {
+        return caller == "hub-web" && method == Method::PATCH;
+    }
     if matches!(
         path,
         crate::property_graph::PATH | crate::graph_events::PATH
@@ -317,6 +323,7 @@ fn header_str(req: &Request, name: impl header::AsHeaderName) -> Option<&str> {
 pub async fn require(State(callers): State<Callers>, mut req: Request, next: Next) -> Response {
     if !callers.enforced()
         && (crate::meetings::is_route(req.uri().path())
+            || req.uri().path().starts_with("/api/property-graph/")
             || matches!(
                 req.uri().path(),
                 crate::property_graph::PATH

@@ -1930,12 +1930,12 @@ async fn ontology_sql_preserves_graph_identity_and_seeds_type_definitions() {
             (
                 "meeting".into(),
                 "starts_at".into(),
-                json!({"type": "datetime", "required": true})
+                json!({"type": "datetime", "required": true, "storage": "native"})
             ),
             (
                 "ticket".into(),
                 "status".into(),
-                json!({"type": "string", "required": true})
+                json!({"type": "string", "required": true, "storage": "native"})
             ),
         ],
     );
@@ -1959,11 +1959,11 @@ async fn ontology_sql_preserves_graph_identity_and_seeds_type_definitions() {
         [
             (
                 "capture_id".into(),
-                json!({"type": "string", "required": true})
+                json!({"type": "string", "required": true, "storage": "native"})
             ),
             (
                 "segment_index".into(),
-                json!({"type": "integer", "required": true})
+                json!({"type": "integer", "required": true, "storage": "native"})
             ),
         ],
     );
@@ -1974,9 +1974,98 @@ async fn ontology_sql_preserves_graph_identity_and_seeds_type_definitions() {
         .unwrap_err();
     assert_eq!(
         error.as_database_error().unwrap().code().as_deref(),
-        Some("23514")
+        Some("GPRVL")
     );
     tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
+async fn ontology_validation_checks_final_rows_and_late_required_fields() {
+    if migrations::Source::from_env().unwrap() != migrations::Source::Baseline {
+        return;
+    }
+    let db = db().await;
+    let admin = owner().await;
+    let validation_error = |error: sqlx::Error, reason: &str| {
+        let error = error.as_database_error().unwrap();
+        assert_eq!(error.code().as_deref(), Some("GPRVL"));
+        assert_eq!(error.message(), reason);
+    };
+    sqlx::raw_sql(
+        "insert into graph.node_kind (kind) values ('ontology_validation_fixture'); \
+         insert into graph.node_write_policy (kind) values ('ontology_validation_fixture'); \
+         insert into graph.node (kind, key) values ('ontology_validation_fixture', 'existing');",
+    )
+    .execute(&admin)
+    .await
+    .unwrap();
+    let error = sqlx::query("insert into graph.node_write_policy (kind) values ('ticket')")
+        .execute(&admin)
+        .await
+        .unwrap_err();
+    validation_error(
+        error,
+        "kind: built-in node types cannot be enabled for generic writes",
+    );
+
+    let required = "insert into graph.property_definition (node_kind, key, descriptor) values \
+        ('ontology_validation_fixture', 'rank', '{\"type\":\"integer\",\"required\":true}')";
+    validation_error(
+        sqlx::query(required).execute(&admin).await.unwrap_err(),
+        "rank: required property is missing or null",
+    );
+    let mut definition = admin.begin().await.unwrap();
+    sqlx::query(required)
+        .execute(&mut *definition)
+        .await
+        .unwrap();
+    sqlx::query(
+        "update graph.node set properties = '{\"rank\":2147483647}' \
+         where kind = 'ontology_validation_fixture' and key = 'existing'",
+    )
+    .execute(&mut *definition)
+    .await
+    .unwrap();
+    definition.commit().await.unwrap();
+
+    let write = "insert into graph.node (kind, key, properties) values \
+        ('ontology_validation_fixture', $1, $2::jsonb)";
+    for (properties, reason) in [
+        ("{}", "rank: required property is missing or null"),
+        (
+            "{\"rank\":null}",
+            "rank: required property is missing or null",
+        ),
+        ("{\"rank\":2147483648}", "rank: expected integer"),
+        ("{\"rank\":1.5}", "rank: expected integer"),
+        ("{\"rank\":\"invalid-fixture\"}", "rank: expected integer"),
+    ] {
+        let mut tx = db.begin().await.unwrap();
+        sqlx::query(write)
+            .bind("invalid")
+            .bind(properties)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        validation_error(tx.commit().await.unwrap_err(), reason);
+    }
+
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query(write)
+        .bind("deferred")
+        .bind("{}")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "update graph.node set properties = '{\"rank\":4}' \
+         where kind = 'ontology_validation_fixture' and key = 'deferred'",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
 }
 
 /// The instance row (step 2.3) on a separate database: the service does not start without the row, seeding twice gives the same row,

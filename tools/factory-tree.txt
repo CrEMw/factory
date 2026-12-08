@@ -239,6 +239,9 @@ services/hub/baseline/1005_meetings.sql
 services/hub/baseline/1006_meeting_series_bindings.sql
 services/hub/baseline/1007_graph_ontology.sql
 services/hub/baseline/1008_graph_events.sql
+services/hub/baseline/1009_ontology_validation.sql
+services/hub/baseline/1010_graph_circles.sql
+services/hub/baseline/1011_graph_scope_projection.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/pg-schema.sql
@@ -267,11 +270,13 @@ services/hub/src/ccpm/next.rs
 services/hub/src/ccpm/schedule.rs
 services/hub/src/ccpm/tests.rs
 services/hub/src/ccpm/wsjf.rs
+services/hub/src/circles_pg_tests.rs
 services/hub/src/config.rs
 services/hub/src/delivery_graph.rs
 services/hub/src/documents.rs
 services/hub/src/graph.rs
 services/hub/src/graph_events.rs
+services/hub/src/graph_records.rs
 services/hub/src/graph_view.rs
 services/hub/src/logins.rs
 services/hub/src/mailbox.rs

@@ -56,6 +56,39 @@ kind nodeId } }`. Keep the cursor of the last event applied and use it to resume
 for one event. An SSE request can keep receiving events. Events carry visible graph identities so clients can refetch
 current data. Hidden objects and their edges stay out of the stream.
 
+#### Extending the ontology
+
+The installation owner registers node labels in `graph.node_kind` and directed edge shapes in `graph.rel_shape` for
+the installation account. Declare properties in `graph.property_definition` for a node label or an edge shape. For
+example, `{"type":"integer","required":true}` declares a required integer property. The catalog supports `string`,
+`integer`, `number`, `boolean`, `datetime`, `array`, `object`, and `json`. Hub builds each GraphQL schema from this
+catalog. PostgreSQL enforces declared types and rejects missing or null required properties. Add a required property
+to a populated type in the same transaction as its backfill.
+
+To enable generic writes for a custom node label, the installation owner adds its `(account, kind)` to
+`graph.node_write_policy`. Call `createNode(input: { label, name, properties })` and
+`updateNode(id: ..., input: { name, properties })` through GraphQL. Both return a typed `Node`. `updateNode`
+merges supplied property keys and keeps values that were omitted. Built-in labels retain their domain operations.
+Use the optional `properties` object on `createTicket` and `updateTicket` for additional ticket properties.
+
+#### Circles in one home
+
+Provision circles while Hub is stopped, then start a build that supports circle access. The installation owner sets one home in
+`graph.circle`, parent links in `graph.circle_parent`, and membership in `graph.circle_member` using verified Hub
+identities (`user:<id>`). Membership grants access to ancestor circles. Reading a fact requires membership in every
+circle on its label. Writing also requires a direct write grant in its writer circle. Without a home, the installation
+uses the original graph behavior.
+
+The scoped API supports the same MCP tools and exposes available circles through `ontology { circles }`. Specify
+`circleLabels` and `writerCircle` when creating a custom node. Links derive their labels from the endpoints and shape.
+Required properties apply to records whose labels cover the definition's label. Scoped GraphQL output fields are
+nullable so a query can return records from several circles at once. The database enforces required values at commit.
+
+In circle mode, the graph routes serve scoped data and the other Hub API routes return 403. Only humans can write.
+MCP readers need an explicit `agent_read` grant. This mode uses owner-provisioned membership within one home.
+Relations with account-wide cycle or cardinality rules are read-only through the scoped API.
+In circle mode Hub skips legacy startup imports, planning and tracker sync.
+
 ### Scheduled meeting import
 
 Enable `meetingSync` to run a federated workload on its declared schedule. Set `image` to a signed `factory-tools`
