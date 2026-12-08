@@ -4,6 +4,7 @@ mod callers;
 #[allow(dead_code)]
 mod ccpm;
 mod config;
+mod delivery_graph;
 mod documents;
 mod graph;
 mod graph_view;
@@ -558,6 +559,7 @@ fn app(db: PgPool, callers: callers::Callers) -> Router {
                 .merge(put(meetings::put).layer(DefaultBodyLimit::max(meetings::BODY_LIMIT))),
         )
         .route("/api/graph", get(graph_view::get_graph))
+        .route("/api/delivery-graph", get(delivery_graph::get))
         .route("/api/edges", post(graph::create_edge))
         .route("/api/edges/{id}/confirm", post(graph::confirm_edge))
         .route("/api/edges/{id}/close", post(graph::close_edge))
@@ -676,6 +678,9 @@ async fn run() -> anyhow::Result<()> {
     graph_view::seed(&db, &seeds.links)
         .await
         .context("seed links")?;
+    delivery_graph::seed(&db, seeds.delivery.as_deref())
+        .await
+        .context("seed delivery graph")?;
     // Initial plan scopes: after links, so that children are already linked; does not create the database.
     plan_seed::seed(&db, seeds.scopes.as_deref())
         .await

@@ -1,5 +1,5 @@
 //! Hub seeds from a directory (step 2.6 of the factory plan): `people.toml`, `components.toml`, `scopes.toml`,
-//! `repositories.toml`, `tracker.toml` (src/tracker.rs), `tickets/*.jsonl` and `links/*.jsonl` (by file name) are read at startup from `HUB_SEED_DIR` instead of being embedded in the binary.
+//! `repositories.toml`, `tracker.toml`, `delivery.json`, `tickets/*.jsonl` and `links/*.jsonl` (by file name) are read at startup from `HUB_SEED_DIR` instead of being embedded in the binary.
 //! That way an installation carries its data next to the image, not inside it.
 //!
 //! No directory (the variable is unset or the path does not exist) or not a single seed file in it: with `HUB_SEED_REQUIRED=true`
@@ -24,6 +24,7 @@ pub struct Seeds {
     pub repositories: Option<String>,
     /// `tracker.toml`: the tracker sync is on only with this file.
     pub tracker: Option<String>,
+    pub delivery: Option<String>,
     /// `tickets/*.jsonl`: file name and text, in ascending name order.
     pub tickets: Vec<(String, String)>,
     /// `links/*.jsonl`: file name and text, in ascending name order.
@@ -76,6 +77,7 @@ impl Seeds {
             scopes: file("scopes.toml")?,
             repositories: file("repositories.toml")?,
             tracker: file("tracker.toml")?,
+            delivery: file("delivery.json")?,
             tickets: jsonl(&dir.join("tickets"))?,
             links: jsonl(&dir.join("links"))?,
         })
@@ -89,6 +91,7 @@ impl Seeds {
             ("scopes.toml", &self.scopes),
             ("repositories.toml", &self.repositories),
             ("tracker.toml", &self.tracker),
+            ("delivery.json", &self.delivery),
         ]
         .into_iter()
         .filter(|(_, t)| t.is_some())
@@ -196,6 +199,7 @@ mod tests {
     fn reads_files_and_links_by_name() {
         let tmp = Tmp::new("read");
         std::fs::write(tmp.0.join("people.toml"), "[[person]]\n").unwrap();
+        std::fs::write(tmp.0.join("delivery.json"), "{}").unwrap();
         std::fs::create_dir(tmp.0.join("links")).unwrap();
         std::fs::write(tmp.0.join("links/b.jsonl"), "b").unwrap();
         std::fs::write(tmp.0.join("links/a.jsonl"), "a").unwrap();
@@ -205,6 +209,7 @@ mod tests {
         let s = Seeds::load(Some(&tmp.0), true).unwrap();
         assert_eq!(s.people.as_deref(), Some("[[person]]\n"));
         assert_eq!(s.components, None);
+        assert_eq!(s.delivery.as_deref(), Some("{}"));
         assert_eq!(
             s.links,
             [
@@ -217,6 +222,7 @@ mod tests {
             s.files(),
             [
                 "people.toml",
+                "delivery.json",
                 "tickets/t.jsonl",
                 "links/a.jsonl",
                 "links/b.jsonl"
@@ -240,7 +246,9 @@ mod tests {
             let n = s
                 .files()
                 .iter()
-                .filter(|f| !f.starts_with("tickets/") && *f != "tracker.toml")
+                .filter(|f| {
+                    !f.starts_with("tickets/") && *f != "tracker.toml" && *f != "delivery.json"
+                })
                 .count();
             assert_eq!(n, 5, "{}: {:?}", dir.display(), s.files());
         }

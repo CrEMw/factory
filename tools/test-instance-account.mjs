@@ -92,7 +92,8 @@ await test('a fresh base with account demo writes demo rows in every table and p
   }
   // A repeated seeding copies nothing a second time.
   await sql(`SELECT public.seed_instance('demo', 'UTC', 20, NULL, ARRAY['docs/superpowers'])`);
-  assert.equal((await one(`SELECT count(*)::int AS n FROM graph.node_kind WHERE account = 'demo'`)).n, hasMeetings ? 7 : 6);
+  const kinds = (account) => sql(`SELECT kind FROM graph.node_kind WHERE account = $1 ORDER BY kind`, [account]);
+  assert.deepEqual(await kinds('demo'), await kinds('template'));
 
   await as('seed:test', 'seed');
   await sql(`INSERT INTO tickets(project, code, summary, tags) VALUES

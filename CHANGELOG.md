@@ -6,6 +6,21 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-08
+
+### Added
+
+- An opt-in meeting sync job imports declared recurring Teams meetings, versioned transcripts, timestamped ticket evidence,
+  typed properties and embeddings. The Hub web interface and MCP expose meeting evidence to the series' authorized readers.
+
+## [0.5.0] - 2026-12-08
+
+### Added
+
+- The MCP `get_graph` delivery view lists repositories, pull requests, Jira issues and Replit tasks. Migration
+  `1004_delivery_graph.sql` adds the node and relationship types. The optional `delivery.json` installation seed
+  imports verified references and owns their relationships.
+
 ## [0.4.0] - 2026-12-04
 
 ### Added

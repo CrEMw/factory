@@ -174,11 +174,23 @@ export function filterRollingOut(want: Record<string, unknown>, res: ToolResult)
 // userId: sub from the OAuth token (Better Auth user); needed by the mailbox tool and as the write actor.
 // Every MCP call writes as agent, including a personal claude.ai client: only a human can confirm links, with
 // the page form (spec "Actor and trust").
-/**
- * MCP get_graph: /api/graph with a slimmed response, no ticket summaries, only keys, kinds, rel and statuses
- * (spec "API and MCP"). depth 1..10, as in hub; with root hub ignores project.
- */
-export async function getGraph({ project, root, depth }: { project?: string; root?: string; depth?: number }): Promise<ToolResult> {
+const graphInput = z.object({
+  project: project.optional(),
+  view: z.enum(['tickets', 'delivery']).optional(),
+  root: code.optional(),
+  depth: z.number().int().min(1).max(10).optional(),
+  repo: docRepo.optional(),
+  offset: z.number().int().min(0).optional(),
+  limit: z.number().int().min(1).max(100).optional()
+});
+
+/** Ticket dependencies or the paged graph of repository and implementation references. */
+export async function getGraph({ project, view, root, depth, repo, offset, limit }: z.infer<typeof graphInput>): Promise<ToolResult> {
+  if (view === 'delivery') {
+    if (root !== undefined || depth !== undefined) return fail('root and depth are only for the tickets view');
+    return call('GET', `/api/delivery-graph${qs({ project, repo, offset, limit })}`);
+  }
+  if (repo !== undefined || offset !== undefined || limit !== undefined) return fail('repo, offset and limit require the delivery view');
   if (!project && !root) return fail('project or root is required');
   const res = await call('GET', `/api/graph${qs({ project, root: root?.toLowerCase(), depth })}`);
   if (res.isError) return res;
@@ -404,9 +416,10 @@ export function hubMcpServer(userId?: string, repos: string[] = knownDocRepos(),
     'get_graph',
     {
       description:
-        'Graph of blocks and part_of links: { layers, truncated, nodes: [{ code, project, status, priority, layer, order }], edges: [{ src, dst, rel, state }] }. ' +
-        'project: project tickets with links and their one-step neighbours; root: the ticket neighbourhood within depth steps (1..10, default 3), project is ignored with root. Layer 0 is done first.',
-      inputSchema: z.object({ project: project.optional(), root: code.optional(), depth: z.number().int().min(1).max(10).optional() })
+        'Tickets view (default): blocks and part_of by project or root ticket, with depth 1..10 (default 3); a root ignores project. ' +
+        'Delivery view: repositories, pull requests, Jira issues and Replit tasks. Filter by project or repo (owner/name), and page pull requests with offset and limit. ' +
+        'Delivery returns { total, offset, limit, nodes: [{ kind, key }], edges: [{ src, src_kind, dst, dst_kind, rel }] }.',
+      inputSchema: graphInput
     },
     getGraph
   );
