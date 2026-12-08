@@ -72,6 +72,16 @@ spec:
             - name: callers
               mountPath: /var/run/secrets/hub-callers
               readOnly: true
+{{- if .Values.secrets.remoteKeys.jiraOAuthCredentials }}
+            - name: jira-oauth
+              mountPath: /var/run/secrets/hub-jira-oauth
+              readOnly: true
+{{- end }}
+{{- if .Values.secrets.remoteKeys.jiraPatCredentials }}
+            - name: jira-pat
+              mountPath: /var/run/secrets/hub-jira-pat
+              readOnly: true
+{{- end }}
 {{- if .Values.hub.seed.files }}
             - name: seed
               mountPath: /var/run/hub-seed
@@ -115,6 +125,22 @@ spec:
                     - key: secret
                       path: hub-web
 {{- with include "hub.caller-sources" . | trim }}{{ nindent 14 . }}{{ end }}
+{{- if .Values.secrets.remoteKeys.jiraOAuthCredentials }}
+        - name: jira-oauth
+          secret:
+            secretName: hub-jira-oauth
+            items:
+              - key: credentials.json
+                path: credentials.json
+{{- end }}
+{{- if .Values.secrets.remoteKeys.jiraPatCredentials }}
+        - name: jira-pat
+          secret:
+            secretName: hub-jira-pat
+            items:
+              - key: credentials.json
+                path: credentials.json
+{{- end }}
 {{- if .Values.hub.seed.files }}
         # Installation seeds (ConfigMap hub-seed from values hub.seed.files).
         - name: seed

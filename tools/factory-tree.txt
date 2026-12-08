@@ -52,6 +52,8 @@ deploy/chart/templates/hub/db-migrate.yaml
 deploy/chart/templates/hub/db-podmonitor.tpl
 deploy/chart/templates/hub/db.yaml
 deploy/chart/templates/hub/deployment.yaml
+deploy/chart/templates/hub/jira-oauth.tpl
+deploy/chart/templates/hub/jira-pat.tpl
 deploy/chart/templates/hub/meeting-sync.tpl
 deploy/chart/templates/hub/seed.yaml
 deploy/chart/templates/hub/service.yaml
@@ -78,6 +80,8 @@ deploy/overlay/templates/hub/db-migrate.yaml
 deploy/overlay/templates/hub/db-podmonitor.tpl
 deploy/overlay/templates/hub/db.yaml
 deploy/overlay/templates/hub/deployment.yaml
+deploy/overlay/templates/hub/jira-oauth.tpl
+deploy/overlay/templates/hub/jira-pat.tpl
 deploy/overlay/templates/hub/meeting-sync.tpl
 deploy/overlay/templates/hub/seed.yaml
 deploy/overlay/values.yaml
@@ -227,6 +231,9 @@ services/hub/baseline/1002_import_tickets.sql
 services/hub/baseline/1003_tracker_sync.sql
 services/hub/baseline/1004_delivery_graph.sql
 services/hub/baseline/1005_meetings.sql
+services/hub/baseline/1006_tracker_jira_identity.sql
+services/hub/baseline/1007_tracker_jira_graph.sql
+services/hub/baseline/1008_tracker_jira_pat.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/pg-schema.sql
@@ -274,6 +281,12 @@ services/hub/src/seed.rs
 services/hub/src/telemetry.rs
 services/hub/src/ticket_seed.rs
 services/hub/src/tracker.rs
+services/hub/src/tracker_graph.rs
+services/hub/src/tracker_oauth.rs
+services/hub/src/tracker_pat.rs
+services/hub/src/tracker_pat_outbox.rs
+services/hub/src/tracker_pat_pg_tests.rs
+services/hub/src/tracker_pat_writes.rs
 services/hub/src/tx.rs
 services/rust-toolchain.toml
 tools/Dockerfile

@@ -181,25 +181,30 @@ const graphInput = z.object({
   depth: z.number().int().min(1).max(10).optional(),
   repo: docRepo.optional(),
   offset: z.number().int().min(0).optional(),
-  limit: z.number().int().min(1).max(100).optional()
+  limit: z.number().int().min(1).max(100).optional(),
+  include_jira: z.boolean().optional()
 });
 
 /** Ticket dependencies or the paged graph of repository and implementation references. */
-export async function getGraph({ project, view, root, depth, repo, offset, limit }: z.infer<typeof graphInput>): Promise<ToolResult> {
+export async function getGraph({ project, view, root, depth, repo, offset, limit, include_jira }: z.infer<typeof graphInput>): Promise<ToolResult> {
   if (view === 'delivery') {
     if (root !== undefined || depth !== undefined) return fail('root and depth are only for the tickets view');
+    if (include_jira !== undefined) return fail('include_jira is only for the tickets view');
     return call('GET', `/api/delivery-graph${qs({ project, repo, offset, limit })}`);
   }
   if (repo !== undefined || offset !== undefined || limit !== undefined) return fail('repo, offset and limit require the delivery view');
   if (!project && !root) return fail('project or root is required');
-  const res = await call('GET', `/api/graph${qs({ project, root: root?.toLowerCase(), depth })}`);
+  if (include_jira && root) return fail('include_jira requires a project without a root');
+  const res = await call('GET', `/api/graph${qs({ project, root: root?.toLowerCase(), depth, include_jira })}`);
   if (res.isError) return res;
-  const g = JSON.parse(res.content[0].text) as { layers: number; truncated: boolean; nodes: Record<string, unknown>[]; edges: Record<string, unknown>[] };
+  const g = JSON.parse(res.content[0].text) as { layers: number; truncated: boolean; nodes: Record<string, unknown>[]; edges: Record<string, unknown>[]; jira?: unknown[] };
+  if (include_jira && g.jira === undefined) return fail(ROLLING_OUT);
   const slim = {
     layers: g.layers,
     truncated: g.truncated,
     nodes: g.nodes.map(({ code, project, status, priority, layer, order }) => ({ code, project, status, priority, layer, order })),
-    edges: g.edges.map(({ src, dst, rel, state }) => ({ src, dst, rel, state }))
+    edges: g.edges.map(({ src, dst, rel, state }) => ({ src, dst, rel, state })),
+    ...(include_jira ? { jira: g.jira } : {})
   };
   return { content: [{ type: 'text', text: JSON.stringify(slim) }] };
 }
@@ -417,6 +422,7 @@ export function hubMcpServer(userId?: string, repos: string[] = knownDocRepos(),
     {
       description:
         'Tickets view (default): blocks and part_of by project or root ticket, with depth 1..10 (default 3); a root ignores project. ' +
+        'Use a project and include_jira=true to include its Jira issue links and parents. ' +
         'Delivery view: repositories, pull requests, Jira issues and Replit tasks. Filter by project or repo (owner/name), and page pull requests with offset and limit. ' +
         'Delivery returns { total, offset, limit, nodes: [{ kind, key }], edges: [{ src, src_kind, dst, dst_kind, rel }] }.',
       inputSchema: graphInput

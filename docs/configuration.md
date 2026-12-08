@@ -65,8 +65,10 @@ answer 404, so other installs are unaffected. Code: `services/hub/src/tracker.rs
 
 ```toml
 kind = "jira"
-# dry_run: read Jira and log every write instead of doing it (also the writes to the hub). live: write.
+# dry_run inspects Jira and Hub without sending updates. live enables updates.
 mode = "dry_run"
+# Read the entire Jira project and its links on scheduled ticks. The default keeps the incremental tracker.
+full_reconciliation = true
 # The Jira Cloud site id: the API base https://api.atlassian.com/ex/jira/<cloud_id> and the site of the invocation token.
 cloud_id = "00000000-0000-4000-8000-000000000001"
 # The Forge app id: the audience of the invocation token.
@@ -95,21 +97,22 @@ duplicates = "Duplicate"
 **Hub to Jira.** Every journal row of a ticket (field edits, creation, links as `edge:<rel>`) marks it in `sync.dirty`,
 except rows of the seed and of the sync itself (`service:tracker`, `service:jira`), the loop guard; marks coalesce per
 ticket. Every 2 s up to 20 due tickets of the mapped projects are pushed: summary and status when the marks name them,
-mapped links when a link changed (a Jira link is removed only where the hub had that edge and closed it; Jira links
-are not pulled, so any other link is left alone), the label `hub-ref-<account>-<code>`, the label `hub-cancelled`
+mapped links when a link changed (only previously closed Hub edges are candidates for removal in Jira),
+the label `hub-ref-<account>-<code>`, the label `hub-cancelled`
 with status cancelled, and the issue property `factory-hub` = `{install, hub_code, change_id, actor, actor_kind, owner,
 claim}` from the last journal row. A ticket without `legacy_id` gets an issue: an issue with its hub-ref label is
 adopted first, else one is created (summary, body as description, labels); the key is written to `legacy_id` as
-`service:tracker`. At start every ticket of a mapped project is marked once, so issues a seed brought in get their
-label and property; a project the worker never handled before first forgets the fields its marks collected, so the
-first push does not write old hub values over newer Jira ones. Failures back off from 5 s to 10 min, a 429 waits for
+`service:tracker`. At start the incremental tracker marks every ticket in a mapped project once to add its label
+and property. Full reconciliation queues unlinked Hub tickets and pairs already-linked tickets during the scan.
+For a project the worker has never handled, it clears the old pending field names before pushing. Failures back off from 5 s to 10 min, a 429 waits for
 `Retry-After`; the row keeps `last_error`. A push Jira will never take (a 400, no transition to the target status, an
 issue gone or hidden from the app) closes the row with `last_error` starting `rejected:` and counts in the metric
 `hub.tracker.push.rejected`. After a push the worker reads the issue once more, which picks up a Jira edit skipped while
 the push was pending. Rows of unmapped projects stay pending and are never read. The tracker needs the baseline
 migrations (`sync.dirty`, 1003): hub refuses to start with `tracker.toml` on `HUB_MIGRATIONS=chain`. The caller names
 `tracker` and `jira` are reserved: their writes would carry the sync's own actor kinds.
-A dry run leaves its rows pending and looks again every hour; `mode = "live"` takes them at once.
+An incremental dry run leaves its rows pending and looks again every hour. Full reconciliation in dry-run mode
+skips the outbox. Starting in `mode = "live"` processes outstanding rows for the mapped projects.
 
 **Jira to hub.** A Forge app built with Forge Remote calls hub-web `POST /api/jira/forge/events` (issue created,
 updated, deleted) and `POST /api/jira/forge/tick` (scheduled); hub-web passes the body and the two Forge headers to hub
@@ -125,12 +128,86 @@ carries a hub-ref label of this install (the hub's own issue, adopted by the nex
 does not know is ignored; a deletion event cancels its ticket (a 404 alone does not: Jira answers it for an issue the
 app cannot see, too). A tick re-reads the issues
 of the mapped projects updated since the newest `imported_updated_at` minus 10 minutes, which covers lost events.
-Links made in Jira are not pulled.
+The incremental tracker does not read links made in Jira.
+
+With `full_reconciliation = true`, each scheduled tick enumerates all visible issues of each mapped Jira project.
+The worker imports historical issues and keeps the Jira issue ID alongside the current key. The first scan pairs
+seeded tickets by key. If Jira resolves an old seeded key to a current issue in the same project snapshot, the
+worker adopts the old ticket. Later scans find the same Hub ticket by its Jira ID after a key change. Issue edits
+use the same outbox and conflict rules as the incremental tracker. Missing issues require a verified deletion event
+before their Hub tickets are cancelled.
+
+The published Jira snapshot preserves typed issue links, their direction, link and endpoint IDs, cross-project
+references, and `parent` relationships, including dependency cycles. Its last complete version is available on the
+Graph page and in the `jira` field of `GET /api/graph?project=<hub-project>&include_jira=true` and MCP `get_graph`
+with `include_jira: true`. It is independent of the scheduling graph. The existing `[links]` setting still controls
+which Hub scheduling links the tracker pushes to Jira. A failed or partial Jira scan does not replace the previous
+source snapshot. `dry_run` leaves the ticket and Jira snapshot data untouched.
 
 An install with a tracker must not also seed that tracker's project with `tickets/*.jsonl`: the seed owns the fields
 of its rows and would set the synced values back on every start.
 
-The hub pod needs egress to `api.atlassian.com` and `forge.cdn.prod.atlassian-dev.net` on 443, and the entrance must let
+### Jira service account polling
+
+To run without Forge, remove `app_id` from `tracker.toml` and add a table at the end of the file.
+
+```toml
+[polling]
+credentials_file = "/var/run/secrets/hub-jira-oauth/credentials.json"
+interval_seconds = 300
+```
+
+Keep `full_reconciliation = true` for a complete graph. The worker starts its first scan immediately, then runs
+every `interval_seconds`. Outbound writes wait for the first successful scan. An absent issue stays in the Hub
+because a search cannot distinguish Jira deletion from a permissions change. Links and parents are refreshed
+from each complete snapshot.
+
+Provision an [Atlassian Cloud OAuth credential for a service account](https://support.atlassian.com/user-management/docs/create-oauth-2-0-credential-for-service-accounts/)
+and grant the account access to the mapped Jira project. `read:jira-work` is sufficient in `dry_run`. Live mode
+also uses `write:jira-work` and the project's issue creation, editing, transition and linking permissions. Store a
+JSON object with `client_id` and `client_secret` in the secret store. Set `secrets.remoteKeys.jiraOAuthCredentials`
+to that key. The chart mounts the file on the hub worker, which refreshes the access token itself and rereads the
+file at refresh. The hub pod needs HTTPS egress to `auth.atlassian.com` and `api.atlassian.com`. The Forge handlers
+return 404 in polling mode.
+
+### Personal Jira API tokens
+
+For polling with Jira Cloud scoped API tokens, use `full_reconciliation = true` and this table in `tracker.toml`.
+The first successful scan pairs existing tickets and saves the Jira graph in live mode.
+
+```toml
+[polling]
+auth = "pat"
+credentials_file = "/var/run/secrets/hub-jira-pat/credentials.json"
+interval_seconds = 300
+personal_writes = false
+```
+
+Store the JSON below in the secret store and set `secrets.remoteKeys.jiraPatCredentials` to its key. The `users`
+object can be omitted for polling only. `poll` uses `read:jira-work` with visibility of all issues in scope,
+including any linked issues in other projects. Personal write tokens use `read:jira-work` and `write:jira-work`
+and the Jira user's issue permissions. Create and rotate them through the
+[Atlassian account token page](https://support.atlassian.com/atlassian-account/docs/manage-api-tokens-for-your-atlassian-account/).
+
+```json
+{
+  "poll": {"email": "reader@example.com", "token": "REPLACE_WITH_READ_TOKEN"},
+  "users": {
+    "user:example-hub-sub": {"email": "writer@example.com", "token": "REPLACE_WITH_USER_TOKEN"}
+  }
+}
+```
+
+`personal_writes = true` enables the personal outbox in live mode. It requires `HUB_CALLERS_REQUIRED` and an
+authenticated `hub-web` caller. User keys are exact `user:<sub>` actors from the Hub journal. The tracker rereads
+the secret each round, selects the author's credential and retains failed or uncredentialed operations for retry.
+This mode sends new ticket creation, titles, mapped statuses and confirmed mapped links. Edits queued before
+activation have no personal delivery record. Pending operations are ordered within a ticket. PAT mode uses only
+HTTPS egress to `api.atlassian.com`.
+
+### Forge Remote
+
+With `app_id`, the hub pod needs egress to `api.atlassian.com` and `forge.cdn.prod.atlassian-dev.net` on 443, and the entrance must let
 `/api/jira/forge/*` through without a person. A Forge manifest for such an app (check the keys against the Forge
 manifest reference of the Forge CLI you deploy with):
 
@@ -257,6 +334,8 @@ The chart reads secrets through External Secrets Operator.
 | `secrets.remoteKeys.cloudflaredToken` | `hub-cloudflared-token` | Run token of the Cloudflare tunnel. |
 | `secrets.remoteKeys.mailboxPathToken` | `null` | Mailbox path tokens (comma separated). `null`: no ExternalSecret, the mailbox answers 404. |
 | `secrets.remoteKeys.oidcClientSecret` | `null` | Client secret of the OIDC entrance, mounted as the file `AUTH_OIDC_CLIENT_SECRET_FILE` (ExternalSecret `hub-web-oidc`). `null`: none. |
+| `secrets.remoteKeys.jiraOAuthCredentials` | `null` | Jira service account credential JSON for tracker polling, mounted on hub at `/var/run/secrets/hub-jira-oauth/credentials.json`. |
+| `secrets.remoteKeys.jiraPatCredentials` | `null` | Scoped Jira API token JSON for polling and personal writes, mounted on hub at `/var/run/secrets/hub-jira-pat/credentials.json`. |
 | `secrets.remoteKeys.callers` | `{hub-web: hub-caller-hub-web}` | Secret store key per hub caller. `hub-web` is required; every name in `hub.callers` needs an entry. |
 
 Changing a key makes ESO lose the secret.

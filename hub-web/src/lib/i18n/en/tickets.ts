@@ -180,6 +180,7 @@ export default {
 
   // Graph (routes/graph)
   'tickets.graph.title': 'Graph',
+  'tickets.graph.jira': 'Jira relationships',
   'tickets.graph.intro': 'Links "blocks" and "part of": what is done earlier is on the left. Click a ticket to open it.',
   'tickets.graph.allProjects': 'all (needs a ticket)',
   'tickets.graph.rootPlaceholder': 'code, e.g. a1',
