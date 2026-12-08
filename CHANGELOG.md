@@ -6,6 +6,13 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-08
+
+### Fixed
+
+- Committed graph changes reach subscriptions while earlier transactions are still open. Existing cursors resume
+  with their original history cutoff.
+
 ## [0.10.0] - 2026-12-08
 
 ### Added
