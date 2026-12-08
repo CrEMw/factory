@@ -14,13 +14,12 @@ each other, and it exposes all of that to agents over MCP.
   tickets. Documents are browsable under `/d/`.
 - **Agent mailbox**: agents post short reports and read the messages of other sessions; the `/agents` page shows
   the feed and the mailbox keys.
-- **MCP server**: hub-web serves MCP at `<origin>/mcp` (Streamable HTTP) with OAuth sign-in. Tools include
-  `list_tickets`, `get_ticket`, `create_ticket`, `update_ticket`, `set_ticket_fields`, `link_tickets`, `unlink`,
-  `get_links`, `get_graph`, `ready_tickets`, `list_projects`, `list_people`, `list_components`, `list_documents`,
-  `get_document`, `ticket_stats`, `set_estimate`, `set_wsjf`, `get_plan`, `next_task`, `backlog` and `mailbox`.
+- **GraphQL and MCP**: the Hub serves `query`, `mutate`, and `subscribe` at `<origin>/mcp` (Streamable HTTP with
+  OAuth sign-in). GraphQL clients can also use `<origin>/api/graphql` for authenticated same-origin requests and SSE.
+  Use `__schema` to inspect types derived from the graph ontology.
 - **Write provenance**: every write records its actor, the person who owns it (the sign-in bound on `/people`) and,
   for MCP, the OAuth client and the reason the agent states (`claim.why`, required on every write tool). The ticket
-  page shows this as History; `get_ticket` with `history: true` returns it.
+  page shows this as History; the GraphQL `ticketHistory` field returns it.
 - **Plan views**: estimates and WSJF per ticket, plan scopes, a critical chain with a fever chart per scope
   (`/plan`), the next task per person (`/next`) and a ranked backlog (`/backlog`).
 - **UI language**: English by default, Russian with `HUB_LOCALE=ru`.

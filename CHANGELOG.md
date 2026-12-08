@@ -6,6 +6,19 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-08
+
+### Added
+
+- The Hub generates a GraphQL schema from its graph ontology and serves queries, mutations and subscriptions. Graph
+  subscriptions replay authorized changes using opaque cursors. The web endpoint also supports GraphQL over SSE.
+- Graph nodes and directed edges have JSON properties. Meeting and transcript nodes and relationships retain the reader
+  scope of their series.
+
+### Changed
+
+- The MCP server exposes `query`, `mutate`, and `subscribe` for GraphQL operations. Agent mutations retain write provenance.
+
 ## [0.7.0] - 2026-12-08
 
 ### Added
