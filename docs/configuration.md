@@ -39,6 +39,14 @@ against that row at startup.
 | `HUB_SEED_REQUIRED` | `false` | `hub` | `true` or `1`: fail the start when the seed directory is missing or empty. |
 | `HUB_DEFAULT_DOCS_REPO` | unset | `hub` | `owner/name` used by `GET /api/documents/<path>` without `?repo=`. Unset: such a request answers 400 `repo_required`. A bad shape fails the start. |
 
+### Property graph and ontology
+
+The MCP `get_graph` tool exposes the installed ontology with `view: "ontology"` and records with
+`view: "entities"`. The ontology lists node labels, directed edge shapes and declared property descriptors from the
+database. Entity reads accept `kind` (`node` or `edge`), a `label`, `offset`, and `limit`. Records use `id`, `name`, `label`
+and a JSON `properties` object. Edges also have `from` and `to` node IDs. The server applies meeting-series access to
+both endpoints before it counts or pages results. Use the existing meeting evidence tool to read transcript content.
+
 ### Scheduled meeting import
 
 Enable `meetingSync` to run a federated workload on its declared schedule. Set `image` to a signed `factory-tools`
@@ -52,6 +60,9 @@ Register a series through the dedicated caller with `PUT /api/meeting-series/:ke
 signed-in account IDs) and `binding` (`organizer_id`, `online_meeting_id`, `calendar_series_id` and optional
 `calendar_user_id`). The workload identity needs access to the selected calendar, its Teams transcripts and the
 embedding deployment. Teams recording remains configured in Teams.
+
+Series registration accepts optional graph `properties` as a JSON object. Omitting them preserves the existing
+properties. The imported analysis is stored separately so a sync cannot overwrite the series registration.
 
 Series readers control access to occurrences, transcripts and ticket links in the browser and MCP. An empty reader list
 revokes access and excludes the series from subsequent import runs. The Hub rejects imports from an earlier series

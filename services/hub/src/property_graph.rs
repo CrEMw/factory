@@ -1,0 +1,148 @@
+//! Account-scoped property graph. Imported meeting evidence keeps the reader scope of its series.
+
+use anyhow::Context;
+use axum::{
+    Extension, Json,
+    extract::{Query, State},
+    http::StatusCode,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tracing::Instrument;
+
+use crate::{AppError, bad, callers::Caller, graph, meetings, telemetry, tx::Actor};
+
+pub(crate) const PATH: &str = "/api/property-graph";
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Kind {
+    #[default]
+    Node,
+    Edge,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Filter {
+    #[serde(default)]
+    kind: Kind,
+    label: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+// Match the existing series reader by its immutable sign-in ID. Keep the same scope on both ends of each edge.
+const VISIBLE: &str = "with visible as materialized (
+    select n.* from graph.node n
+    where n.account = public.instance_account() and n.retired_at is null and case n.kind
+        when 'meeting_series' then exists (
+            select 1 from graph.meeting_series s where s.node_id = n.id and $1::text = any(s.readers)
+        )
+        when 'meeting' then exists (
+            select 1 from graph.meeting_occurrence o join graph.meeting_series s using (account, series)
+            where o.node_id = n.id and $1::text = any(s.readers)
+        )
+        when 'transcript' then exists (
+            select 1 from graph.meeting_capture c join graph.meeting_series s using (account, series)
+            where c.node_id = n.id and $1::text = any(s.readers)
+        )
+        else true end
+)";
+
+const NODES: &str = "
+, filtered as (select * from visible where $2::text is null or kind = $2)
+, page as (select * from filtered order by id limit $3 offset $4)
+select (select count(*) from filtered), coalesce(jsonb_agg(jsonb_build_object(
+    'id', n.id::text, 'label', n.kind,
+    'name', coalesce(n.name, t.summary, s.title, o.title, d.title, c.title, p.name, tr.source, n.key),
+    'properties', n.properties || (case
+        when t.seq is not null then jsonb_build_object('code', t.code, 'summary', t.summary, 'legacy_id', t.legacy_id,
+            'project', t.project, 'status', t.status, 'priority', t.priority, 'tags', t.tags)
+        when o.node_id is not null then coalesce((select jsonb_object_agg(value->>'key', value->'value')
+            from jsonb_array_elements(o.properties)), '{}'::jsonb) || jsonb_build_object(
+            'series', o.series, 'occurrence', o.occurrence, 'starts_at', o.starts_at, 'ends_at', o.ends_at)
+        when s.node_id is not null then coalesce((select jsonb_object_agg(value->>'key', value->'value')
+            from jsonb_array_elements(s.properties)), '{}'::jsonb) || jsonb_build_object('series', s.series)
+        when tr.node_id is not null then coalesce((select jsonb_object_agg(value->>'key', value->'value')
+            from jsonb_array_elements(tr.properties)), '{}'::jsonb) || jsonb_build_object('source', tr.source,
+            'series', tr.series, 'occurrence', tr.occurrence, 'capture_id', tr.external_id)
+        when d.path is not null then jsonb_build_object('repo', d.repo, 'path', d.path, 'role', d.role)
+        else '{}'::jsonb end)
+) order by n.id), '[]'::jsonb)
+from page n
+left join graph.ticket gt on gt.node_id = n.id left join public.tickets t on t.seq = gt.ticket_seq
+left join graph.meeting_series s on s.node_id = n.id
+left join graph.meeting_occurrence o on o.node_id = n.id
+left join graph.meeting_capture tr on tr.node_id = n.id
+left join graph.component c on c.node_id = n.id
+left join graph.person p on p.node_id = n.id
+left join graph.document gd on gd.node_id = n.id
+left join public.documents d on (d.repo, d.path) = (gd.repo, gd.path)";
+
+const EDGES: &str = "
+, links as (
+    select e.id::text as id, e.rel as label, coalesce(e.name, e.rel) as name, e.src, e.dst,
+        e.properties || jsonb_build_object('state', e.state) as properties
+    from graph.edge e join visible src on src.id = e.src join visible dst on dst.id = e.dst
+    where e.valid_to is null and ($2::text is null or e.rel = $2)
+    union all
+    select jsonb_build_array('meeting', t.node_id, o.node_id, l.relation, l.capture_id, l.segment_index)::text,
+        l.relation, coalesce(l.name, l.relation), t.node_id, o.node_id,
+        l.properties || jsonb_build_object('capture_id', l.capture_id, 'segment_index', l.segment_index)
+    from graph.meeting_ticket l join graph.meeting_occurrence o using (account, series, occurrence)
+    join graph.ticket t using (account, ticket_seq)
+    join visible src on src.id = t.node_id join visible dst on dst.id = o.node_id
+    where $2::text is null or l.relation = $2
+    union all
+    select jsonb_build_array('contains', s.node_id, o.node_id)::text,
+        'contains', 'contains', s.node_id, o.node_id, '{}'::jsonb
+    from graph.meeting_occurrence o join graph.meeting_series s using (account, series)
+    join visible src on src.id = s.node_id join visible dst on dst.id = o.node_id
+    where $2::text is null or $2 = 'contains'
+    union all
+    select jsonb_build_array('has_transcript', o.node_id, tr.node_id)::text,
+        'has_transcript', 'has_transcript', o.node_id, tr.node_id, '{}'::jsonb
+    from graph.meeting_capture tr join graph.meeting_occurrence o using (account, series, occurrence)
+    join visible src on src.id = o.node_id join visible dst on dst.id = tr.node_id
+    where $2::text is null or $2 = 'has_transcript'
+), page as (select * from links order by id limit $3 offset $4)
+select (select count(*) from links), coalesce(jsonb_agg(jsonb_build_object(
+    'id', id, 'name', name, 'label', label, 'from', src::text, 'to', dst::text, 'properties', properties
+) order by id), '[]'::jsonb) from page";
+
+pub(crate) async fn get(
+    State(db): State<PgPool>,
+    Extension(caller): Extension<Caller>,
+    actor: Actor,
+    Query(filter): Query<Filter>,
+) -> Result<Json<Value>, AppError> {
+    if filter
+        .label
+        .as_deref()
+        .is_some_and(|label| !graph::valid_word(label))
+    {
+        return Err(bad("invalid graph label"));
+    }
+    let (offset, limit) = meetings::bounds(filter.offset, filter.limit, 50, 100)?;
+    let (mut tx, reader) = meetings::read_scope(&db, &caller, &actor).await?;
+    let reader = reader.ok_or(AppError::Client(
+        StatusCode::FORBIDDEN,
+        "a verified sign-in is required",
+    ))?;
+    let (kind, query) = match filter.kind {
+        Kind::Node => ("node", NODES),
+        Kind::Edge => ("edge", EDGES),
+    };
+    let (total, items): (i64, Value) = sqlx::query_as(&format!("{VISIBLE}{query}"))
+        .bind(reader)
+        .bind(filter.label)
+        .bind(limit)
+        .bind(offset)
+        .fetch_one(&mut *tx)
+        .instrument(telemetry::db_span("select property graph"))
+        .await
+        .context("select property graph")?;
+    tx.commit().await.context("close property graph snapshot")?;
+    Ok(Json(json!({"kind":kind,"items":items,"total":total})))
+}

@@ -276,6 +276,9 @@ impl Callers {
 
 /// Route restrictions for service callers with a limited API scope.
 pub fn route_allowed(caller: &str, method: &Method, path: &str) -> bool {
+    if path == crate::property_graph::PATH {
+        return caller == "hub-web" && method == Method::GET;
+    }
     if crate::meetings::is_series_route(path) {
         return caller == crate::meetings::CALLER
             && (method == Method::PUT
@@ -303,7 +306,10 @@ fn header_str(req: &Request, name: impl header::AsHeaderName) -> Option<&str> {
 
 /// Layer on all `/api/*` routes: 401 without a valid name and secret.
 pub async fn require(State(callers): State<Callers>, mut req: Request, next: Next) -> Response {
-    if !callers.enforced() && crate::meetings::is_route(req.uri().path()) {
+    if !callers.enforced()
+        && (crate::meetings::is_route(req.uri().path())
+            || req.uri().path() == crate::property_graph::PATH)
+    {
         return (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Bearer")],

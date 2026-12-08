@@ -229,10 +229,7 @@ impl Import {
         }
         for link in &self.ticket_links {
             if !clean(&link.legacy_id, 256)
-                || !matches!(
-                    link.relation.as_str(),
-                    "discussed_in" | "raised_in" | "decided_in" | "mentioned_in"
-                )
+                || !crate::graph::valid_word(&link.relation)
                 || !captures.get(link.capture_id.as_str()).is_some_and(|&len| {
                     usize::try_from(link.segment_index).is_ok_and(|index| index < len)
                 })
@@ -287,6 +284,7 @@ pub(crate) struct SeriesUpdate {
     title: String,
     readers: Vec<String>,
     binding: Option<SeriesBinding>,
+    properties: Option<Value>,
 }
 
 pub(crate) async fn put_series(
@@ -302,6 +300,7 @@ pub(crate) async fn put_series(
         binding.validate()?;
     }
     check_series_metadata(&input.title, &input.readers)?;
+    crate::graph::check_properties(input.properties.as_ref())?;
     input.readers.sort_unstable();
     let mut tx = begin_series_write(&db, &actor).await?;
     ensure_series_node(&mut tx, &series).await?;
@@ -325,6 +324,16 @@ pub(crate) async fn put_series(
     .fetch_optional(&mut *tx)
     .await.context("save meeting series configuration")?
     .ok_or(AppError::Client(StatusCode::CONFLICT, "meeting source is fixed after import"))?;
+    sqlx::query(
+        "update graph.node n set name = $2, properties = coalesce($3, n.properties) \
+         from graph.meeting_series s where s.account = public.instance_account() and s.series = $1 and s.node_id = n.id",
+    )
+    .bind(&series)
+    .bind(&input.title)
+    .bind(input.properties)
+    .execute(&mut *tx)
+    .await
+    .context("save meeting series graph properties")?;
     tx.commit()
         .await
         .context("commit meeting series configuration")?;
@@ -524,6 +533,22 @@ pub(crate) async fn put(
     }
     input.validate()?;
     let mut tx = begin_series_write(&db, &actor).await?;
+    let relations: HashSet<_> = input
+        .ticket_links
+        .iter()
+        .map(|link| link.relation.as_str())
+        .collect();
+    let known: i64 = sqlx::query_scalar(
+        "select count(*) from graph.rel_shape where account = public.instance_account() \
+         and src_kind = 'ticket' and dst_kind = 'meeting' and rel = any($1)",
+    )
+    .bind(relations.iter().copied().collect::<Vec<_>>())
+    .fetch_one(&mut *tx)
+    .await
+    .context("check meeting relations against ontology")?;
+    if known as usize != relations.len() {
+        return Err(bad("unknown meeting relation"));
+    }
     save_imported_series(&mut tx, &series, &input).await?;
     let ticket_keys: HashSet<_> = input
         .ticket_links
@@ -656,7 +681,7 @@ const LIST_FILTER: &str = "and ($2::text is null or o.series = $2) and ($3::text
     select 1 from graph.meeting_ticket mt join public.tickets t on t.seq = mt.ticket_seq \
     where (mt.account, mt.series, mt.occurrence) = (o.account, o.series, o.occurrence) and (t.code = $3 or lower(t.legacy_id) = $3)))";
 
-fn bounds(
+pub(crate) fn bounds(
     offset: Option<i64>,
     limit: Option<i64>,
     default_limit: i64,
@@ -669,7 +694,7 @@ fn bounds(
     Ok((offset, limit))
 }
 
-async fn read_scope(
+pub(crate) async fn read_scope(
     db: &PgPool,
     caller: &Caller,
     actor: &Actor,

@@ -43,6 +43,8 @@ pub struct NewEdge {
     pub state: Option<String>,
     #[serde(default)]
     pub evidence: Option<Value>,
+    pub name: Option<String>,
+    pub properties: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -68,11 +70,13 @@ pub struct Edge {
     pub confirmed_kind: Option<String>,
     pub valid_to: Option<chrono::DateTime<chrono::Utc>>,
     pub close_reason: Option<String>,
+    pub name: Option<String>,
+    pub properties: Value,
 }
 
 const EDGE_SELECT: &str = "select e.id, e.rel, e.state, e.src_kind, graph.node_label(e.src) as src, e.dst_kind, \
     graph.node_label(e.dst) as dst, e.created_by, e.created_at, e.confirmed_by, e.confirmed_at, e.confirmed_kind, e.valid_to, \
-    e.close_reason from graph.edge e where e.account = (select public.instance_account()) and e.id = $1";
+    e.close_reason, e.name, e.properties from graph.edge e where e.account = (select public.instance_account()) and e.id = $1";
 
 /// A ticket's edge from the ticket's side: the direction and the node at the other end.
 #[derive(Serialize, sqlx::FromRow)]
@@ -113,7 +117,7 @@ pub struct Links {
 }
 
 /// Node kind and rel: lowercase Latin letters and underscores, as in the database.
-fn valid_word(s: &str) -> bool {
+pub(crate) fn valid_word(s: &str) -> bool {
     let b = s.as_bytes();
     (2..=40).contains(&b.len())
         && b[0].is_ascii_lowercase()
@@ -128,6 +132,17 @@ fn valid_key(kind: &str, s: &str) -> bool {
 
 fn err(status: StatusCode, body: Value) -> AppError {
     AppError::Json(status, body)
+}
+
+pub(crate) fn check_properties(properties: Option<&Value>) -> Result<(), AppError> {
+    if properties
+        .is_some_and(|properties| !properties.is_object() || properties.to_string().len() > 32768)
+    {
+        return Err(bad(
+            "properties must be a JSON object of at most 32768 bytes",
+        ));
+    }
+    Ok(())
 }
 
 /// Body check before the database. A ticket key is lowercased (codes are lowercase).
@@ -151,6 +166,14 @@ pub fn check(new: &mut NewEdge) -> Result<(), AppError> {
     if !matches!(new.state.as_deref(), None | Some("proposed" | "confirmed")) {
         return Err(bad("state: proposed or confirmed"));
     }
+    if new
+        .name
+        .as_deref()
+        .is_some_and(|name| !valid_key("edge", name) || name.trim().is_empty())
+    {
+        return Err(bad("invalid edge name"));
+    }
+    check_properties(new.properties.as_ref())?;
     if new
         .evidence
         .as_ref()
@@ -213,6 +236,7 @@ async fn node_id(tx: &mut Transaction<'_, Postgres>, n: &NodeRef) -> Result<Opti
     let id: Option<(i64,)> = sqlx::query_as(
         "select n.id from graph.node n where n.account = (select public.instance_account()) and n.kind = $1 and n.key = \
          case when $1 = 'ticket' then (select t.seq::text from tickets t where t.code = $2) else $2 end \
+         and n.kind not in ('meeting_series', 'transcript') \
          and not exists (select 1 from graph.meeting_occurrence mo where mo.node_id = n.id)",
     )
     .bind(&n.kind)
@@ -272,8 +296,8 @@ pub async fn create_edge(
         .filter(|e| !e.is_null())
         .map(Value::to_string);
     let (id,): (i64,) = sqlx::query_as(
-        "insert into graph.edge (src, src_kind, rel, dst, dst_kind, state, evidence) \
-         values ($1, $2, $3, $4, $5, $6, $7::jsonb) returning id",
+        "insert into graph.edge (src, src_kind, rel, dst, dst_kind, state, evidence, name, properties) \
+         values ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, coalesce($9, '{}'::jsonb)) returning id",
     )
     .bind(ids[0])
     .bind(&new.src.kind)
@@ -282,6 +306,8 @@ pub async fn create_edge(
     .bind(&new.dst.kind)
     .bind(new.state.as_deref().unwrap_or("confirmed"))
     .bind(evidence)
+    .bind(new.name.as_deref())
+    .bind(new.properties)
     .fetch_one(&mut *tx)
     .instrument(telemetry::db_span("insert edge"))
     .await

@@ -12,11 +12,13 @@ mod logins;
 mod mailbox;
 mod meetings;
 mod migrations;
+mod ontology;
 mod people;
 #[cfg(test)]
 mod pg_tests;
 mod plan;
 mod plan_seed;
+mod property_graph;
 mod query;
 mod seed;
 mod telemetry;
@@ -563,6 +565,8 @@ fn app(db: PgPool, callers: callers::Callers) -> Router {
                 .merge(put(meetings::put).layer(DefaultBodyLimit::max(meetings::BODY_LIMIT))),
         )
         .route("/api/graph", get(graph_view::get_graph))
+        .route("/api/ontology", get(ontology::get))
+        .route(property_graph::PATH, get(property_graph::get))
         .route("/api/delivery-graph", get(delivery_graph::get))
         .route("/api/edges", post(graph::create_edge))
         .route("/api/edges/{id}/confirm", post(graph::confirm_edge))

@@ -1,7 +1,8 @@
 // MCP over hub: actor agent in the headers, an empty 404 from hub = "feature is still rolling out".
 import { mock, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { agentWriter, call, claim, docRepo, docReposOf, fieldsRollingOut, filterRollingOut, getGraph, getTicket, knownDocRepos, mcpServerName, NO_USER, refreshDocRepos, ROLLING_OUT } from '#lib/server/mcp';
+import { createMcpHandler } from '@modelcontextprotocol/server';
+import { agentWriter, call, claim, docRepo, docReposOf, fieldsRollingOut, filterRollingOut, getGraph, getTicket, hubMcpServer, knownDocRepos, mcpServerName, NO_USER, refreshDocRepos, ROLLING_OUT } from '#lib/server/mcp';
 
 test('call: agent actor goes to hub; empty 404 is rolling out, 404 with a body is passed on', async () => {
   process.env.HUB_HTTP = 'http://hub.test';
@@ -164,6 +165,68 @@ test('getGraph delivery view returns typed nodes, relations and the pull request
     assert.equal((await getGraph({ view: 'delivery', root: 'abc' })).isError, true);
     assert.equal((await getGraph({ project: 'demo', repo: 'acme/widgets' })).isError, true);
     assert.equal(fetchMock.mock.calls.length, 1);
+  } finally {
+    fetchMock.mock.restore();
+    warn.mock.restore();
+  }
+});
+
+test('get_graph exposes ontology and scoped entities through the existing MCP tool', async () => {
+  process.env.HUB_HTTP = 'http://hub.test';
+  delete process.env.HUB_CALLER_SECRET_FILE;
+  const warn = mock.method(console, 'warn', () => {});
+  const seen: { url: string; headers: Record<string, string> }[] = [];
+  const ontology = { labels: ['meeting_series'] };
+  const entities = { kind: 'edge', items: [{ id: '10', label: 'discussed_in', name: 'Discussed', from: '7', to: '8', properties: [] }], total: 3 };
+  const fetchMock = mock.method(globalThis, 'fetch', async (url: string, init: { headers: Record<string, string> }) => {
+    seen.push({ url, headers: init.headers });
+    return Response.json(url.endsWith('/ontology') ? ontology : entities);
+  });
+  const handler = createMcpHandler((ctx) => {
+    const sub = ctx.authInfo?.extra?.sub;
+    return hubMcpServer(typeof sub === 'string' ? sub : undefined, [], ctx.authInfo?.clientId);
+  }, { legacy: 'stateless', responseMode: 'json' });
+  const request = async (method: string, params = {}, sub?: string) => {
+    const response = await handler.fetch(new Request('https://hub.example.com/mcp', {
+      method: 'POST', headers: { accept: 'application/json, text/event-stream', 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })
+    }), { authInfo: { token: '', clientId: 'client-a', scopes: [], extra: { sub } } });
+    const body = await response.text();
+    const data = body.split('\n').find((line) => line.startsWith('data: '));
+    return JSON.parse(data ? data.slice(6) : body);
+  };
+  const graph = (args: object, sub?: string) => request('tools/call', { name: 'get_graph', arguments: args }, sub);
+  try {
+    const { result: { tools } } = await request('tools/list');
+    for (const name of ['get_graph', 'get_ticket', 'list_meeting_series', 'list_meetings', 'get_meeting']) {
+      assert.ok(tools.some((tool: { name: string }) => tool.name === name), `missing ${name}`);
+    }
+
+    const definition = await graph({ view: 'ontology' });
+    assert.deepEqual(JSON.parse(definition.result.content[0].text), ontology);
+    assert.deepEqual(seen.map(({ url }) => url), ['http://hub.test/api/ontology']);
+    assert.equal(seen[0].headers['x-hub-actor'], undefined);
+
+    const args = { view: 'entities', kind: 'edge', label: 'discussed_in', offset: 2, limit: 1 };
+    assert.equal((await graph(args)).result.isError, true);
+    const page = await graph(args, 'verified-sub');
+    assert.deepEqual(JSON.parse(page.result.content[0].text), entities);
+    assert.equal(seen[1].url, 'http://hub.test/api/property-graph?kind=edge&label=discussed_in&offset=2&limit=1');
+    assert.equal(seen[1].headers['x-hub-caller'], 'hub-web');
+    assert.equal(seen[1].headers['x-hub-actor-kind'], 'agent');
+    assert.equal(seen[1].headers['x-hub-actor'], 'user:verified-sub');
+    assert.deepEqual(JSON.parse(seen[1].headers['x-hub-actor-meta']), { client: 'client-a' });
+
+    for (const bad of [
+      { view: 'ontology', label: 'meeting' }, { view: 'ontology', kind: 'node' },
+      { view: 'entities', project: 'demo' }, { view: 'entities', root: '12' },
+      { view: 'entities', offset: 1_000_001 }, { view: 'entities', label: 'Bad label' },
+      { view: 'entities', kind: 'meeting' }, { view: 'delivery', kind: 'edge' }
+    ]) {
+      const error = await graph(bad, 'verified-sub');
+      assert.ok(error.error || error.result?.isError, JSON.stringify(bad));
+    }
+    assert.equal(seen.length, 2);
   } finally {
     fetchMock.mock.restore();
     warn.mock.restore();

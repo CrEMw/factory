@@ -1769,6 +1769,154 @@ async fn sqlx_applies_a_lower_migration_merged_later() {
         .unwrap();
 }
 
+#[tokio::test]
+#[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
+async fn ontology_sql_preserves_graph_identity_and_seeds_type_definitions() {
+    if migrations::Source::from_env().unwrap() != migrations::Source::Baseline {
+        return;
+    }
+    let db = db().await;
+    let mut tx = tx::begin(&db, &tx::Actor::seed("seed:ontology_test"))
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "insert into public.tickets (project, code, summary) values ('widgets', 'ontology-case', 'Task'); \
+         insert into graph.node (kind, key) values ('meeting', 'ontology-case'); \
+         insert into graph.edge (src, src_kind, rel, dst, dst_kind) \
+         select gt.node_id, 'ticket', 'discussed_in', m.id, 'meeting' from graph.ticket gt \
+         join public.tickets ticket on ticket.seq = gt.ticket_seq cross join graph.node m \
+         where ticket.code = 'ontology-case' \
+         and m.kind = 'meeting' and m.key = 'ontology-case'; \
+         with s as (insert into graph.node (kind, key) values ('meeting_series', 'ontology-case') returning id) \
+         insert into graph.meeting_series (series, node_id, title, readers, properties) \
+         select 'ontology-case', id, 'Series', '{}', '[]' from s; \
+         insert into graph.meeting_occurrence (series, occurrence, node_id, title, starts_at, properties) \
+         select 'ontology-case', 'first', id, 'Meeting', now(), '[]' from graph.node \
+         where kind = 'meeting' and key = 'ontology-case'; \
+         insert into graph.meeting_capture (series, occurrence, external_id, source, segments) \
+         values ('ontology-case', 'first', 'sample', 'test', '[]'); \
+         insert into graph.meeting_ticket (series, occurrence, ticket_seq, relation, capture_id, segment_index) \
+         select 'ontology-case', 'first', seq, 'discussed_in', 'sample', 0 from public.tickets \
+         where code = 'ontology-case';",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let (id, name, properties): (i64, Option<String>, Value) = sqlx::query_as(
+        "select id, name, properties from graph.edge where rel = 'discussed_in' and created_by = 'seed:ontology_test'",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!((name, properties), (None, json!({})));
+    let discussion: (Option<String>, Value) = sqlx::query_as(
+        "select name, properties from graph.meeting_ticket where series = 'ontology-case'",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(discussion, (None, json!({})));
+    let transcript: (i64, String) = sqlx::query_as(
+        "select n.id, n.key from graph.meeting_capture c join graph.node n on n.id = c.node_id \
+         where c.series = 'ontology-case' and n.kind = 'transcript'",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(transcript.1.len(), 64);
+    let replay: i64 = sqlx::query_scalar(
+        "insert into graph.meeting_capture (series, occurrence, external_id, source, segments) \
+         values ('ontology-case', 'first', 'sample', 'test', '[]') \
+         on conflict (account, series, occurrence, external_id) do update set segments = excluded.segments \
+         returning node_id",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(replay, transcript.0);
+
+    let graph: (String, Value, String, Value) = sqlx::query_as(
+        "with updated_edge as (update graph.edge set name = 'Discussion', properties = '{\"source\":\"import\"}' \
+         where id = $1 returning src, name, properties), \
+         updated_node as (update graph.node set name = 'Task', properties = '{\"done\":false}' \
+         where id = (select src from updated_edge) returning name, properties) \
+         select n.name, n.properties, e.name, e.properties from updated_node n, updated_edge e",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(
+        graph,
+        (
+            "Task".into(),
+            json!({"done": false}),
+            "Discussion".into(),
+            json!({"source": "import"})
+        ),
+    );
+    let definitions: Vec<(String, String, Value)> = sqlx::query_as(
+        "select node_kind, key, descriptor from graph.property_definition \
+         where account = public.instance_account() and key in ('status', 'starts_at') order by node_kind",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(
+        definitions,
+        [
+            (
+                "meeting".into(),
+                "starts_at".into(),
+                json!({"type": "datetime", "required": true})
+            ),
+            (
+                "ticket".into(),
+                "status".into(),
+                json!({"type": "string", "required": true})
+            ),
+        ],
+    );
+    let contained: (bool, bool, bool) = sqlx::query_as(
+        "select single, acyclic, needs_confirm from graph.rel_shape where account = public.instance_account() \
+         and (rel, src_kind, dst_kind) = ('contains', 'meeting_series', 'meeting')",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(contained, (false, false, false));
+    let references: Vec<(String, Value)> = sqlx::query_as(
+        "select key, descriptor from graph.property_definition where account = public.instance_account() \
+         and (rel, src_kind, dst_kind) = ('discussed_in', 'ticket', 'meeting') order by key",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(
+        references,
+        [
+            (
+                "capture_id".into(),
+                json!({"type": "string", "required": true})
+            ),
+            (
+                "segment_index".into(),
+                json!({"type": "integer", "required": true})
+            ),
+        ],
+    );
+    let error = sqlx::query("update graph.edge set properties = '[]' where id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.as_database_error().unwrap().code().as_deref(),
+        Some("23514")
+    );
+    tx.rollback().await.unwrap();
+}
+
 /// The instance row (step 2.3) on a separate database: the service does not start without the row, seeding twice gives the same row,
 /// a different account is rejected and writes nothing, a time zone change goes through; the startup check runs as role hub.
 #[tokio::test]
@@ -3332,6 +3480,35 @@ async fn meeting_import_retries_reconcile_and_respect_readers() {
     .await
     .unwrap();
     assert_eq!(graph_nodes, 2, "retries reuse the graph nodes");
+    for (kind, label) in [
+        ("node", "meeting"),
+        ("node", "transcript"),
+        ("edge", "discussed_in"),
+        ("edge", "contains"),
+        ("edge", "has_transcript"),
+    ] {
+        let endpoint = format!("/api/property-graph?kind={kind}&label={label}");
+        let allowed = request(
+            "GET",
+            endpoint.clone(),
+            "hub-web",
+            reader_id.clone(),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(allowed.0, StatusCode::OK);
+        assert_eq!(allowed.1["total"], 1);
+        assert_eq!(allowed.1["items"][0]["label"], label);
+        assert!(allowed.1["items"][0]["properties"].is_object());
+        if kind == "edge" {
+            assert_ne!(allowed.1["items"][0]["from"], allowed.1["items"][0]["to"]);
+        }
+        let denied = request("GET", endpoint, "hub-web", other_id.clone(), Value::Null).await;
+        assert_eq!(
+            denied,
+            (StatusCode::OK, json!({"kind":kind,"items":[],"total":0}))
+        );
+    }
     let edge_request = json!({
         "src":{"kind":"ticket","key":ticket}, "rel":"mentioned_in",
         "dst":{"kind":"meeting","key":"import/synthetic/first"}
