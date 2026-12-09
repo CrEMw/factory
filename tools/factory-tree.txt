@@ -180,6 +180,7 @@ hub-web/src/lib/server/mailbox-gate.ts
 hub-web/src/lib/server/markdown.ts
 hub-web/src/lib/server/mcp.ts
 hub-web/src/lib/server/meetings.ts
+hub-web/src/lib/server/node-id.ts
 hub-web/src/lib/server/oauth-flow.ts
 hub-web/src/routes/+layout.server.ts
 hub-web/src/routes/+layout.svelte
@@ -244,6 +245,7 @@ services/hub/baseline/1010_graph_circles.sql
 services/hub/baseline/1011_graph_scope_projection.sql
 services/hub/baseline/1012_graph_event_delivery.sql
 services/hub/baseline/1013_graph_runtime_privileges.sql
+services/hub/baseline/1014_meeting_import.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/pg-schema.sql

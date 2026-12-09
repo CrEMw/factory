@@ -36,11 +36,18 @@ test('only query, mutate and subscribe register and operate with the MCP user', 
   process.env.HUB_HTTP = 'http://hub.test';
   delete process.env.HUB_CALLER_SECRET_FILE;
   const warn = mock.method(console, 'warn', () => {});
-  const seen: { url: string; headers: Record<string, string>; body?: string }[] = [];
-  const fetchMock = mock.method(globalThis, 'fetch', async (url: string, init: { headers: Record<string, string>; body?: string }) => {
-    seen.push({ url, headers: init.headers, body: init.body });
+  type RequestInit = { method: string; headers: Record<string, string>; body?: string };
+  const seen: (RequestInit & { url: string })[] = [];
+  const occurrence = '80a6e574b5ae0e204d43d5483496397f8655b4feb376b079bb1147e9d9a2dbd2';
+  const imported = { series: 'planning', occurrence, unmatched_tickets: [] };
+  const fetchMock = mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    seen.push({ url, ...init });
     if (url.endsWith('/api/ontology')) return Response.json({ node_kinds: [], edge_types: [] });
     if (url.endsWith('/api/tickets')) return Response.json({ code: 'example-1' });
+    if (url.endsWith(`/api/meetings/planning/${occurrence}`)) {
+      return init.headers['x-hub-actor'] === 'user:writer'
+        ? Response.json({ ...imported, node_id: '10' }) : new Response(null, { status: 403 });
+    }
     assert.match(url, /\/api\/graph-events\?limit=1&after=1$/);
     return Response.json({ cursor: '2', items: [{ cursor: '2', kind: 'updated', nodeId: '4' }] });
   });
@@ -77,10 +84,31 @@ test('only query, mutate and subscribe register and operate with the MCP user', 
     assert.deepEqual(JSON.parse(seen[1].body ?? ''), { project: 'example', summary: 'Synthetic task' });
 
     const subscription = await tool('subscribe', { query: 'subscription { changes(after: "1") { cursor nodeId } }' }, 'reader');
-    assert.deepEqual(JSON.parse(subscription.result.content[0].text), { data: { changes: { cursor: '2', nodeId: '4' } } });
+    assert.deepEqual(JSON.parse(subscription.result.content[0].text), { data: { changes: { cursor: '2', nodeId: 'AAAAAAAAAAAAI' } } });
     assert.equal(seen[3].headers['x-hub-actor'], 'user:reader');
     assert.equal(seen[3].headers['x-hub-actor-kind'], 'agent');
     assert.equal(seen.length, 4);
+
+    const snapshot = { title: 'Planning', series_revision: 3, starts_at: '2026-01-02T03:04:05Z', captures: [], ticket_links: [] };
+    const importArgs = {
+      query: 'mutation($input: JSON!) { importMeeting(series: "planning", iCalUid: "example-calendar-uid", input: $input) }',
+      variables: { input: snapshot }, claim: provenance
+    };
+    assert.equal((await tool('mutate', importArgs)).result.isError, true);
+    assert.equal(seen.length, 4);
+    const forbidden = await tool('mutate', importArgs, 'reader');
+    assert.equal(JSON.parse(forbidden.result.content[0].text).errors[0].extensions.httpStatus, 403);
+    const importResult = await tool('mutate', importArgs, 'writer');
+    assert.deepEqual(JSON.parse(importResult.result.content[0].text), {
+      data: { importMeeting: { ...imported, nodeId: 'AAAAAAAAAAAAU' } }
+    });
+    const sent = seen[7];
+    assert.equal(sent.method, 'PUT');
+    assert.equal(sent.headers['x-hub-caller'], 'hub-web');
+    assert.equal(sent.headers['x-hub-actor'], 'user:writer');
+    assert.equal(sent.headers['x-hub-actor-kind'], 'agent');
+    assert.deepEqual(JSON.parse(sent.headers['x-hub-actor-meta']), { client: 'test-client', claim: provenance });
+    assert.deepEqual(JSON.parse(sent.body ?? ''), snapshot);
   } finally {
     fetchMock.mock.restore();
     warn.mock.restore();

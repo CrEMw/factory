@@ -61,6 +61,10 @@ Events are delivered in publication order. A committed change can be delivered w
 Upgraded servers accept cursors from the previous release and preserve their history cutoff. While replicas are upgrading,
 a request routed to an older replica may reject a new cursor. Reuse the last cursor after the rollout completes.
 
+GraphQL and MCP use uppercase unpadded RFC 4648 Base32 node IDs. Read and write node IDs as opaque strings, including
+`Node.id`, edge endpoints and `GraphChange.nodeId`. IDs encoded from legacy bigint keys contain 13 characters and IDs
+encoded from scoped UUIDs contain 26. Pass the returned ID back to `node`, `edges`, `updateNode` or `linkNodes`.
+
 #### Extending the ontology
 
 The installation owner registers node labels in `graph.node_kind` and directed edge shapes in `graph.rel_shape` for
@@ -121,6 +125,32 @@ register the binding under a new key. The original node retains its evidence and
 the worker configuration once the graph owns the series you want the worker to sync.
 The database protects graph-owned series during a binary rollback. Resume their imports with a graph-aware Hub and
 worker.
+
+#### Importing a meeting through MCP
+
+For a bound series, the registration request accepts `importers`, a list of immutable Hub user IDs. When provided, it
+replaces the list. An empty list revokes all import grants, and omitting the field preserves the list. A signed-in user
+must be both a reader and an importer for the series. Changes to readers or import grants advance its revision.
+
+Use MCP `query` with `{ meetingSeries(series: "planning") }` to read the current `series_revision`. The mutation below
+uses the existing `mutate` tool with a write claim and the source calendar occurrence's exact `iCalUId`.
+
+```graphql
+mutation Import($series: String!, $iCalUid: String!, $input: JSON!) {
+  importMeeting(series: $series, iCalUid: $iCalUid, input: $input)
+}
+```
+
+Set `series` to the registered series key. The Hub derives the same occurrence key as the scheduled importer from the
+`iCalUid`, so repeating the import addresses the same meeting. The `input` object uses snake_case. Send `series_revision`,
+`title`, `starts_at` (ISO 8601), `captures` and `ticket_links`. Each capture has `source`, `external_id` and `segments`,
+with `start_ms`, `end_ms` and `text` per segment. Each ticket link has `legacy_id`, `relation`, `capture_id` (the capture's
+`external_id`) and zero-based `segment_index`. Leave out `readers`, `series_title` and `removed_capture_ids`.
+
+The result includes `series`, `occurrence`, the meeting's Base32 `nodeId` and `unmatched_tickets`. Unmatched ticket
+evidence includes `legacy_id`, `relation`, `capture_id`, `segment_index` and `start_ms`. When the matching ticket arrives,
+the Hub attaches the evidence to that ticket if the relation can satisfy the installed ontology. In circle mode this
+mutation is unavailable.
 
 ### Scheduled delivery import
 

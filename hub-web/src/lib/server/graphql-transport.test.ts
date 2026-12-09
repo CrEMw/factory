@@ -110,13 +110,13 @@ test('GraphQL SSE sends selected fields as the signed-in actor and aborts its so
     const reader = response.body!.getReader();
     const decoder = new TextDecoder();
     let data = '';
-    while (!data.includes('"nodeId":"3"')) {
+    while (!data.includes('"nodeId"')) {
       const { value, done } = await reader.read();
       assert.equal(done, false, data);
       data += decoder.decode(value, { stream: true });
     }
     assert.match(data, /event: next/);
-    assert.match(data, /"data":\{"changes":\{"cursor":"2","nodeId":"3"\}\}/);
+    assert.match(data, /"data":\{"changes":\{"cursor":"2","nodeId":"AAAAAAAAAAAAG"\}\}/);
     assert.ok(!data.includes('"kind"'));
     await reader.cancel();
     assert.equal(sourceSignal?.aborted, true);

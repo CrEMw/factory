@@ -304,8 +304,8 @@ pub fn route_allowed(caller: &str, method: &Method, path: &str) -> bool {
     }
     if crate::meetings::is_route(path) {
         return caller == "hub-web"
-            && method == Method::GET
-            && path != crate::meetings::TICKETS_PATH;
+            && ((method == Method::GET && path != crate::meetings::TICKETS_PATH)
+                || (method == Method::PUT && crate::meetings::is_occurrence_route(path)));
     }
     let sync = path == "/api/documents/sync";
     if caller.starts_with(crate::documents::DOCS_CALLER_PREFIX) {
@@ -385,6 +385,28 @@ pub async fn require(State(callers): State<Callers>, mut req: Request, next: Nex
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_can_submit_occurrences_but_cannot_manage_meeting_series() {
+        let occurrence = "/api/meetings/planning%3Areview/occurrence";
+        assert!(route_allowed("hub-web", &Method::PUT, occurrence));
+        assert!(route_allowed(
+            crate::meetings::CALLER,
+            &Method::PUT,
+            occurrence
+        ));
+        assert!(!route_allowed("hub-ingest", &Method::PUT, occurrence));
+        assert!(!route_allowed(
+            "hub-web",
+            &Method::PUT,
+            "/api/meeting-series/planning"
+        ));
+        assert!(!route_allowed(
+            "hub-web",
+            &Method::PUT,
+            "/api/meetings/tickets"
+        ));
+    }
 
     fn set(list: &[(&str, &str)]) -> CallerSet {
         CallerSet::new(list.iter().copied()).unwrap()
