@@ -1,10 +1,10 @@
 import {
-  GraphQLBoolean, GraphQLError, GraphQLFloat, GraphQLID, GraphQLInt, GraphQLInterfaceType, GraphQLList,
+  GraphQLBoolean, GraphQLError, GraphQLFloat, GraphQLInt, GraphQLInterfaceType, GraphQLList,
   GraphQLNonNull, GraphQLObjectType, GraphQLScalarType, GraphQLSchema, GraphQLString, Kind,
   type GraphQLFieldConfigMap, type GraphQLType, getNamedType, isInputObjectType, valueFromASTUntyped
 } from 'graphql';
 import { domainMutations, domainQueries } from '#lib/server/graphql-operations';
-import { decodeNodeId, encodeNodeId } from '#lib/server/node-id';
+import { decodeNodeId, encodeEdgeId, encodeNodeId, GraphId } from '#lib/server/node-id';
 
 type NodeKind = { name: string; label: string; writable?: boolean; properties: Record<string, unknown> };
 type EdgeShape = NodeKind & { from: string; to: string; single: boolean; acyclic: boolean; needs_confirm: boolean };
@@ -125,12 +125,12 @@ async function nodeById(context: GraphqlContext, id: string | undefined, label?:
 }
 
 const entityFields: Fields = {
-  id: { type: new GraphQLNonNull(GraphQLID) },
+  id: { type: new GraphQLNonNull(GraphId) },
   name: { type: new GraphQLNonNull(GraphQLString) },
   label: { type: new GraphQLNonNull(GraphQLString) },
   properties: { type: new GraphQLNonNull(GraphJson) }
 };
-const nodeIdField = { type: new GraphQLNonNull(GraphQLID), description: 'The opaque Base32 identifier of a graph node.' };
+const nodeIdField = { type: new GraphQLNonNull(GraphId), description: 'The opaque Crockford Base32 identifier of a graph node.' };
 const nodeFields: Fields = {
   ...entityFields,
   id: { ...nodeIdField, resolve: ({ id }) => encodeNodeId(id) }
@@ -216,6 +216,8 @@ export function createGraphqlSchema(ontology: Ontology): GraphQLSchema {
   const edgeFields = (source: GraphQLObjectType | GraphQLInterfaceType = Node, target = source,
     fromLabel?: string, toLabel?: string): Fields => ({
     ...entityFields,
+    id: { type: new GraphQLNonNull(GraphId), description: 'The opaque Crockford Base32 identifier of a graph edge.',
+      resolve: ({ id }) => encodeEdgeId(id) },
     from: { ...nodeIdField, resolve: ({ from }) => encodeNodeId(from) },
     to: { ...nodeIdField, resolve: ({ to }) => encodeNodeId(to) },
     source: { type: source, resolve: (edge, _, context) => nodeById(context, edge.from, fromLabel) },
@@ -263,9 +265,9 @@ export function createGraphqlSchema(ontology: Ontology): GraphQLSchema {
       },
       nodes: { type: new GraphQLNonNull(pageType('NodePage', Node)), args: pagination,
         resolve: (_, filters, context) => graph(context, 'node', filters) },
-      node: { type: Node, args: { id: { type: new GraphQLNonNull(GraphQLID) } },
+      node: { type: Node, args: { id: { type: new GraphQLNonNull(GraphId) } },
         resolve: (_, { id }, context) => nodeById(context, decodeNodeId(id, scoped)) },
-      edges: { type: new GraphQLNonNull(pageType('EdgePage', Edge)), args: { ...pagination, node: { type: GraphQLID } },
+      edges: { type: new GraphQLNonNull(pageType('EdgePage', Edge)), args: { ...pagination, node: { type: GraphId } },
         resolve: (_, { node, ...filters }, context) => graph(context, 'edge', {
           ...filters, node: node == null ? undefined : decodeNodeId(node, scoped)
         }) }

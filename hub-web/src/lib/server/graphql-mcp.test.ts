@@ -84,7 +84,7 @@ test('only query, mutate and subscribe register and operate with the MCP user', 
     assert.deepEqual(JSON.parse(seen[1].body ?? ''), { project: 'example', summary: 'Synthetic task' });
 
     const subscription = await tool('subscribe', { query: 'subscription { changes(after: "1") { cursor nodeId } }' }, 'reader');
-    assert.deepEqual(JSON.parse(subscription.result.content[0].text), { data: { changes: { cursor: '2', nodeId: 'AAAAAAAAAAAAI' } } });
+    assert.deepEqual(JSON.parse(subscription.result.content[0].text), { data: { changes: { cursor: '2', nodeId: '4' } } });
     assert.equal(seen[3].headers['x-hub-actor'], 'user:reader');
     assert.equal(seen[3].headers['x-hub-actor-kind'], 'agent');
     assert.equal(seen.length, 4);
@@ -100,7 +100,7 @@ test('only query, mutate and subscribe register and operate with the MCP user', 
     assert.equal(JSON.parse(forbidden.result.content[0].text).errors[0].extensions.httpStatus, 403);
     const importResult = await tool('mutate', importArgs, 'writer');
     assert.deepEqual(JSON.parse(importResult.result.content[0].text), {
-      data: { importMeeting: { ...imported, nodeId: 'AAAAAAAAAAAAU' } }
+      data: { importMeeting: { ...imported, nodeId: 'A' } }
     });
     const sent = seen[7];
     assert.equal(sent.method, 'PUT');
