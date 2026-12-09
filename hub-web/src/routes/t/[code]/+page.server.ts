@@ -15,6 +15,7 @@ import {
   type TicketLinks
 } from '#lib/server/hub';
 import { renderMarkdown } from '#lib/server/markdown';
+import { parseEdgeId } from '#lib/server/node-id';
 import { parseEstimate, parseWsjf } from '#lib/plan/forms';
 import type { TicketPlanFields } from '#lib/plan/types';
 import { t } from '#lib/i18n/index';
@@ -168,8 +169,8 @@ export const actions: Actions = {
   confirm: async ({ request, fetch, locals }) => {
     const actor = formActor(locals);
     if (!actor) return fail(401, { linkMessage: t('tickets.error.needSession') });
-    const id = Number((await request.formData()).get('id'));
-    if (!Number.isSafeInteger(id) || id <= 0) return fail(400, { linkMessage: t('tickets.error.noLinkId') });
+    const id = parseEdgeId((await request.formData()).get('id'));
+    if (!id) return fail(400, { linkMessage: t('tickets.error.noLinkId') });
     const res = await sendJson(fetch, 'POST', `/api/edges/${id}/confirm`, {}, actor);
     if (!res.ok) return fail(res.status, { linkMessage: await edgeError(res) });
     return { linked: true };
@@ -179,9 +180,9 @@ export const actions: Actions = {
     const actor = formActor(locals);
     if (!actor) return fail(401, { linkMessage: t('tickets.error.needSession') });
     const form = await request.formData();
-    const id = Number(form.get('id'));
+    const id = parseEdgeId(form.get('id'));
     const reason = String(form.get('reason') ?? '');
-    if (!Number.isSafeInteger(id) || id <= 0 || !['removed', 'rejected'].includes(reason)) {
+    if (!id || !['removed', 'rejected'].includes(reason)) {
       return fail(400, { linkMessage: t('tickets.error.needIdReason') });
     }
     const res = await sendJson(fetch, 'POST', `/api/edges/${id}/close`, { reason }, actor);

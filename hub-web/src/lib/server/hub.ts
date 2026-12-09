@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { error } from '@sveltejs/kit';
+import { encodeEdgeId } from '#lib/server/node-id';
 
 export type TicketRow = {
   seq: number;
@@ -71,7 +72,7 @@ export type GraphNode = {
   layer: number;
   order: number;
 };
-export type GraphEdge = { id: number; src: string; dst: string; rel: string; state: string };
+export type GraphEdge = { id: string; src: string; dst: string; rel: string; state: string };
 export type Graph = { project?: string; root?: string; layers: number; truncated: boolean; nodes: GraphNode[]; edges: GraphEdge[] };
 export type ProjectCount = { project: string; tickets: number };
 export type DocumentRow = {
@@ -86,7 +87,7 @@ export type DocumentRow = {
 export type TicketRef = { code: string; project: string; summary: string; status: string; rel: string };
 /** Ticket edge from /api/tickets/{code}/links: dir out = the ticket is src, in = dst. */
 export type TicketLink = {
-  id: number;
+  id: string;
   rel: string;
   state: 'proposed' | 'confirmed';
   dir: 'in' | 'out';
@@ -108,7 +109,7 @@ export type TicketLinks = {
 };
 /** Live edge from a document to another document: dir out = this document is src. */
 export type DocumentLink = {
-  edge_id: number;
+  edge_id: string;
   rel: string;
   dir: 'in' | 'out';
   state: 'proposed' | 'confirmed';
@@ -251,6 +252,29 @@ export async function refused(what: string, res: Response): Promise<string> {
   return text;
 }
 
+export function parseHubJson(text: string, path: string, ok = true): unknown {
+  const [pathname] = path.split('?', 1);
+  const collection = pathname === '/api/graph' ? 'edges'
+    : /^\/api\/tickets\/[^/]+\/links$/.test(pathname) ? 'links'
+    : pathname.startsWith('/api/documents/') ? 'documents' : undefined;
+  const singleEdge = pathname === '/api/edges' || /^\/api\/edges\/[1-9][0-9]*\/close$/.test(pathname);
+  if (!ok || (!collection && !singleEdge)) return JSON.parse(text);
+
+  // The legacy REST payload uses JSON numbers for edge IDs. Read the original
+  // token before it rounds, then format only edge IDs, leaving properties alone.
+  const idField = collection === 'documents' ? 'edge_id' : 'id';
+  const rawIds = new WeakMap<object, string>();
+  const data = JSON.parse(text, function (this: object, key: string, value: unknown, context?: { source?: string }) {
+    if (key === idField && typeof value === 'number' && context?.source) rawIds.set(this, context.source);
+    return value;
+  });
+  if (collection === 'documents' && data.documents == null) return data;
+  for (const edge of collection ? data[collection] : [data]) {
+    edge[idField] = encodeEdgeId(rawIds.get(edge) ?? edge[idField]);
+  }
+  return data;
+}
+
 // 400 and 404 from hub pass through as is, the rest becomes 502: the page is not to blame for a hub failure.
 export async function getJson<T>(fetch: typeof globalThis.fetch, path: string): Promise<T> {
   const res = await hubFetch(fetch, path);
@@ -258,7 +282,7 @@ export async function getJson<T>(fetch: typeof globalThis.fetch, path: string): 
     await refused(`GET ${path}`, res);
     error(res.status === 400 || res.status === 404 ? res.status : 502, `hub answered ${res.status}`);
   }
-  return (await res.json()) as T;
+  return parseHubJson(await res.text(), path) as T;
 }
 
 /**
@@ -273,7 +297,7 @@ export async function getOptionalJson<T>(fetch: typeof globalThis.fetch, path: s
       await refused(`GET ${path}`, res);
       return 'failed';
     }
-    return (await res.json()) as T;
+    return parseHubJson(await res.text(), path) as T;
   } catch (e) {
     console.error(`hub GET ${path}: ${e instanceof Error ? e.message : String(e)}`);
     return 'failed';

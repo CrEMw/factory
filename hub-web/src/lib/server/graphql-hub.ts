@@ -1,7 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { GraphQLError } from 'graphql';
-import { actorHeaders, hubFetch, type Actor, type Claim } from '#lib/server/hub';
-import { encodeEdgeId } from '#lib/server/node-id';
+import { actorHeaders, hubFetch, parseHubJson, type Actor, type Claim } from '#lib/server/hub';
 import type { GraphChange, GraphqlContext, Ontology } from '#lib/server/graphql-schema';
 
 export type { GraphqlContext } from '#lib/server/graphql-schema';
@@ -15,28 +14,6 @@ type ContextOptions = {
 };
 
 type ChangePage = { cursor: string; items: GraphChange[] };
-
-function parseHubJson(text: string, path: string, ok: boolean): unknown {
-  const [pathname] = path.split('?', 1);
-  const collection = pathname === '/api/graph' ? 'edges'
-    : /^\/api\/tickets\/[^/]+\/links$/.test(pathname) ? 'links'
-    : pathname.startsWith('/api/documents/') ? 'documents' : undefined;
-  const singleEdge = pathname === '/api/edges' || /^\/api\/edges\/[1-9][0-9]*\/close$/.test(pathname);
-  if (!ok || (!collection && !singleEdge)) return JSON.parse(text);
-
-  // The legacy REST payload uses JSON numbers for edge IDs. Read the original
-  // token before it rounds, then format only edge IDs, leaving properties alone.
-  const idField = collection === 'documents' ? 'edge_id' : 'id';
-  const rawIds = new WeakMap<object, string>();
-  const data = JSON.parse(text, function (this: object, key: string, value: unknown, context?: { source?: string }) {
-    if (key === idField && typeof value === 'number' && context?.source) rawIds.set(this, context.source);
-    return value;
-  });
-  for (const edge of collection ? data[collection] : [data]) {
-    edge[idField] = encodeEdgeId(rawIds.get(edge) ?? edge[idField]);
-  }
-  return data;
-}
 
 export function createGraphqlContext({ userId, clientId, signal, claim, actorKind = 'agent' }: ContextOptions): GraphqlContext {
   if (!userId) throw new GraphQLError('Hub sign-in is required', { extensions: { code: 'UNAUTHENTICATED' } });

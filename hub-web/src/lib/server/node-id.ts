@@ -119,10 +119,13 @@ export function encodeEdgeId(id: unknown): string {
   return encodeNodeId(id);
 }
 
+export function parseEdgeId(id: unknown): string | undefined {
+  if (typeof id === 'string') return decodeBigint(id)?.toString();
+}
+
 export function decodeEdgeId(id: unknown): string {
-  if (typeof id !== 'string') throw new GraphQLError('Invalid edge ID');
-  if (readOnlyEdgeId.test(id)) throw new GraphQLError('Read-only edge IDs cannot be unlinked');
-  const number = decodeBigint(id);
-  if (number === undefined) throw new GraphQLError('Invalid edge ID');
-  return number.toString();
+  if (typeof id === 'string' && readOnlyEdgeId.test(id)) throw new GraphQLError('Read-only edge IDs cannot be unlinked');
+  const decimal = parseEdgeId(id);
+  if (decimal === undefined) throw new GraphQLError('Invalid edge ID');
+  return decimal;
 }

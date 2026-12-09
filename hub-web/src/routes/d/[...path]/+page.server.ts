@@ -1,6 +1,7 @@
 import { fail } from '@sveltejs/kit';
 import type { Actions, PageServerLoad } from './$types';
 import { formActor, getJson, missingRoute, refused, sendJson, type Document } from '#lib/server/hub';
+import { parseEdgeId } from '#lib/server/node-id';
 import { renderMarkdown } from '#lib/server/markdown';
 import { t } from '#lib/i18n/index';
 
@@ -28,18 +29,13 @@ async function edgeError(res: Response): Promise<string> {
   }
 }
 
-function edgeId(form: FormData): number | undefined {
-  const id = Number(form.get('id'));
-  return Number.isSafeInteger(id) && id > 0 ? id : undefined;
-}
-
 // A link proposed by topic (state proposed): a person confirms or rejects it. Sync from git does not
 // re-create a rejected one.
 export const actions: Actions = {
   confirm: async ({ request, fetch, locals }) => {
     const actor = formActor(locals);
     if (!actor) return fail(401, { linkMessage: needSession() });
-    const id = edgeId(await request.formData());
+    const id = parseEdgeId((await request.formData()).get('id'));
     if (!id) return fail(400, { linkMessage: t('docs.edge.noId') });
     const res = await sendJson(fetch, 'POST', `/api/edges/${id}/confirm`, {}, actor);
     if (!res.ok) return fail(res.status, { linkMessage: await edgeError(res) });
@@ -48,7 +44,7 @@ export const actions: Actions = {
   reject: async ({ request, fetch, locals }) => {
     const actor = formActor(locals);
     if (!actor) return fail(401, { linkMessage: needSession() });
-    const id = edgeId(await request.formData());
+    const id = parseEdgeId((await request.formData()).get('id'));
     if (!id) return fail(400, { linkMessage: t('docs.edge.noId') });
     const res = await sendJson(fetch, 'POST', `/api/edges/${id}/close`, { reason: 'rejected' }, actor);
     if (!res.ok) return fail(res.status, { linkMessage: await edgeError(res) });
