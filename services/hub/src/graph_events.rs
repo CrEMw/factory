@@ -15,13 +15,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
-use crate::{
-    AppError, bad,
-    callers::Caller,
-    meetings,
-    property_graph::{TEAMS_PARTS, VISIBLE},
-    tx::Actor,
-};
+use crate::{AppError, bad, callers::Caller, meetings, property_graph::visible_nodes, tx::Actor};
 
 pub(crate) const PATH: &str = "/api/graph-events";
 const CURSOR_PREFIX: &str = "v2.";
@@ -136,12 +130,12 @@ fn seal(key: &LessSafeKey, aad: &str, mut data: Vec<u8>) -> anyhow::Result<Strin
 
 // Old cursors keep their original history cutoff while using the new delivery order.
 const EVENTS: &str = "
-select e.delivery_position, e.kind, coalesce(transcript.public_id, src.public_id)
+select e.delivery_position, e.kind, coalesce(canonical.public_id, src.public_id)
 from graph.event e
 join visible src on src.id = e.node_id
 left join visible dst on dst.id = e.other_node_id
-left join teams_parts part on part.part_id = src.id
-left join visible transcript on transcript.id = part.transcript_id
+left join node_aliases a on a.source_id = src.id
+left join visible canonical on canonical.id = a.canonical_id
 where e.account = public.instance_account()
   and graph.visible(e.circle_labels)
   and (e.other_node_id is null or dst.id is not null)
@@ -202,7 +196,7 @@ pub(crate) async fn get(
     }
     let legacy = position.legacy.as_ref();
     let events: Vec<(i64, String, String)> =
-        sqlx::query_as(&format!("{VISIBLE}{TEAMS_PARTS}{EVENTS}"))
+        sqlx::query_as(&format!("{}{EVENTS}", visible_nodes()))
             .bind(&reader)
             .bind(position.delivered)
             .bind(tail)

@@ -125,16 +125,18 @@ test('a late artifact or a ticket catalog change triggers precise reprocessing',
     secret, fetchImpl,
     embed: async (texts) => { embeddings += 1; return texts.map(() => [1, 0]); },
   };
-  const legacyRevision = createHash('sha256').update(JSON.stringify(['meeting-evidence-3', input.model,
+  const revisionFor = (version) => createHash('sha256').update(JSON.stringify([version, input.model,
     input.dimensions, input.ticketProject, payload.series_title, payload.title, payload.starts_at,
     null, null, payload.readers, payload.captures])).digest('hex');
+  const previousRevision = revisionFor('meeting-evidence-4');
   const catalogRevision = createHash('sha256').update(JSON.stringify([{ legacy_id: 'EX-1', summary: ticketTitle }])).digest('hex');
   const path = '/api/meetings/eng/call';
   documents.set(path, { ...payload, properties: [
-    { key: 'source_revision', value: legacyRevision },
+    { key: 'source_revision', value: revisionFor('meeting-evidence-3') },
     { key: 'ticket_catalog_revision', value: catalogRevision },
   ] });
   assert.deepEqual(await publishMeetings(input), { published: 1, unchanged: 0, failed: 0 });
+  assert.equal(documents.get(path).properties.find(({ key }) => key === 'source_revision').value, previousRevision);
   assert.deepEqual(documents.get(path).captures[0].embedding, [1, 0]);
   assert.ok(documents.get(path).captures[0].properties.some(({ key, value }) => key === 'segment_count' && value === 1));
   payload.captures[0].properties = [{ key: 'capture_created_at', value: '2026-01-20T12:00:00Z' }];

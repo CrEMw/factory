@@ -11,19 +11,11 @@ const terms = (value) => new Set(words(value.replace(/\b[a-z0-9][a-z0-9.-]*\.(?:
 const orderedCaptures = (items) => [...items].sort((a, b) =>
   a.source.localeCompare(b.source) || a.external_id.localeCompare(b.external_id));
 
-export function meetingRevision(payload, { model, dimensions, ticketProject }) {
-  // Learning when an already imported artifact was created does not invalidate its embeddings.
-  const captures = orderedCaptures(payload.captures).map((capture) => {
-    if (capture.source !== 'teams') return capture;
-    const properties = capture.properties?.filter(({ key }) => key !== 'capture_created_at');
-    if (!properties || properties.length === capture.properties.length) return capture;
-    if (properties.length) return { ...capture, properties };
-    const { properties: _createdAt, ...content } = capture;
-    return content;
-  });
+export function meetingRevision(payload, { model, dimensions, ticketProject, captureForRevision }) {
+  const captures = orderedCaptures(payload.captures);
   const input = [VERSION, model, dimensions, ticketProject, payload.series_title, payload.title,
     payload.starts_at, payload.ends_at ?? null, payload.source_url ?? null,
-    [...payload.readers].sort(), captures];
+    [...payload.readers].sort(), captureForRevision ? captures.map(captureForRevision) : captures];
   if (payload.series_revision !== undefined) input.push(payload.series_revision);
   return hash(input);
 }
@@ -63,7 +55,8 @@ function meanEmbedding(segments) {
   return sums.map((sum) => sum / segments.length);
 }
 
-export async function enrichMeeting(payload, catalog, { embed, model, dimensions, ticketProject }) {
+export async function enrichMeeting(payload, catalog, options) {
+  const { embed, model, sourceRevision = meetingRevision(payload, options) } = options;
   const catalogByKey = new Map(catalog.map((ticket) => [ticket.legacy_id.toUpperCase(), ticket]));
   const titles = uniqueTitles(catalog);
   const captures = orderedCaptures(payload.captures).map((capture) => ({
@@ -129,7 +122,7 @@ export async function enrichMeeting(payload, catalog, { embed, model, dimensions
     embeddings: { series: vectors[0], occurrence: vectors[1] },
     properties: [
       property('analyzer_version', VERSION), property('embedding_model', model),
-      property('source_revision', meetingRevision(payload, { model, dimensions, ticketProject })),
+      property('source_revision', sourceRevision),
       property('has_ticket_discussion', [...ticketLinks.values()].some((link) => link.relation === 'discussed_in')),
       property('transcript_available', segments.length > 0),
     ],

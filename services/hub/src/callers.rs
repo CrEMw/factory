@@ -302,7 +302,7 @@ pub fn route_allowed(caller: &str, method: &Method, path: &str) -> bool {
             && (method == Method::PUT
                 || (path == crate::meetings::SERIES_PATH && method == Method::GET));
     }
-    if crate::meetings::is_private_transcript_route(path) {
+    if crate::transcripts::is_private_transcript_route(path) {
         return caller == "hub-web" && method == Method::POST;
     }
     if caller == crate::meetings::CALLER {

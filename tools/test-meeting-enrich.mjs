@@ -60,6 +60,10 @@ test('revision changes for captions, access and model, and ignores artifact arri
   const captures = [...payload.captures, { ...payload.captures[0], external_id: 'other' }];
   assert.equal(meetingRevision({ ...payload, captures }, params),
     meetingRevision({ ...payload, captures: [...captures].reverse() }, params));
+  const teams = { ...payload.captures[0], source: 'teams' };
+  const withTimestamp = { ...teams, properties: [{ key: 'capture_created_at', value: payload.starts_at }] };
+  assert.notEqual(meetingRevision({ ...payload, captures: [teams] }, params),
+    meetingRevision({ ...payload, captures: [withTimestamp] }, params));
 });
 
 test('only an unambiguous set of distinctive ticket title terms can add a mention', async () => {
