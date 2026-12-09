@@ -10,8 +10,12 @@ use serde::Deserialize;
 use super::model::{
     BlockEdge, Estimate, HalfDay, Plan, PlanConfig, PlanInput, Seq, Status, TaskIn, Zone,
 };
-use super::next::{OutsideTask, next_task};
+use super::next::{NextTask, OutsideTask};
 use super::{fever, plan};
+
+fn next_task(assignee: &str, plans: &[Plan], outside: &[OutsideTask]) -> NextTask {
+    super::next::next_task(assignee, plans, outside, &BTreeSet::new())
+}
 
 #[derive(Deserialize)]
 struct Fixture {
@@ -364,7 +368,33 @@ fn net(root: Seq, tasks: Vec<TaskIn>, edges: &[(Seq, Seq)]) -> PlanInput {
             .map(|&(src, dst)| BlockEdge { src, dst })
             .collect(),
         external: vec![],
+        unadmitted: BTreeSet::new(),
     }
+}
+
+#[test]
+fn incomplete_predecessor_withholds_its_dependency_chain() {
+    let mut input = net(
+        100,
+        vec![
+            t(1, "alice", 3),
+            doing(t(2, "alice", 2), 1),
+            t(3, "alice", 1),
+            t(4, "alice", 2),
+        ],
+        &[(1, 2), (2, 3)],
+    );
+    input.unadmitted.insert(1);
+    let p = plan(&input, None, 0, &PlanConfig::default());
+    assert!(p.task(1).unwrap().flags.contains("readiness_missing"));
+    for seq in [2, 3] {
+        assert!(p.task(seq).unwrap().flags.contains("blocked_by_readiness"));
+    }
+    for seq in [1, 2, 3] {
+        let task = p.task(seq).unwrap();
+        assert_eq!((task.start, task.end, task.ready), (None, None, false));
+    }
+    assert_eq!(next_task("alice", &[p], &[]).seq, Some(4));
 }
 
 fn approve(input: &PlanInput, today: HalfDay) -> super::model::Baseline {
@@ -801,6 +831,7 @@ fn to_input(gs: &[Gen], edges: &[(usize, usize)], dag: bool) -> PlanInput {
         tasks,
         blocks,
         external: vec![],
+        unadmitted: BTreeSet::new(),
     }
 }
 

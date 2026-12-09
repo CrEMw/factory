@@ -44,7 +44,7 @@ use opentelemetry::{KeyValue, global, metrics::Gauge};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgPool, types::Json as DbJson};
 use tracing::Instrument;
 
 use crate::{
@@ -255,6 +255,7 @@ pub fn build_input(
         tasks,
         blocks: blocks.into_iter().collect(),
         external,
+        unadmitted: BTreeSet::new(),
     }
 }
 
@@ -425,12 +426,99 @@ const EXTERNAL_SQL: &str = "select t.seq, t.code, t.status, \
         where c.account = (select public.instance_account()) and c.root_seq <> $2 and (x ->> 'seq')::int8 = t.seq) as forecast_end \
     from tickets t where t.seq = any($1) order by t.seq";
 
+#[derive(Deserialize)]
+struct TicketReadiness {
+    enforced: bool,
+    start_missing: Vec<String>,
+    ccpm_missing: Vec<String>,
+}
+
+fn readiness_sql(ticket: &str) -> String {
+    if crate::migrations::uses_baseline() {
+        format!("plan.ticket_readiness(public.instance_account(), {ticket})")
+    } else {
+        "'{\"enforced\":false,\"start_missing\":[],\"ccpm_missing\":[]}'::jsonb".into()
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct ScopeTask {
+    #[sqlx(flatten)]
+    row: TaskRow,
+    readiness: DbJson<TicketReadiness>,
+}
+
+#[derive(Serialize)]
+struct MissingInputs {
+    code: String,
+    missing: Vec<String>,
+}
+
+struct ScopeAdmission {
+    governed: bool,
+    missing: BTreeMap<i64, MissingInputs>,
+}
+
+impl ScopeAdmission {
+    fn for_tasks(tasks: &[ScopeTask]) -> Self {
+        let umbrellas: BTreeSet<_> = tasks
+            .iter()
+            .filter(|t| t.row.duplicates.is_none())
+            .filter_map(|t| t.row.part_of.filter(|parent| *parent != t.row.seq))
+            .collect();
+        let governed = tasks.iter().any(|t| t.readiness.enforced);
+        let missing = tasks
+            .iter()
+            .filter(|t| {
+                t.readiness.enforced
+                    && !t.readiness.ccpm_missing.is_empty()
+                    && matches!(t.row.status.as_str(), "open" | "doing")
+                    && t.row.duplicates.is_none()
+                    && !umbrellas.contains(&t.row.seq)
+            })
+            .map(|t| {
+                (
+                    t.row.seq,
+                    MissingInputs {
+                        code: t.row.code.clone(),
+                        missing: t.readiness.ccpm_missing.clone(),
+                    },
+                )
+            })
+            .collect();
+        Self { governed, missing }
+    }
+
+    fn require(&self) -> Result<(), AppError> {
+        if self.missing.is_empty() {
+            return Ok(());
+        }
+        Err(json_err(
+            StatusCode::CONFLICT,
+            json!({"error":"scope_not_ready","tickets":self.missing.values().collect::<Vec<_>>()}),
+        ))
+    }
+}
+
+async fn scope_tasks(conn: &mut PgConnection, root: i64) -> anyhow::Result<Vec<ScopeTask>> {
+    let readiness = readiness_sql("tasks.seq");
+    sqlx::query_as(&format!(
+        "select tasks.*, {readiness} as readiness from ({TASKS_SQL}) tasks"
+    ))
+    .bind(root)
+    .fetch_all(conn)
+    .instrument(telemetry::db_span("select scope tasks"))
+    .await
+    .context("select scope tasks")
+}
+
 /// Scope input, its settings and the live baseline.
 pub struct Loaded {
     pub scope: ScopeRow,
     pub cfg: PlanConfig,
     pub input: PlanInput,
     pub baseline: Option<(i64, Baseline)>,
+    admission: ScopeAdmission,
 }
 
 pub async fn local_now(conn: &mut PgConnection) -> anyhow::Result<NaiveDateTime> {
@@ -456,6 +544,17 @@ pub async fn load(conn: &mut PgConnection, root: i64) -> anyhow::Result<Option<L
     let Some(scope) = live_scope(conn, root).await? else {
         return Ok(None);
     };
+    let tasks = scope_tasks(conn, root).await?;
+    Ok(Some(load_scope(conn, scope, tasks).await?))
+}
+
+async fn load_scope(
+    conn: &mut PgConnection,
+    scope: ScopeRow,
+    tasks: Vec<ScopeTask>,
+) -> anyhow::Result<Loaded> {
+    let root = scope.root_seq;
+    let admission = ScopeAdmission::for_tasks(&tasks);
     let defaults: Vec<(String, i64)> = sqlx::query_as(
         "select tag, effort_sp::int8 from plan.type_default_estimate \
          where account = (select public.instance_account()) and valid_to is null order by tag",
@@ -472,12 +571,7 @@ pub async fn load(conn: &mut PgConnection, root: i64) -> anyhow::Result<Option<L
     .instrument(telemetry::db_span("select points"))
     .await
     .context("select points")?;
-    let tasks: Vec<TaskRow> = sqlx::query_as(TASKS_SQL)
-        .bind(root)
-        .fetch_all(&mut *conn)
-        .instrument(telemetry::db_span("select scope tasks"))
-        .await
-        .context("select scope tasks")?;
+    let tasks: Vec<_> = tasks.into_iter().map(|t| t.row).collect();
     let seqs: Vec<i64> = tasks.iter().map(|t| t.seq).collect();
     let edges: Vec<EdgeRow> = sqlx::query_as(EDGES_SQL)
         .bind(&seqs)
@@ -520,12 +614,15 @@ pub async fn load(conn: &mut PgConnection, root: i64) -> anyhow::Result<Option<L
         None => None,
     };
     let cfg = config(&scope, &defaults, &points);
-    Ok(Some(Loaded {
-        input: build_input(root, tasks, &edges, externals),
+    let mut input = build_input(root, tasks, &edges, externals);
+    input.unadmitted = admission.missing.keys().copied().collect();
+    Ok(Loaded {
+        input,
         scope,
         cfg,
         baseline,
-    }))
+        admission,
+    })
 }
 
 /// Projection against the live baseline (if any) for the day `today`.
@@ -1197,6 +1294,9 @@ async fn insert_scope(
     root: i64,
     v: &ScopeValues,
 ) -> Result<ScopeRow, AppError> {
+    if crate::migrations::uses_baseline() {
+        ScopeAdmission::for_tasks(&scope_tasks(conn, root).await?).require()?;
+    }
     sqlx::query(
         "insert into plan.scope (root_seq, due_date, mode, buffer_method, green_a_pct, red_a_pct, zone_slope_pct, \
          max_defaulted_pct) values ($1, $2, $3, $4, $5::int, $6::int, $7::int, $8::int)",
@@ -1329,7 +1429,10 @@ pub async fn get_plan(
     State(db): State<PgPool>,
     Path(root): Path<String>,
 ) -> Result<Json<Value>, AppError> {
-    let mut conn = db.acquire().await.context("acquire")?;
+    let mut conn = db
+        .begin_with("begin isolation level repeatable read read only")
+        .await
+        .context("begin plan snapshot")?;
     let seq = seq_of(&mut conn, &root).await?;
     let Some(scope) = live_scope(&mut conn, seq).await? else {
         return Err(no_scope());
@@ -1358,11 +1461,13 @@ pub async fn get_plan(
         .await
         .context("select baseline")?;
     // Before the first background computation (a new scope, a new algorithm version) the plan is computed on the fly and not written.
-    let (source, computed_at, today, plan) = match stored {
+    let tasks = scope_tasks(&mut conn, seq).await?;
+    let governed = ScopeAdmission::for_tasks(&tasks).governed;
+    let (source, computed_at, today, plan) = match stored.filter(|_| !governed) {
         Some((at, today, plan)) => ("stored", Some(at), today, plan),
         None => {
             let today = local_now(&mut conn).await?.date();
-            let l = load(&mut conn, seq).await?.ok_or_else(no_scope)?;
+            let l = load_scope(&mut conn, scope.clone(), tasks).await?;
             (
                 "live",
                 None,
@@ -1372,6 +1477,7 @@ pub async fn get_plan(
         }
     };
     let end_date = plan["end"].as_i64().map(date_of);
+    conn.commit().await.context("close plan snapshot")?;
     Ok(Json(json!({
         "root": scope.root,
         "scope": scope,
@@ -1462,6 +1568,7 @@ pub async fn approve(
     let Some(l) = load(&mut tx, seq).await? else {
         return Err(no_scope());
     };
+    l.admission.require()?;
     let plan = caught(&l.scope.root, || {
         ccpm::plan(&l.input, None, half_day_of(today), &l.cfg)
     })?;
@@ -1527,14 +1634,16 @@ pub struct NextOut {
     pub warnings: Vec<WarningOut>,
 }
 
-/// A person's task row outside plans: readiness over the whole graph (with `start_not_before`) and WSJF.
+/// A live candidate, loaded even when a cached copy is already in a scope plan.
 #[derive(sqlx::FromRow)]
-struct OutsideRow {
+struct NextRow {
     seq: i64,
     code: String,
     status: String,
+    assigned: bool,
     ready: bool,
     wsjf: Option<i64>,
+    readiness: DbJson<TicketReadiness>,
 }
 
 /// Current plans of all live scopes (current algorithm version only).
@@ -1560,16 +1669,30 @@ async fn current_plans(conn: &mut PgConnection) -> anyhow::Result<Vec<Plan>> {
 }
 
 /// Next task: doing or the best ready one by buffer zone and WSJF (ccpm::next) across plans and tasks outside them.
-pub fn next_for(person: &str, plans: &[Plan], outside: Vec<OutsideTask>) -> NextOut {
+fn next_for(
+    person: &str,
+    plans: &[Plan],
+    outside: Vec<OutsideTask>,
+    unavailable: &BTreeSet<i64>,
+) -> NextOut {
     let in_plans: BTreeSet<i64> = plans
         .iter()
-        .flat_map(|p| p.tasks.iter().filter(|t| t.a.is_some()).map(|t| t.seq))
+        .flat_map(|p| {
+            p.tasks
+                .iter()
+                .filter(|t| {
+                    t.a.is_some()
+                        || t.flags.contains("readiness_missing")
+                        || t.flags.contains("blocked_by_readiness")
+                })
+                .map(|t| t.seq)
+        })
         .collect();
     let outside: Vec<OutsideTask> = outside
         .into_iter()
         .filter(|t| !in_plans.contains(&t.seq))
         .collect();
-    let n = ccpm::next::next_task(person, plans, &outside);
+    let n = ccpm::next::next_task(person, plans, &outside, unavailable);
     let root_code = |root: i64| {
         plans
             .iter()
@@ -1614,7 +1737,10 @@ pub async fn next(
     if !people::valid_handle(person) {
         return Err(bad("person: handle of a person (e.g. alice)"));
     }
-    let mut conn = db.acquire().await.context("acquire")?;
+    let mut conn = db
+        .begin_with("begin isolation level repeatable read read only")
+        .await
+        .context("begin next task snapshot")?;
     let (known,): (bool,) = sqlx::query_as(
         "select exists (select 1 from graph.person where account = (select public.instance_account()) and handle = $1)",
     )
@@ -1628,28 +1754,91 @@ pub async fn next(
             json!({"error": "unknown_person"}),
         ));
     }
-    let plans = current_plans(&mut conn).await?;
-    let rows: Vec<OutsideRow> = sqlx::query_as(&format!(
-        "select tickets.seq, tickets.code, tickets.status, (true{ready}) as ready, {WSJF_SCORE} as wsjf \
+    let mut plans = current_plans(&mut conn).await?;
+    let cached: BTreeSet<_> = plans
+        .iter()
+        .flat_map(|p| &p.tasks)
+        .filter(|t| t.assignee.as_deref() == Some(person) && !t.status.finished())
+        .map(|t| t.seq)
+        .collect();
+    let readiness = readiness_sql("tickets.seq");
+    let rows: Vec<NextRow> = sqlx::query_as(&format!(
+        "select tickets.seq, tickets.code, tickets.status, a.assigned, (true{ready}) as ready, \
+         {WSJF_SCORE} as wsjf, {readiness} as readiness \
          from tickets \
-         join graph.ticket xt on xt.ticket_seq = tickets.seq \
-         join graph.edge xa on xa.src = xt.node_id and xa.rel = 'assigned_to' and xa.state = 'confirmed' \
-          and xa.valid_to is null \
-         join graph.person xp on xp.node_id = xa.dst and xp.handle = $1 \
+         join graph.ticket xt on (xt.account,xt.ticket_seq) = (public.instance_account(),tickets.seq) \
+         cross join lateral (select exists(select from graph.edge xa \
+           join graph.person xp on xp.node_id = xa.dst and xp.handle = $1 \
+           where xa.src = xt.node_id and xa.rel = 'assigned_to' and xa.state = 'confirmed' \
+             and xa.valid_to is null) as assigned) a \
          left join plan.ticket_estimate pe on pe.account = (select public.instance_account()) and pe.ticket_seq = tickets.seq \
           and pe.valid_to is null \
          left join plan.ticket_wsjf pw on pw.account = (select public.instance_account()) and pw.ticket_seq = tickets.seq \
           and pw.valid_to is null \
-         where tickets.status in ('open', 'doing') order by tickets.seq",
+         where (a.assigned and tickets.status in ('open', 'doing')) or tickets.seq = any($2) \
+         order by tickets.seq",
         ready = query::READY,
     ))
     .bind(person)
+    .bind(cached.into_iter().collect::<Vec<_>>())
     .fetch_all(&mut *conn)
     .instrument(telemetry::db_span("select person tasks"))
     .await
     .context("select person tasks")?;
+    let governed: BTreeSet<_> = rows
+        .iter()
+        .filter(|r| r.readiness.enforced)
+        .map(|r| r.seq)
+        .collect();
+    let mut governed_in_scopes = BTreeSet::new();
+    if !governed.is_empty() {
+        let live_roots: Vec<i64> =
+            sqlx::query_scalar("select plan.roots_of(public.instance_account(), $1)")
+                .bind(governed.iter().copied().collect::<Vec<_>>())
+                .fetch_one(&mut *conn)
+                .await
+                .context("find governed candidate scopes")?;
+        let mut refresh: BTreeSet<_> = live_roots.into_iter().collect();
+        // A task can have moved to another scope since the cached plan was computed.
+        refresh.extend(
+            plans
+                .iter()
+                .filter(|p| p.tasks.iter().any(|t| governed.contains(&t.seq)))
+                .map(|p| p.root),
+        );
+        plans.retain(|p| !refresh.contains(&p.root));
+        if !refresh.is_empty() {
+            let today = local_now(&mut conn).await?.date();
+            for root in refresh {
+                if let Some(loaded) = load(&mut conn, root).await? {
+                    let plan = caught(&loaded.scope.root, || compute(&loaded, today))?;
+                    governed_in_scopes.extend(
+                        plan.tasks
+                            .iter()
+                            .filter(|t| governed.contains(&t.seq))
+                            .map(|t| t.seq),
+                    );
+                    plans.push(plan);
+                }
+            }
+            plans.sort_by_key(|p| p.root);
+        }
+    }
+    let unavailable = rows
+        .iter()
+        .filter(|r| {
+            r.readiness.enforced
+                && (!r.assigned
+                    || !matches!(r.status.as_str(), "open" | "doing")
+                    || !r.readiness.start_missing.is_empty()
+                    || (governed_in_scopes.contains(&r.seq)
+                        && !r.readiness.ccpm_missing.is_empty()))
+        })
+        .map(|r| r.seq)
+        .collect();
     let outside = rows
         .into_iter()
+        .filter(|r| r.assigned && matches!(r.status.as_str(), "open" | "doing"))
         .map(|r| OutsideTask {
             seq: r.seq,
             code: r.code,
@@ -1659,7 +1848,8 @@ pub async fn next(
             wsjf: r.wsjf,
         })
         .collect();
-    Ok(Json(next_for(person, &plans, outside)))
+    conn.commit().await.context("close next task snapshot")?;
+    Ok(Json(next_for(person, &plans, outside, &unavailable)))
 }
 
 #[derive(Deserialize)]
@@ -2139,6 +2329,7 @@ mod tests {
             tasks: vec![t(1, "a"), root],
             blocks: vec![],
             external: vec![],
+            unadmitted: BTreeSet::new(),
         };
         let plan = ccpm::plan(&input, None, 0, &PlanConfig::default());
         // A row outside plans with the same seq and a larger WSJF does not override the plan task: it is already in it.
@@ -2158,10 +2349,15 @@ mod tests {
             ready: true,
             wsjf: None,
         };
-        let out = next_for("alice", std::slice::from_ref(&plan), vec![dup, other]);
+        let out = next_for(
+            "alice",
+            std::slice::from_ref(&plan),
+            vec![dup, other],
+            &BTreeSet::new(),
+        );
         assert_eq!(out.code.as_deref(), Some("a"));
         assert_eq!(out.scope.as_deref(), Some("r"));
-        let none = next_for("bob", &[plan], vec![]);
+        let none = next_for("bob", &[plan], vec![], &BTreeSet::new());
         assert_eq!(none.code, None);
     }
 }

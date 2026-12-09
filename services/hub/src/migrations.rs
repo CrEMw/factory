@@ -68,6 +68,11 @@ pub fn migrator() -> anyhow::Result<Migrator> {
     Ok(Source::from_env()?.migrator())
 }
 
+/// Readiness is available on installations that run the Factory baseline.
+pub(crate) fn uses_baseline() -> bool {
+    matches!(Source::from_env(), Ok(Source::Baseline))
+}
+
 /// The single baseline services/hub/baseline/1000_baseline.sql: what `hub migrate --adopt` records as applied.
 pub fn baseline() -> Migrator {
     let mut m = sqlx::migrate!("./baseline");
@@ -252,7 +257,7 @@ mod source_tests {
                 .iter()
                 .map(|x| x.version)
                 .collect::<Vec<_>>(),
-            (1000..=1023).collect::<Vec<_>>()
+            (1000..=1024).collect::<Vec<_>>()
         );
     }
 }

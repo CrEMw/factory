@@ -259,6 +259,7 @@ services/hub/baseline/1020_ticket_wsjf_property.sql
 services/hub/baseline/1021_plan_ticket_events.sql
 services/hub/baseline/1022_handoffs.sql
 services/hub/baseline/1023_jira_sprints.sql
+services/hub/baseline/1024_ticket_readiness.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/pg-schema.sql

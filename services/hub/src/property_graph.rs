@@ -74,6 +74,16 @@ const PROJECTED: &str = "
 )";
 
 fn nodes() -> String {
+    let readiness_fields = if crate::migrations::uses_baseline() {
+        "|| case when exists (
+             select from graph.property_definition d
+             where (d.account,d.node_kind,d.key) = (gt.account,'ticket','readiness')
+               and d.descriptor->>'storage' = 'native'
+         ) then jsonb_build_object('readiness', plan.ticket_readiness(gt.account,gt.ticket_seq))
+           else '{}'::jsonb end"
+    } else {
+        ""
+    };
     format!(
         "
 , filtered as (
@@ -91,6 +101,7 @@ select (select count(*) from filtered), coalesce(jsonb_agg(jsonb_build_object(
         when t.seq is not null then jsonb_build_object('code', t.code, 'summary', t.summary, 'legacy_id', t.legacy_id,
             'project', t.project, 'status', t.status, 'priority', t.priority, 'tags', t.tags)
             || coalesce(planning.fields, '{{}}'::jsonb)
+            {readiness_fields}
         {meeting_fields_case}
         when transcript.node_id is not null then transcript.fields
         when d.path is not null then jsonb_build_object('repo', d.repo, 'path', d.path, 'role', d.role)

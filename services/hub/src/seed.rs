@@ -23,6 +23,7 @@ use sqlx::{PgPool, types::Json};
 use crate::{meetings, migrations, people, tx};
 
 const MEETING_KNOWLEDGE_GRANTS: &str = "meeting-knowledge-grants.json";
+const TICKET_READINESS: &str = "ticket-readiness.json";
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(deny_unknown_fields)]
@@ -42,6 +43,7 @@ pub struct Seeds {
     /// `tracker.toml`: the tracker sync is on only with this file.
     pub tracker: Option<String>,
     pub delivery: Option<String>,
+    pub ticket_readiness: Option<String>,
     meeting_knowledge_grants: Option<Vec<MeetingKnowledgeGrant>>,
     /// `tickets/*.jsonl`: file name and text, in ascending name order.
     pub tickets: Vec<(String, String)>,
@@ -96,6 +98,7 @@ impl Seeds {
             repositories: file("repositories.toml")?,
             tracker: file("tracker.toml")?,
             delivery: file("delivery.json")?,
+            ticket_readiness: file(TICKET_READINESS)?,
             meeting_knowledge_grants: file(MEETING_KNOWLEDGE_GRANTS)?
                 .as_deref()
                 .map(parse_meeting_knowledge_grants)
@@ -117,6 +120,7 @@ impl Seeds {
             ("repositories.toml", &self.repositories),
             ("tracker.toml", &self.tracker),
             ("delivery.json", &self.delivery),
+            (TICKET_READINESS, &self.ticket_readiness),
         ]
         .into_iter()
         .filter(|(_, t)| t.is_some())
@@ -155,6 +159,37 @@ impl Seeds {
             .await
             .context("commit meeting knowledge grants seed")
     }
+}
+
+pub(crate) async fn sync_scoped_ticket_readiness(db: &PgPool) -> anyhow::Result<()> {
+    let Some(dir) = std::env::var_os("HUB_SEED_DIR").filter(|dir| !dir.is_empty()) else {
+        return Ok(());
+    };
+    let text = optional(&PathBuf::from(dir).join(TICKET_READINESS))?;
+    sync_ticket_readiness(db, text.as_deref()).await
+}
+
+pub(crate) async fn sync_ticket_readiness(db: &PgPool, text: Option<&str>) -> anyhow::Result<()> {
+    let Some(text) = text else {
+        return Ok(());
+    };
+    anyhow::ensure!(
+        migrations::uses_baseline(),
+        "ticket readiness requires baseline migration 1024"
+    );
+    let policies: Vec<serde_json::Value> =
+        serde_json::from_str(text).context("parse ticket-readiness.json")?;
+    let mut transaction = db.begin().await.context("begin ticket readiness seed")?;
+    tx::set_actor(&mut transaction, &tx::Actor::seed("ticket-readiness")).await?;
+    sqlx::query("select plan.replace_readiness_policies($1)")
+        .bind(Json(policies))
+        .execute(&mut *transaction)
+        .await
+        .context("replace ticket readiness policies")?;
+    transaction
+        .commit()
+        .await
+        .context("commit ticket readiness policies")
 }
 
 fn parse_meeting_knowledge_grants(text: &str) -> anyhow::Result<Vec<MeetingKnowledgeGrant>> {

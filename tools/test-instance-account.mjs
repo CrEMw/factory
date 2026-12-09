@@ -16,6 +16,7 @@ const hasOntology = migrations.some((file) => file.endsWith('_graph_ontology.sql
 const hasGraphEvents = migrations.some((file) => file.endsWith('_graph_events.sql'));
 const hasOntologyValidation = migrations.some((file) => file.endsWith('_ontology_validation.sql'));
 const hasHandoffs = migrations.some((file) => file.endsWith('_handoffs.sql'));
+const hasReadiness = migrations.some((file) => file.endsWith('_ticket_readiness.sql'));
 const root = new URL('../', import.meta.url);
 const read = (path) => readFile(new URL(path, root), 'utf8');
 const code = (c) => (e) => e.code === c;
@@ -58,7 +59,7 @@ await test('every account column defaults to public.instance_account()', async (
   const { sql } = await fresh(t);
   const tables = await accountTables(sql);
   const expected = (hasMeetings ? 24 : 19) + Number(hasOntology) + Number(hasGraphEvents)
-    + Number(hasOntologyValidation) + Number(hasMeetingMentions) + Number(hasMeetingKnowledge);
+    + Number(hasOntologyValidation) + Number(hasMeetingMentions) + Number(hasMeetingKnowledge) + Number(hasReadiness);
   assert.equal(tables.length, expected, tables.map((x) => x.t).join(' '));
   for (const { t: name, d } of tables) assert.match(d ?? '', /^(public\.)?instance_account\(\)$/, name);
   assert.deepEqual(
@@ -175,6 +176,11 @@ await test('a fresh base with account demo writes demo rows in every table and p
       await as('meeting-knowledge-grants', 'seed');
       await sql(`SELECT graph.replace_meeting_knowledge_grants('[{"series":"synthetic","occurrence":"first","person":"alice"}]')`);
     }
+  }
+
+  if (hasReadiness) {
+    await as('ticket-readiness', 'seed');
+    await sql(`SELECT plan.replace_readiness_policies('[{"project":"readiness-fixture"}]')`);
   }
 
   const demo = await countBy(sql, tables, 'demo');

@@ -35,7 +35,7 @@ against that row at startup.
 | `HUB_ADOPT_CHECKSUMS` | none | `hub migrate --adopt` | Expected journal of the migration chain, one `<version> <sha384 hex>` per line, see [migrations.md](migrations.md). |
 | `HUB_CALLERS_DIR` | unset | `hub` | Directory of caller secrets: one file per caller, the file name is the caller name, the content its secret. Reread every 30 seconds. The chart mounts it at `/var/run/secrets/hub-callers`. |
 | `HUB_CALLERS_REQUIRED` | `false` | `hub` | `true` or `1`: refuse to start without caller secrets. Without secrets and without this flag, `/api` is open to anyone who reaches the port (local runs only). The chart sets `true`. |
-| `HUB_SEED_DIR` | unset | `hub` | Directory with seed files (`people.toml`, `components.toml`, `scopes.toml`, `repositories.toml`, `tracker.toml`, `delivery.json`, `tickets/*.jsonl`, `links/*.jsonl`), see `examples/seed` and [Tracker sync](#tracker-sync). |
+| `HUB_SEED_DIR` | unset | `hub` | Directory with seed files (`people.toml`, `components.toml`, `scopes.toml`, `repositories.toml`, `tracker.toml`, `delivery.json`, `ticket-readiness.json`, `tickets/*.jsonl`, `links/*.jsonl`), see `examples/seed` and [Tracker sync](#tracker-sync). |
 | `HUB_SEED_REQUIRED` | `false` | `hub` | `true` or `1`: fail the start when the seed directory is missing or empty. |
 | `HUB_DEFAULT_DOCS_REPO` | unset | `hub` | `owner/name` used by `GET /api/documents/<path>` without `?repo=`. Unset: such a request answers 400 `repo_required`. A bad shape fails the start. |
 
@@ -109,6 +109,33 @@ document, mailbox, and meeting JSON operations retain their established argument
 meeting pages call those operations through the same authenticated GraphQL executor as MCP. Use the generic typed
 graph operations for new graph clients. Migrate each caller to a typed equivalent before removing its compatibility
 operation. Scheduled source adapters keep their signed ingestion contracts and write through the Hub domain modules.
+
+#### Ticket readiness
+
+The installation can enable ticket readiness by project using the baseline migration and `ticket-readiness.json`
+in `HUB_SEED_DIR`. For example, `[{"project":"apps"}]` enables it for the `apps` project. The file replaces the
+configured project list. Use `[]` to clear it. If the file is absent, any existing policies remain in effect.
+Native tickets use the home circle in scoped mode. Per-circle policies require native ticket ownership and planning
+operations that support circles.
+
+Ticket properties capture `intent` as outcome text or a governing reference, and `definition_of_done` as a list of
+verifiable criteria. Record reviewed dependencies with `dependencies_declared: true` and confirmed `blocks` edges
+from each predecessor to the blocked ticket. This also records an explicit empty set when there are no predecessors.
+Supply current cost-of-delay inputs and a positive story-point estimate through the existing planning operations.
+Read `Ticket.readiness` in the generated graph alongside `Ticket.wsjf`. It reports missing inputs for planning,
+starting, closing, and Critical Chain admission. Incomplete intake stays visible in the graph and backlog.
+
+`readyTickets`, `nextTask`, and the transition to `doing` check governed work against current inputs and predecessors.
+Moving work already in progress or done into a governed project checks the requirements for that status.
+Trusted Jira imports preserve the source status. The read checks still apply before Hub recommends imported work.
+Closing a governed item requires a `definition_of_done_evidence` object keyed by the exact criteria, with a source
+reference for each. Use an `https://`, `http://`, `hub://`, or `ci://` reference to the verification record.
+
+For Critical Chain, specify a resource through the confirmed assignee relation. An open task needs its positive
+aggressive estimate in working half-days. Work already started needs a positive remaining estimate recorded at or
+after the latest start. An unfinished predecessor can be scheduled first and blocks starting the dependent item.
+The tracker mirrors Jira sprint membership as source data. The readiness result provides the Hub-side admission check
+without changing membership in Jira.
 
 #### Cross-session handoffs
 

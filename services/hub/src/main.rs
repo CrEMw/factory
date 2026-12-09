@@ -48,7 +48,10 @@ use axum::{
     routing::{get, patch, post, put},
 };
 use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{
+    PgPool,
+    postgres::{PgDatabaseError, PgPoolOptions},
+};
 use tokio::signal::unix::{SignalKind, signal};
 use tracing::Instrument;
 
@@ -183,6 +186,15 @@ impl IntoResponse for AppError {
             Self::Internal(err) => {
                 if let Some(sqlx::Error::Database(cause)) = err.downcast_ref::<sqlx::Error>() {
                     match cause.code().as_deref() {
+                        Some("P0R01") => {
+                            let missing: Vec<String> = cause.try_downcast_ref::<PgDatabaseError>()
+                                .and_then(PgDatabaseError::detail)
+                                .and_then(|detail| serde_json::from_str(detail).ok())
+                                .unwrap_or_default();
+                            return (StatusCode::CONFLICT, Json(serde_json::json!({
+                                "error":"ticket_not_ready", "message":cause.message(), "missing":missing
+                            }))).into_response();
+                        }
                         Some("GPRVL") => return (
                             StatusCode::UNPROCESSABLE_ENTITY,
                             Json(serde_json::json!({"error":"ontology_validation", "message":cause.message()})),
@@ -751,6 +763,9 @@ async fn start_legacy(
     delivery_graph::seed(db, seeds.delivery.as_deref())
         .await
         .context("seed delivery graph")?;
+    seed::sync_ticket_readiness(db, seeds.ticket_readiness.as_deref())
+        .await
+        .context("seed ticket readiness policy")?;
     // Initial plan scopes: after links, so that children are already linked; does not create the database.
     plan_seed::seed(db, seeds.scopes.as_deref())
         .await
@@ -822,6 +837,7 @@ async fn run() -> anyhow::Result<()> {
             callers.names().iter().any(|name| name == "hub-web"),
             "circle mode requires a verified hub-web caller"
         );
+        seed::sync_scoped_ticket_readiness(&db).await?;
         None
     } else {
         start_legacy(&db, &config.account).await?
