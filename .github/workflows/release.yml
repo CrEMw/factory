@@ -1,11 +1,12 @@
 # Release of a tag vX.Y.Z (docs/releasing.md): images hub, hub-web and tools for linux/amd64 and linux/arm64 in
 # ghcr.io/cremw/factory-hub, factory-hub-web and factory-tools, an SPDX SBOM and build provenance as attestations,
 # keyless cosign signatures, the chart in oci://ghcr.io/cremw/charts, and the digests in the GitHub Release. A tag
-# is created only with `gh release create`.
+# is created with `gh release create`, manually for stable releases or by publish-main.yml for main builds.
 name: release
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:
@@ -18,8 +19,51 @@ env:
   SYFT_VERSION: 1.57.0
   HELM_VERSION: 4.3.0
 jobs:
+  artifact:
+    if: github.repository == 'CrEMw/factory' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Qualify artifact version
+        id: version
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_NAME" == v* ]]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF_NAME" =~ ^main-([1-9][0-9]*)-([0-9a-f]{40})$ ]]
+          ci_run="${BASH_REMATCH[1]}"
+          [[ "${BASH_REMATCH[2]}" == "$GITHUB_SHA" ]]
+          ancestry="$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...main" --jq .status)"
+          [[ "$ancestry" == identical || "$ancestry" == ahead ]]
+          ci_runs="$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
+            -f branch=main -f event=push -f "head_sha=$GITHUB_SHA")"
+          jq -e --arg run "$ci_run" --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" \
+            'any(.workflow_runs[]; (.run_number | tostring) == $run and .conclusion == "success"
+              and .head_repository.full_name == $repo and .head_branch == "main"
+              and .event == "push" and .head_sha == $sha)' \
+            <<< "$ci_runs" >/dev/null
+          receipt="$(gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" \
+            --json isDraft,isPrerelease,targetCommitish,body)"
+          jq -e --arg sha "$GITHUB_SHA" '.isPrerelease and (.isDraft | not) and .targetCommitish == $sha' \
+            <<< "$receipt" >/dev/null
+          # A duplicate dispatch must not replace the completed signed artifacts.
+          if jq -e '.body | startswith("Images and chart, by digest:\n")' <<< "$receipt" >/dev/null; then
+            exit 0
+          fi
+          echo "version=0.0.0-main.$ci_run.sha$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+
   images:
-    if: github.repository == 'CrEMw/factory'
+    needs: artifact
+    if: needs.artifact.outputs.version != ''
     strategy:
       matrix:
         include:
@@ -47,14 +91,14 @@ jobs:
         env:
           DAGGER_NO_NAG: "1"
           GHCR_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.artifact.outputs.version }}
           ACTOR: ${{ github.actor }}
         run: |
-          dagger call publish --source=. --registry="$REGISTRY" --tag="${TAG#v}-${{ matrix.arch }}" \
+          dagger call publish --source=. --registry="$REGISTRY" --tag="$VERSION-${{ matrix.arch }}" \
             --username="$ACTOR" --password=env://GHCR_TOKEN --platform=linux/${{ matrix.arch }}
 
   release:
-    needs: images
+    needs: [artifact, images]
     if: github.repository == 'CrEMw/factory'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -92,14 +136,14 @@ jobs:
       - name: Multi-arch index, SBOM and signatures
         id: images
         env:
-          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.artifact.outputs.version }}
         run: |
-          v="${TAG#v}"
           : >"$RUNNER_TEMP/digests.txt"
           for c in hub hub-web tools; do
             img="$REGISTRY/factory-$c"
-            docker buildx imagetools create -t "$img:$v" "$img:$v-amd64" "$img:$v-arm64"
-            digest="$(docker buildx imagetools inspect "$img:$v" --format '{{json .Manifest}}' | jq -r .digest)"
+            docker buildx imagetools create -t "$img:$VERSION" "$img:$VERSION-amd64" "$img:$VERSION-arm64"
+            digest="$(docker buildx imagetools inspect "$img:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)"
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
             syft "$img@$digest" -o spdx-json="$RUNNER_TEMP/sbom-$c.spdx.json"
             cosign sign --yes "$img@$digest"
             cosign attest --yes --type spdxjson --predicate "$RUNNER_TEMP/sbom-$c.spdx.json" "$img@$digest"
@@ -107,15 +151,17 @@ jobs:
             echo "$(echo "$c" | tr - _)=$digest" >>"$GITHUB_OUTPUT"
           done
       - name: Chart
+        id: chart
         env:
-          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.artifact.outputs.version }}
         run: |
-          v="${TAG#v}"
-          helm package deploy/chart --version "$v" --app-version "$v" -d "$RUNNER_TEMP"
-          out="$(helm push "$RUNNER_TEMP/factory-$v.tgz" "oci://$REGISTRY/charts" 2>&1)"; echo "$out"
+          helm package deploy/chart --version "$VERSION" --app-version "$VERSION" -d "$RUNNER_TEMP"
+          out="$(helm push "$RUNNER_TEMP/factory-$VERSION.tgz" "oci://$REGISTRY/charts" 2>&1)"; echo "$out"
           digest="$(echo "$out" | awk '/^Digest:/ {print $2}')"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           cosign sign --yes "$REGISTRY/charts/factory@$digest"
-          echo "$REGISTRY/charts/factory:$v@$digest" >>"$RUNNER_TEMP/digests.txt"
+          echo "$REGISTRY/charts/factory:$VERSION@$digest" >>"$RUNNER_TEMP/digests.txt"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - name: Build provenance of factory-hub
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -133,6 +179,13 @@ jobs:
         with:
           subject-name: ${{ env.REGISTRY }}/factory-tools
           subject-digest: ${{ steps.images.outputs.tools }}
+          push-to-registry: true
+      - name: Build provenance of Factory chart
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/charts/factory
+          subject-digest: ${{ steps.chart.outputs.digest }}
           push-to-registry: true
       - name: GitHub Release notes
         env:
