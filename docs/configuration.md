@@ -109,6 +109,29 @@ meeting pages call those operations through the same authenticated GraphQL execu
 graph operations for new graph clients. Migrate each caller to a typed equivalent before removing its compatibility
 operation. Scheduled source adapters keep their signed ingestion contracts and write through the Hub domain modules.
 
+#### Cross-session handoffs
+
+Use the existing `createNode` mutation with the `handoff` label and a caller-stable `requestKey`. Supply the existing
+ticket code, source and destination session references, and the requesting message's reference, timestamp and text.
+Include the source author when verified. The Hub separately records the signed-in submitting identity. An optional
+decision with its source reference links to the project, ticket and requesting message. The handoff and delivery
+outbox commit together. Submitting the same request returns the same handoff.
+
+Use `edges(node: ...)` to read the handoff's work, sessions, request and evidence. The ticket's scope and the submitting
+identity apply to the handoff, its related source records, and change events. The legacy ticket history excludes these
+private edges. The Hub requires a write reason from the MCP claim or the authenticated graph input.
+
+A dispatcher uses `updateNode` with the handoff ID, a distinct `eventKey` and the transition. A successful `claim` on
+a queued record grants one dispatch attempt. A replayed claim returns a conflict. Record the provider's receipt as
+`accepted`. Record `delivered` only with evidence from the destination, followed by `acknowledged` with a separate
+source reference. Record `completed` and `released` with evidence. Verification and deployment evidence require the
+exact revision. An optional `observedAt` preserves the original event time when backfilling.
+
+After an uncertain send, check the destination for the handoff marker before changing state. A confirmed match can
+record delivery even when the provider's acceptance response was lost. Keep an unconfirmed attempt in `dispatching`.
+Returning it to the queue requires a human to record evidence that the earlier attempt did not send. Dispatch
+messages carry the handoff reference so the receiver can read authorized source material from the Hub.
+
 #### Circles in one home
 
 Provision circles while Hub is stopped, then start a build that supports circle access. The installation owner sets one home in

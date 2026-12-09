@@ -12,6 +12,7 @@ mod graph;
 mod graph_events;
 mod graph_records;
 mod graph_view;
+mod handoffs;
 mod logins;
 mod mailbox;
 mod meeting_knowledge;

@@ -63,8 +63,8 @@ pub(crate) const EDGE_PROPERTIES: &str = "
 
 // Shape support only. Actual endpoints, membership and row policies are checked at write time.
 pub(crate) const GENERIC_EDGE_LINKABLE: &str = "
-    r.src_kind not in ('meeting_series', 'transcript')
-    and r.dst_kind not in ('meeting_series', 'transcript')
+    r.src_kind not in ('meeting_series', 'transcript', 'handoff', 'work_session', 'work_message', 'work_evidence', 'work_decision')
+    and r.dst_kind not in ('meeting_series', 'transcript', 'handoff', 'work_session', 'work_message', 'work_evidence', 'work_decision')
     and (r.src_kind, r.rel, r.dst_kind) not in (
         ('repository', 'in_project', 'project'),
         ('pull_request', 'in_repository', 'repository'),

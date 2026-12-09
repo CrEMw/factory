@@ -13,7 +13,7 @@ use sqlx::{PgPool, types::Json as DbJson};
 use crate::{
     AppError, bad,
     callers::Caller,
-    graph, logins,
+    graph, handoffs, logins,
     tx::{self, Actor},
 };
 
@@ -90,6 +90,20 @@ pub(crate) async fn create_node(
         return Err(bad("invalid graph label"));
     }
     check_name(&input.name)?;
+    if input.label == handoffs::KIND {
+        if input.circle_labels.is_some() || input.writer_circle.is_some() {
+            return Err(bad("handoff scope comes from its ticket"));
+        }
+        let (created, record) = handoffs::queue(&db, &actor, &input.name, input.properties).await?;
+        return Ok((
+            if created {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            },
+            Json(record),
+        ));
+    }
     let mut tx = tx::begin(&db, &actor).await?;
     let node = sqlx::query_as(
         "insert into graph.node (account, kind, key, name, properties, circle_labels, writer_circle) \
@@ -131,6 +145,28 @@ pub(crate) async fn patch_node(
         check_name(name)?;
     }
     let mut tx = tx::begin(&db, &actor).await?;
+    if input
+        .properties
+        .as_ref()
+        .is_some_and(|properties| properties.contains_key("transition"))
+        && sqlx::query_scalar(
+            "select exists(select from graph.node where kind='handoff' and retired_at is null \
+             and (case when graph.scoped() then scope_id::text else id::text end)=$1)",
+        )
+        .bind(&id)
+        .fetch_one(&mut *tx)
+        .await
+        .context("resolve graph transition target")?
+    {
+        // The domain handler still requires a visible handoff belonging to this actor.
+        if input.name.is_some() {
+            return Err(bad("a handoff transition cannot rename the record"));
+        }
+        tx.commit().await.context("close graph transition lookup")?;
+        return handoffs::advance(&db, &actor, &id, input.properties.unwrap())
+            .await
+            .map(Json);
+    }
     let node = sqlx::query_as(
         "update graph.node n set name = coalesce($2, n.name), \
          properties = n.properties || coalesce($3, '{}'::jsonb) \
@@ -438,5 +474,162 @@ mod pg_tests {
             missing,
             Err(AppError::Client(StatusCode::NOT_FOUND, _))
         ));
+    }
+}
+
+#[cfg(test)]
+mod handoff_pg_tests {
+    use super::*;
+    use axum::response::IntoResponse;
+    use serde_json::json;
+
+    #[tokio::test]
+    #[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
+    async fn graph_handoff_is_durable_private_and_delivered_once() {
+        let db = crate::pg_tests::db().await;
+        let mut reporter = actor("human", "user:handoff-reporter");
+        reporter.meta = Some(json!({"claim":{"why":"Verify the handoff contract"}}));
+        let mut seed = tx::begin(&db, &reporter).await.unwrap();
+        sqlx::query("insert into public.tickets(project, code, summary) values ('work-probe','handoff-probe','Handoff fixture')")
+            .execute(&mut *seed).await.unwrap();
+        seed.commit().await.unwrap();
+
+        let request = json!({"label":"handoff","name":"Ticket transfer","properties":{
+            "request_key":"request-1","ticket_code":"handoff-probe",
+            "source_session":"codex:source","destination_session":"codex:target",
+            "message_ref":"codex:message-1","message_at":"2026-01-02T03:04:05Z","message_text":"Example task brief",
+            "decision":"Use the shared graph","decision_ref":"codex:decision-1"
+        }});
+        let create = || {
+            create_node(
+                State(db.clone()),
+                Extension(Caller("hub-web".into())),
+                reporter.clone(),
+                Json(serde_json::from_value(request.clone()).unwrap()),
+            )
+        };
+        let (status, Json(queued)) = create().await.unwrap();
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(queued.properties["delivery_state"], "queued");
+        let (status, Json(replay)) = create().await.unwrap();
+        assert_eq!((status, replay.id), (StatusCode::OK, queued.id.clone()));
+
+        // The transaction handling the original request is over. Independent dispatchers
+        // race from separate connections. Only the winner may call the destination.
+        let transition = |who: Actor, input: Value| {
+            patch_node(
+                State(db.clone()),
+                Extension(Caller("hub-web".into())),
+                who,
+                Path(queued.id.clone()),
+                Json(serde_json::from_value(json!({"properties":input})).unwrap()),
+            )
+        };
+        let (a, b) = tokio::join!(
+            transition(
+                reporter.clone(),
+                json!({"transition":"claim","event_key":"claim-1"})
+            ),
+            transition(
+                reporter.clone(),
+                json!({"transition":"claim","event_key":"claim-2"})
+            )
+        );
+        assert_ne!(a.is_ok(), b.is_ok());
+        assert_eq!(
+            a.err().or(b.err()).unwrap().into_response().status(),
+            StatusCode::CONFLICT
+        );
+        let fake_receipt =
+            json!({"transition":"accepted","event_key":"accepted-1","receipt":"source:receipt"});
+        assert_eq!(
+            transition(actor("human", "user:outside"), fake_receipt.clone())
+                .await
+                .unwrap_err()
+                .into_response()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        let mut outside = tx::begin(&db, &actor("human", "user:outside"))
+            .await
+            .unwrap();
+        for table in ["graph.handoff_outbox", "graph.handoff_event"] {
+            let count: i64 = sqlx::query_scalar(&format!("select count(*) from {table}"))
+                .fetch_one(&mut *outside)
+                .await
+                .unwrap();
+            assert_eq!(count, 0);
+        }
+        let hidden: i64 =
+            sqlx::query_scalar("select count(*) from graph.node where work_owner is not null")
+                .fetch_one(&mut *outside)
+                .await
+                .unwrap();
+        assert_eq!(hidden, 0);
+        let leaked_history: i64 = sqlx::query_scalar("select count(*) from public.ticket_change where field in ('edge:handoff_ticket','edge:ticket_implements')")
+            .fetch_one(&mut *outside).await.unwrap();
+        assert_eq!(leaked_history, 0);
+        outside.commit().await.unwrap();
+
+        let (evidence, source_revision) = ("https://example.com/pull/1", "0123456789abcdef");
+        for (input, state) in [
+            (fake_receipt.clone(), "accepted"),
+            (fake_receipt, "accepted"),
+            (
+                json!({"transition":"delivered","event_key":"delivered-1",
+                "evidence":[{"kind":"delivery","source_ref":"codex:delivered-message-1"}]}),
+                "delivered",
+            ),
+            (
+                json!({"transition":"acknowledged","event_key":"ack-1",
+                    "evidence":[{"kind":"acknowledgement","source_ref":"codex:ack-1"}]}),
+                "acknowledged",
+            ),
+            (
+                json!({"transition":"completed","event_key":"done-1",
+                "evidence":[{"kind":"pull_request","source_ref":evidence,"revision":source_revision},
+                    {"kind":"verification","source_ref":"https://example.com/check/1","revision":source_revision}]}),
+                "completed",
+            ),
+            (
+                json!({"transition":"released","event_key":"release-1",
+                "evidence":[{"kind":"deployment","source_ref":"https://example.com/deploy/1","revision":source_revision}]}),
+                "released",
+            ),
+        ] {
+            let Json(node) = transition(reporter.clone(), input).await.unwrap();
+            assert_eq!(node.id, queued.id);
+            assert_eq!(node.properties["delivery_state"], state);
+        }
+        let mut reader = tx::begin(&db, &reporter).await.unwrap();
+        let count: i64 =
+            sqlx::query_scalar("select count(*) from graph.handoff_event where node_id=$1")
+                .bind(queued.id.parse::<i64>().unwrap())
+                .fetch_one(&mut *reader)
+                .await
+                .unwrap();
+        assert_eq!(count, 7);
+        let relations: Vec<String> =
+            sqlx::query_scalar("select rel from graph.edge where src=$1 order by rel")
+                .bind(queued.id.parse::<i64>().unwrap())
+                .fetch_all(&mut *reader)
+                .await
+                .unwrap();
+        assert_eq!(
+            relations,
+            [
+                "handoff_decision",
+                "handoff_destination",
+                "handoff_evidence",
+                "handoff_evidence",
+                "handoff_evidence",
+                "handoff_evidence",
+                "handoff_evidence",
+                "handoff_request",
+                "handoff_source",
+                "handoff_ticket"
+            ]
+        );
+        reader.commit().await.unwrap();
     }
 }
