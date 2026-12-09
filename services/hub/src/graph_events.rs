@@ -248,6 +248,92 @@ mod pg_tests {
         .0
     }
 
+    async fn assert_planning_events(db: &PgPool, owner: &PgPool) {
+        let reader = Actor {
+            id: "user:reader".into(),
+            kind: "human".into(),
+            meta: None,
+        };
+        let (seq, node_id, scoped_id): (i64, String, String) = sqlx::query_as(
+            "select t.seq, n.id::text, n.scope_id::text from public.tickets t \
+             join graph.ticket gt on gt.ticket_seq = t.seq \
+             join graph.node n on (n.account, n.id) = (gt.account, gt.node_id) \
+             where t.code = 'edge-source'",
+        )
+        .fetch_one(owner)
+        .await
+        .unwrap();
+        let check_event = |page: &Value, id: &str| {
+            let items = page["items"].as_array().unwrap();
+            assert_eq!(items.len(), 1, "expected one ticket invalidation: {page}");
+            assert_eq!(items[0]["kind"], "ticket");
+            assert_eq!(items[0]["nodeId"], id);
+        };
+        let mut writer = tx::begin(db, &reader).await.unwrap();
+        sqlx::query("insert into plan.ticket_estimate (ticket_seq, effort_sp) values ($1, 5)")
+            .bind(seq)
+            .execute(&mut *writer)
+            .await
+            .unwrap();
+        writer.commit().await.unwrap();
+
+        let before = poll(db, "reader", None, 100).await;
+        let mut writer = tx::begin(db, &reader).await.unwrap();
+        sqlx::query(
+            "insert into plan.ticket_wsjf (ticket_seq, business_value, time_criticality, risk_opportunity) \
+             values ($1, 5, 3, 2)",
+        )
+        .bind(seq)
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+        let pending = poll(db, "reader", Some(&before["cursor"]), 100).await;
+        assert_eq!(pending["items"], json!([]));
+        writer.commit().await.unwrap();
+        let changed = poll(db, "reader", Some(&pending["cursor"]), 100).await;
+        check_event(&changed, &node_id);
+
+        sqlx::raw_sql(
+            "insert into graph.circle (id, home) values ('home', true); \
+             insert into graph.circle_member (circle, principal) values ('home','user:reader');",
+        )
+        .execute(owner)
+        .await
+        .unwrap();
+        let signed_in = poll(db, "reader", None, 100).await;
+        let outsider = poll(db, "outside", None, 100).await;
+        let mut writer = tx::begin(owner, &reader).await.unwrap();
+        // The tickets foreign key alone would also accept this sequence under another account.
+        sqlx::query(
+            "insert into plan.ticket_estimate (account, ticket_seq, effort_sp) \
+             values ('other', $1, 8), (public.instance_account(), $1, 2)",
+        )
+        .bind(seq)
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+        writer.commit().await.unwrap();
+        let changed = poll(db, "reader", Some(&signed_in["cursor"]), 100).await;
+        check_event(&changed, &scoped_id);
+        let denied = poll(db, "outside", Some(&outsider["cursor"]), 100).await;
+        assert_eq!(denied["items"], json!([]));
+
+        let mut writer = tx::begin(owner, &reader).await.unwrap();
+        sqlx::query(
+            "update plan.ticket_estimate set valid_to = now() \
+             where account = public.instance_account() and ticket_seq = $1 and valid_to is null",
+        )
+        .bind(seq)
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+        writer.commit().await.unwrap();
+        check_event(
+            &poll(db, "reader", Some(&changed["cursor"]), 100).await,
+            &scoped_id,
+        );
+    }
+
     #[tokio::test]
     #[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
     async fn events_deliver_committed_writes_and_check_both_edge_ends() {
@@ -554,6 +640,9 @@ mod pg_tests {
         assert_eq!(edited["items"].as_array().unwrap().len(), 1);
         assert_eq!(edited["items"][0]["nodeId"], document_id);
 
+        let owner = PgPool::connect(&scoped_uri).await.unwrap();
+        assert_planning_events(&db, &owner).await;
+        owner.close().await;
         db.close().await;
         sqlx::query(&format!("drop database {name}"))
             .execute(&admin)

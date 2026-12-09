@@ -15,7 +15,7 @@
 use anyhow::Context;
 use axum::{
     Extension, Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
 };
 use serde::{Deserialize, Serialize};
@@ -51,15 +51,57 @@ pub struct NewEdge {
 
 pub(crate) const EDGE_BY_ID_PATH: &str = "/api/property-graph/edges";
 
+// A declared stored state owns the key even when the record omits it.
+pub(crate) const EDGE_PROPERTIES: &str = "
+    graph.project_properties(e.rel, e.src_kind, e.dst_kind, e.circle_labels,
+        case when exists (
+            select from graph.property_definition d
+            where (d.account,d.rel,d.src_kind,d.dst_kind) = (e.account,e.rel,e.src_kind,e.dst_kind)
+              and d.key = 'state' and d.descriptor->>'storage' is distinct from 'native'
+              and (not graph.scoped() or graph.property_applies(d, e.circle_labels))
+        ) then e.properties else e.properties || jsonb_build_object('state', e.state) end)";
+
+// Shape support only. Actual endpoints, membership and row policies are checked at write time.
+pub(crate) const GENERIC_EDGE_LINKABLE: &str = "
+    r.src_kind not in ('meeting_series', 'transcript')
+    and r.dst_kind not in ('meeting_series', 'transcript')
+    and (r.src_kind, r.rel, r.dst_kind) not in (
+        ('repository', 'in_project', 'project'),
+        ('pull_request', 'in_repository', 'repository'),
+        ('pull_request', 'tracks', 'jira_issue'),
+        ('pull_request', 'from_replit_task', 'replit_task')
+    )
+    and (not graph.scoped() or not (r.single or r.acyclic
+        or r.rel in ('assigned_to', 'part_of', 'duplicates', 'component_of')))
+    and not exists (
+        select from graph.property_definition d
+        where (d.account,d.rel,d.src_kind,d.dst_kind) = (r.account,r.rel,r.src_kind,r.dst_kind)
+          and d.key <> 'state' and d.descriptor->>'storage' = 'native'
+          and d.descriptor->'required' = 'true'::jsonb
+    )";
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct NewEdgeById {
     from: String,
     to: String,
     label: String,
+    expected_from_label: Option<String>,
+    expected_to_label: Option<String>,
     state: Option<String>,
     name: Option<String>,
     properties: Option<Value>,
+}
+
+#[derive(Default, Deserialize)]
+pub(crate) struct EdgeResponseQuery {
+    representation: Option<EdgeRepresentation>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum EdgeRepresentation {
+    Graph,
 }
 
 #[derive(Deserialize)]
@@ -280,28 +322,47 @@ pub async fn create_edge(
 ) -> Result<(StatusCode, Json<Edge>), AppError> {
     check(&mut new)?;
     let mut tx = tx::begin(&db, &actor).await?;
-    let out = insert_edge(&mut tx, new).await?;
+    let out = insert_edge(&mut tx, new, false).await?;
     tx.commit().await.context("commit edge")?;
     Ok((StatusCode::CREATED, Json(out)))
 }
 
-async fn insert_edge(tx: &mut Transaction<'_, Postgres>, new: NewEdge) -> Result<Edge, AppError> {
-    let (shape,): (bool,) = sqlx::query_as(
-        "select exists (select 1 from graph.rel_shape where account = (select public.instance_account()) and rel = $1 \
-         and src_kind = $2 and dst_kind = $3 and graph.visible(circle_labels))",
-    )
+async fn insert_edge(
+    tx: &mut Transaction<'_, Postgres>,
+    new: NewEdge,
+    require_linkable: bool,
+) -> Result<Edge, AppError> {
+    let support = if require_linkable {
+        GENERIC_EDGE_LINKABLE
+    } else {
+        "true"
+    };
+    let shape: Option<bool> = sqlx::query_scalar(&format!(
+        "select ({support}) from graph.rel_shape r \
+         where r.account = public.instance_account() and r.rel = $1 \
+         and r.src_kind = $2 and r.dst_kind = $3 and graph.visible(r.circle_labels)",
+    ))
     .bind(&new.rel)
     .bind(&new.src.kind)
     .bind(&new.dst.kind)
-    .fetch_one(&mut **tx)
+    .fetch_optional(&mut **tx)
     .instrument(telemetry::db_span("select rel shape"))
     .await
     .context("select rel shape")?;
-    if !shape {
-        return Err(err(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            json!({"error": "unknown_shape", "src_kind": new.src.kind, "rel": new.rel, "dst_kind": new.dst.kind}),
-        ));
+    match shape {
+        Some(true) => (),
+        Some(false) => {
+            return Err(err(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({"error":"read_only_shape"}),
+            ));
+        }
+        None => {
+            return Err(err(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({"error": "unknown_shape", "src_kind": new.src.kind, "rel": new.rel, "dst_kind": new.dst.kind}),
+            ));
+        }
     }
     let mut ids = [0i64; 2];
     for (slot, n) in ids.iter_mut().zip([&new.src, &new.dst]) {
@@ -333,7 +394,17 @@ async fn insert_edge(tx: &mut Transaction<'_, Postgres>, new: NewEdge) -> Result
     .fetch_one(&mut **tx)
     .instrument(telemetry::db_span("insert edge"))
     .await
-    .map_err(|e| db_error(e, "insert edge"))?;
+    .map_err(|e| {
+        if require_linkable
+            && matches!(&e, sqlx::Error::Database(cause) if cause.code().as_deref() == Some("42501"))
+        {
+            return err(
+                StatusCode::FORBIDDEN,
+                json!({"error":"graph_write_not_authorized"}),
+            );
+        }
+        db_error(e, "insert edge")
+    })?;
     Ok(edge(tx, id).await?.context("edge after insert")?)
 }
 
@@ -341,6 +412,7 @@ pub(crate) async fn create_edge_by_id(
     State(db): State<PgPool>,
     Extension(caller): Extension<Caller>,
     actor: Actor,
+    Query(query): Query<EdgeResponseQuery>,
     Json(new): Json<NewEdgeById>,
 ) -> Result<(StatusCode, Json<Value>), AppError> {
     graph_records::check_writer(&caller, &actor)?;
@@ -372,9 +444,20 @@ pub(crate) async fn create_edge_by_id(
             })
             .ok_or(AppError::Client(StatusCode::NOT_FOUND, "no such node"))
     };
+    let src = reference(&new.from)?;
+    let dst = reference(&new.to)?;
+    match (
+        new.expected_from_label.as_deref(),
+        new.expected_to_label.as_deref(),
+    ) {
+        (None, None) => (),
+        (Some(from), Some(to)) if from == src.kind && to == dst.kind => (),
+        (Some(_), Some(_)) => return Err(bad("edge endpoints do not match the declared labels")),
+        _ => return Err(bad("both expected edge endpoint labels are required")),
+    }
     let mut link = NewEdge {
-        src: reference(&new.from)?,
-        dst: reference(&new.to)?,
+        src,
+        dst,
         rel: new.label,
         state: new.state,
         evidence: None,
@@ -382,24 +465,29 @@ pub(crate) async fn create_edge_by_id(
         properties: new.properties,
     };
     check(&mut link)?;
-    let edge = insert_edge(&mut tx, link).await?;
-    let (id, properties): (String, Value) = sqlx::query_as(
-        "select case when graph.scoped() then scope_id::text else id::text end, \
-            graph.project_properties(rel, src_kind, dst_kind, circle_labels, properties) \
-         from graph.edge where account = public.instance_account() and id = $1",
-    )
+    let graph_representation = matches!(query.representation, Some(EdgeRepresentation::Graph));
+    let edge = insert_edge(&mut tx, link, graph_representation).await?;
+    let (id, properties): (String, Value) = sqlx::query_as(&format!(
+        "select case when graph.scoped() then e.scope_id::text else e.id::text end, \
+            case when $2 then {EDGE_PROPERTIES} \
+                else graph.project_properties(e.rel, e.src_kind, e.dst_kind, e.circle_labels, e.properties) end \
+         from graph.edge e where e.account = public.instance_account() and e.id = $1",
+    ))
     .bind(edge.id)
+    .bind(graph_representation)
     .fetch_one(&mut *tx)
     .await
     .context("project graph link")?;
     tx.commit().await.context("commit graph link")?;
-    Ok((
-        StatusCode::CREATED,
-        Json(json!({
-            "id": id, "label": edge.rel, "name": edge.name.as_deref().unwrap_or(&edge.rel),
-            "from": new.from, "to": new.to, "properties": properties
-        })),
-    ))
+    let mut result = json!({
+        "id": id, "label": edge.rel, "name": edge.name.as_deref().unwrap_or(&edge.rel),
+        "from": new.from, "to": new.to, "properties": properties
+    });
+    if graph_representation {
+        result["from_label"] = json!(edge.src_kind);
+        result["to_label"] = json!(edge.dst_kind);
+    }
+    Ok((StatusCode::CREATED, Json(result)))
 }
 
 pub async fn confirm_edge(

@@ -25,6 +25,8 @@ use crate::{
     valid_project,
 };
 
+pub(crate) mod graph;
+
 pub(crate) const CALLER: &str = "hub-meetings";
 pub(crate) const SERIES_PATH: &str = "/api/meeting-series";
 pub(crate) const VISIBLE_SERIES_PATH: &str = "/api/meetings/series";

@@ -157,10 +157,13 @@ hub-web/src/lib/server/auth-config.ts
 hub-web/src/lib/server/auth-ip.test.ts
 hub-web/src/lib/server/auth-pg.test.ts
 hub-web/src/lib/server/auth.ts
+hub-web/src/lib/server/browser-meetings.test.ts
+hub-web/src/lib/server/browser-meetings.ts
 hub-web/src/lib/server/graphql-hub.ts
 hub-web/src/lib/server/graphql-mcp.test.ts
 hub-web/src/lib/server/graphql-mcp.ts
 hub-web/src/lib/server/graphql-operations.ts
+hub-web/src/lib/server/graphql-records.ts
 hub-web/src/lib/server/graphql-schema.test.ts
 hub-web/src/lib/server/graphql-schema.ts
 hub-web/src/lib/server/graphql-transport.test.ts
@@ -253,6 +256,7 @@ services/hub/baseline/1017_ontology_edits.sql
 services/hub/baseline/1018_circle_owner_ontology.sql
 services/hub/baseline/1019_meeting_knowledge.sql
 services/hub/baseline/1020_ticket_wsjf_property.sql
+services/hub/baseline/1021_plan_ticket_events.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/pg-schema.sql
@@ -295,6 +299,7 @@ services/hub/src/main.rs
 services/hub/src/meeting_knowledge.rs
 services/hub/src/meeting_knowledge/pg_tests.rs
 services/hub/src/meetings.rs
+services/hub/src/meetings/graph.rs
 services/hub/src/migrations.rs
 services/hub/src/ontology.rs
 services/hub/src/ontology_edits_pg_tests.rs

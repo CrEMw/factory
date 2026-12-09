@@ -76,7 +76,8 @@ async fn another_circle_does_not_change_the_visible_graph() {
            values ('shared_record', array['home'], 'home');
          insert into graph.node_write_policy (kind) values ('shared_record');
          insert into graph.rel_shape (rel, src_kind, dst_kind, acyclic)
-           values ('ordered_after', 'shared_record', 'shared_record', true);",
+           values ('ordered_after', 'shared_record', 'shared_record', true),
+                  ('related_record', 'shared_record', 'shared_record', false);",
     )
     .execute(&owner)
     .await
@@ -105,6 +106,11 @@ async fn another_circle_does_not_change_the_visible_graph() {
     let first_alpha = detail["id"].clone();
 
     let schema = read(&hub, "alice", "/api/ontology").await;
+    let shapes = schema["edge_types"].as_array().unwrap();
+    for (label, linkable) in [("ordered_after", false), ("related_record", true)] {
+        let shape = shapes.iter().find(|r| r["label"] == label).unwrap();
+        assert_eq!(shape["linkable"], linkable, "{label}");
+    }
     let graph = read(&hub, "alice", "/api/property-graph").await;
     assert_eq!(graph["total"], 1);
     let alice_before = read(&hub, "alice", "/api/graph-events").await;
@@ -213,6 +219,37 @@ async fn another_circle_does_not_change_the_visible_graph() {
     )
     .await;
     assert_eq!(acyclic.0, StatusCode::FORBIDDEN, "{acyclic:?}");
+    let unsupported = request(
+        &hub,
+        "alice",
+        "POST",
+        "/api/property-graph/edges?representation=graph",
+        json!({"from":first_alpha,"to":detail["id"],"label":"ordered_after"}),
+    )
+    .await;
+    assert_eq!(
+        unsupported,
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({"error":"read_only_shape"})
+        )
+    );
+    let (status, typed) = request(
+        &hub,
+        "alice",
+        "POST",
+        "/api/property-graph/edges?representation=graph",
+        json!({"from":first_alpha,"to":detail["id"],"label":"related_record","state":"confirmed",
+            "expected_from_label":"shared_record","expected_to_label":"shared_record"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{typed}");
+    assert_eq!(typed["from_label"], "shared_record");
+    assert_eq!(typed["to_label"], "shared_record");
+    assert_eq!(typed["properties"], json!({}));
+    let related = "/api/property-graph?kind=edge&label=related_record";
+    assert_eq!(read(&hub, "alice", related).await["items"], json!([typed]));
+    assert_eq!(read(&hub, "bob", related).await["total"], 0);
 
     sqlx::query(
         "delete from graph.circle_member where (circle, principal) = ('alpha', 'user:alice')",

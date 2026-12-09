@@ -217,7 +217,9 @@ mod pg_tests {
         sqlx::raw_sql(
             "insert into graph.node_kind (account, kind) values (public.instance_account(), 'record_api_fixture'); \
              insert into graph.node_write_policy (account, kind) values (public.instance_account(), 'record_api_fixture'); \
-             insert into graph.rel_shape (rel, src_kind, dst_kind) values ('reviewed_by', 'record_api_fixture', 'record_api_fixture'); \
+             insert into graph.rel_shape (rel, src_kind, dst_kind) values \
+               ('reviewed_by', 'record_api_fixture', 'record_api_fixture'), \
+               ('record_state', 'record_api_fixture', 'record_api_fixture'); \
              insert into graph.property_definition (node_kind, key, descriptor) values \
                ('record_api_fixture', 'rank', '{\"type\":\"integer\",\"required\":true}'), \
                ('record_api_fixture', 'note', '{\"type\":\"string\"}')",
@@ -225,6 +227,17 @@ mod pg_tests {
         .execute(&owner)
         .await
         .unwrap();
+        // Simulate a stored state definition that predates the reserved lifecycle key.
+        let mut legacy_catalog = owner.begin().await.unwrap();
+        sqlx::raw_sql(
+            "set local session_replication_role = replica; \
+             insert into graph.property_definition (rel, src_kind, dst_kind, key, descriptor) values \
+               ('record_state','record_api_fixture','record_api_fixture','state','{\"type\":\"integer\"}')",
+        )
+        .execute(&mut *legacy_catalog)
+        .await
+        .unwrap();
+        legacy_catalog.commit().await.unwrap();
         let (status, Json(created)) = create_node(
             State(db.clone()),
             Extension(Caller("hub-web".into())),
@@ -272,6 +285,7 @@ mod pg_tests {
             State(db.clone()),
             Extension(Caller("hub-web".into())),
             actor("human", "user:record-writer"),
+            axum::extract::Query(graph::EdgeResponseQuery::default()),
             Json(
                 serde_json::from_value(json!({
                     "from": created.id, "to": reviewer.id, "label": "reviewed_by",
@@ -285,6 +299,95 @@ mod pg_tests {
         assert_eq!(status, StatusCode::CREATED);
         assert_eq!(link["label"], "reviewed_by");
         assert_eq!(link["properties"], json!({"notes":"follow up"}));
+        assert!(link.get("from_label").is_none());
+        assert!(link.get("to_label").is_none());
+
+        let declared_link = |fields: Value| {
+            let mut input = json!({
+                "from": reviewer.id, "to": created.id, "label": "reviewed_by",
+                "name":"Typed review", "state":"proposed", "properties":{"notes":"typed"}
+            });
+            input
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            graph::create_edge_by_id(
+                State(db.clone()),
+                Extension(Caller("hub-web".into())),
+                actor("human", "user:record-writer"),
+                axum::extract::Query(
+                    serde_json::from_value(json!({"representation":"graph"})).unwrap(),
+                ),
+                Json(serde_json::from_value(input).unwrap()),
+            )
+        };
+        for expected in [
+            json!({"expected_from_label":created.label}),
+            json!({"expected_from_label":created.label,"expected_to_label":"project"}),
+        ] {
+            assert!(matches!(
+                declared_link(expected).await,
+                Err(AppError::Client(StatusCode::BAD_REQUEST, _))
+            ));
+        }
+        let (status, Json(typed)) = declared_link(json!({
+            "expected_from_label":created.label,"expected_to_label":created.label
+        }))
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(typed["from_label"], created.label);
+        assert_eq!(typed["to_label"], created.label);
+        assert_eq!(
+            typed["properties"],
+            json!({"notes":"typed","state":"proposed"})
+        );
+        let (_, Json(third)) = create_node(
+            State(db.clone()),
+            Extension(Caller("hub-web".into())),
+            actor("human", "user:record-writer"),
+            Json(CreateNode {
+                label: created.label.clone(),
+                name: "Third record".into(),
+                properties: Map::from_iter([("rank".into(), json!(5))]),
+                circle_labels: None,
+                writer_circle: None,
+            }),
+        )
+        .await
+        .unwrap();
+        let mut receipts = Vec::new();
+        for (from, to, properties) in [
+            (&reviewer.id, &created.id, json!({"state":7})),
+            (&created.id, &reviewer.id, json!({"state":null})),
+            (&third.id, &reviewer.id, json!({})),
+        ] {
+            let (status, Json(link)) = declared_link(json!({
+                "from":from,"to":to,"label":"record_state","properties":properties,
+                "expected_from_label":created.label,"expected_to_label":created.label
+            }))
+            .await
+            .unwrap();
+            assert_eq!(status, StatusCode::CREATED);
+            assert_eq!(link["properties"], properties);
+            receipts.push(link);
+        }
+        let Json(graph) = crate::property_graph::get(
+            State(db.clone()),
+            Extension(Caller("hub-web".into())),
+            actor("human", "user:record-writer"),
+            axum::extract::Query(
+                serde_json::from_value(json!({"kind":"edge","label":"record_state"})).unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(graph["total"], 3);
+        assert!(
+            receipts
+                .iter()
+                .all(|edge| graph["items"].as_array().unwrap().contains(edge))
+        );
 
         let invalid = patch_node(
             State(db.clone()),
