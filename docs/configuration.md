@@ -61,9 +61,17 @@ Events are delivered in publication order. A committed change can be delivered w
 Upgraded servers accept cursors from the previous release and preserve their history cutoff. While replicas are upgrading,
 a request routed to an older replica may reject a new cursor. Reuse the last cursor after the rollout completes.
 
-GraphQL and MCP use uppercase unpadded RFC 4648 Base32 node IDs. Read and write node IDs as opaque strings, including
-`Node.id`, edge endpoints and `GraphChange.nodeId`. IDs encoded from legacy bigint keys contain 13 characters and IDs
-encoded from scoped UUIDs contain 26. Pass the returned ID back to `node`, `edges`, `updateNode` or `linkNodes`.
+GraphQL and MCP use uppercase positional Crockford Base32 (`0123456789ABCDEFGHJKMNPQRSTVWXYZ`) for node and edge IDs.
+For example, the integer key `5998` is published as `5VE`. Treat IDs as opaque strings, including `Node.id`,
+`Edge.id`, edge endpoints and `GraphChange.nodeId`. Reuse them in `node`, `edges`, `updateNode`, `linkNodes`
+and, for writable edges in unscoped installations, `unlink`.
+
+Previously issued RFC 4648 IDs, decimal integer keys and raw UUIDs still work as inputs. An all-digit Crockford
+integer with two or more digits has a leading `0`, so `010` identifies decimal 32 and `10` still identifies
+decimal 10. A scoped ID whose Crockford spelling would also be a valid old UUID encoding has the same leading
+`0` discriminator. Crockford input also accepts lowercase, groups separated by hyphens and the lookalikes
+`O` for `0` and `I` or `L` for `1` when the spelling is unambiguous. Derived read-only edges have stable IDs
+that start with `0` and contain 21 characters.
 
 #### Extending the ontology
 
@@ -97,6 +105,42 @@ In circle mode, the graph routes serve scoped data and the other Hub API routes 
 MCP readers need an explicit `agent_read` grant. This mode uses owner-provisioned membership within one home.
 Relations with account-wide cycle or cardinality rules are read-only through the scoped API.
 In circle mode Hub skips legacy startup imports, planning and tracker sync.
+
+#### Editing the ontology through MCP
+
+The installation owner grants an identified Hub account schema access in `graph.ontology_admin` when circles are off.
+For a circle, the owner registers its namespace in `graph.circle_ontology` and grants `can_schema` on a direct
+membership. MCP sessions also require that circle membership's `agent_read` grant. Schema access and graph data
+write access are independent.
+
+Read allowed scopes and their current revisions with `ontology { editScopes { circle namespace revision } }`. An
+authorized editor uses the existing MCP `mutate` tool with a write claim:
+
+```graphql
+mutation EditOntology($circle: String, $revision: Int!, $definitions: JSON!) {
+  applyOntology(circle: $circle, expectedRevision: $revision, definitions: $definitions)
+}
+```
+
+Omit `circle` to edit the installation-wide ontology when circles are off. For a circle whose namespace is `review`,
+send new labels with the `review_` prefix. A declaration can add node kinds, edge shapes, and typed fields together:
+
+```json
+{
+  "nodeKinds": [{"label": "review_report"}],
+  "edgeTypes": [{"label": "review_describes", "from": "review_report", "to": "project"}],
+  "properties": [{"nodeKind": "review_report", "key": "title", "type": "string", "required": true}]
+}
+```
+
+For an edge field, use `edgeType`, `from` and `to` instead of `nodeKind`. Circle editors define properties on
+their own types and shapes. Those fields apply within the declaring circle. Child circles and facts shared with a
+sibling do not inherit them. Creating a record of a new circle type still requires the separate circle write grant.
+Set `required: true` when adding a field and its new type or shape in the same declaration. Populated types need
+an owner-managed backfill. Definitions are additive. Repeating an exact declaration returns the
+current `revision` with `added: 0`. A conflicting definition, a generated GraphQL name collision, or a stale revision
+with new changes rejects the whole declaration. Revisions track MCP declarations. Hub journals each applied revision
+with the authenticated actor and write claim.
 
 ### Scheduled meeting import
 

@@ -5,6 +5,8 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { getOptionalJson, hubFetch, hubHeaders, PREVIOUS_SECRET_MS, SECRET_TTL_MS } from '#lib/server/hub';
+import { actions as documentActions, load as loadDocument } from '../../routes/d/[...path]/+page.server.ts';
+import { actions as ticketActions } from '../../routes/t/[code]/+page.server.ts';
 
 test('hubHeaders: no file, file, reread after cache; hubFetch retries with the previous secret on 401', async () => {
   mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
@@ -77,4 +79,66 @@ test('getOptionalJson: route missing, hub failure and network error do not throw
     logged.mock.restore();
     warn.mock.restore();
   }
+});
+
+test('browser loads expose exact Crockford edge IDs and accept old document payloads', async () => {
+  process.env.HUB_HTTP = 'http://hub.test';
+  const exact = '9223372036854775807';
+  const id = '7ZZZZZZZZZZZZ';
+  const paths = new Map([
+    ['/api/documents/guide/read%20me.md?repo=acme%2Fhub', `{"body":"# Guide","documents":[{"edge_id":${exact},"path":"other.md"}]}`],
+    ['/api/documents/old.md', '{"body":"# Old"}'],
+    ['/api/graph?project=acme', `{"edges":[{"id":${exact},"src":"one","dst":"two"}]}`],
+    ['/api/tickets/one/links', `{"links":[{"id":${exact},"key":"two"}],"documents":[]}`]
+  ]);
+  const fetch: typeof globalThis.fetch = async (input) => {
+    const url = new URL(String(input));
+    const response = paths.get(url.pathname + url.search);
+    assert.ok(response);
+    return new Response(response);
+  };
+  const document = (path: string, search = '') => loadDocument({
+    fetch, params: { path }, url: new URL(`http://web.test/d/${path}${search}`)
+  } as Parameters<typeof loadDocument>[0]);
+  assert.deepEqual((await document('guide/read me.md', '?repo=acme%2Fhub'))?.document.documents,
+    [{ edge_id: id, path: 'other.md' }]);
+  assert.equal((await document('old.md'))?.document.documents, undefined);
+  assert.deepEqual(await getOptionalJson(fetch, '/api/graph?project=acme'),
+    { edges: [{ id, src: 'one', dst: 'two' }] });
+  assert.deepEqual(await getOptionalJson(fetch, '/api/tickets/one/links'),
+    { links: [{ id, key: 'two' }], documents: [] });
+});
+
+test('document and ticket forms submit exact edge IDs and return 400 for invalid IDs', async () => {
+  process.env.HUB_HTTP = 'http://hub.test';
+  const exact = '9223372036854775807';
+  const requests: unknown[][] = [];
+  const fetch: typeof globalThis.fetch = async (input, init) => {
+    requests.push([new URL(String(input)).pathname, init?.method, init?.body,
+      new Headers(init?.headers).get('x-hub-actor')]);
+    return Response.json({});
+  };
+  const event = (id: string, reason?: string) => {
+    const form = new FormData();
+    form.set('id', id);
+    if (reason) form.set('reason', reason);
+    return {
+      request: new Request('http://web.test/', { method: 'POST', body: form }),
+      fetch, locals: { user: { id: 'alice', name: 'Alice', email: 'alice@example.com' } }
+    };
+  };
+  const document = (id: string) => event(id) as Parameters<typeof documentActions.confirm>[0];
+  const ticket = (id: string, reason?: string) => event(id, reason) as Parameters<typeof ticketActions.confirm>[0];
+  assert.deepEqual(await documentActions.confirm(document('7ZZZZZZZZZZZZ')), { linked: true });
+  assert.deepEqual(await documentActions.reject(document('P777777777776')), { linked: true });
+  assert.deepEqual(await ticketActions.confirm(ticket(exact)), { linked: true });
+  assert.deepEqual(await ticketActions.close(ticket('010', 'removed')), { linked: true });
+  const invalid = await documentActions.confirm(document('01K1TA4VCV5351A3SHSFX'));
+  assert.equal(invalid?.status, 400);
+  assert.deepEqual(requests, [
+    [`/api/edges/${exact}/confirm`, 'POST', '{}', 'user:alice'],
+    [`/api/edges/${exact}/close`, 'POST', '{"reason":"rejected"}', 'user:alice'],
+    [`/api/edges/${exact}/confirm`, 'POST', '{}', 'user:alice'],
+    ['/api/edges/32/close', 'POST', '{"reason":"removed"}', 'user:alice']
+  ]);
 });

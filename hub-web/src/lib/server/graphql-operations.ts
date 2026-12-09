@@ -1,12 +1,12 @@
 import { createHash } from 'node:crypto';
 import {
-  GraphQLBoolean, GraphQLError, GraphQLID, GraphQLInputObjectType, GraphQLInt, GraphQLList, GraphQLNonNull, GraphQLString,
+  GraphQLBoolean, GraphQLError, GraphQLInputObjectType, GraphQLInt, GraphQLList, GraphQLNonNull, GraphQLString,
   type GraphQLFieldConfig, type GraphQLFieldConfigArgumentMap, type GraphQLFieldConfigMap,
   type GraphQLInputFieldConfigMap, type GraphQLInterfaceType
 } from 'graphql';
 import { GraphJson, type GraphqlContext } from '#lib/server/graphql-schema';
 import { meetingPath } from '#lib/server/meetings';
-import { decodeNodeId, encodeNodeId } from '#lib/server/node-id';
+import { decodeEdgeId, decodeNodeId, encodeEdgeId, encodeNodeId, GraphId } from '#lib/server/node-id';
 
 type Args = Record<string, unknown>;
 type Field = GraphQLFieldConfig<unknown, GraphqlContext>;
@@ -15,7 +15,7 @@ const text = { type: GraphQLString };
 const integer = { type: GraphQLInt };
 const required = { type: new GraphQLNonNull(GraphQLString) };
 const flag = { type: GraphQLBoolean };
-const id = { type: new GraphQLNonNull(GraphQLID) };
+const id = { type: new GraphQLNonNull(GraphId) };
 const strings = { type: new GraphQLList(new GraphQLNonNull(GraphQLString)) };
 const page = { limit: integer, offset: integer };
 
@@ -68,7 +68,7 @@ export function domainQueries(): Fields {
     document: read(({ path, repo }) => withQuery(documentPath(path), { repo }), {
       path: required, repo: text
     }),
-    mailbox: read('/api/mailbox/feed', { afterId: { type: GraphQLID } }),
+    mailbox: read('/api/mailbox/feed', { afterId: { type: GraphId } }),
     meetingSeries: read('/api/meetings/series', { ...page, series: text }),
     meetings: read('/api/meetings', { ...page, series: text, ticket: text }),
     meeting: read(({ series, occurrence, includeTranscript, segmentOffset, segmentLimit }) => withQuery(
@@ -106,8 +106,9 @@ function write(
   };
 }
 
-export function domainMutations(nodeType: GraphQLInterfaceType, scoped: boolean): Fields {
+export function domainMutations(nodeType: GraphQLInterfaceType, scoped: boolean, canEditOntology: boolean): Fields {
   const properties = { type: GraphJson };
+  const requiredInt = { type: new GraphQLNonNull(GraphQLInt) };
   const graphMutations: Fields = {
     createNode: { ...write('POST', '/api/property-graph/nodes', {
       input: input('CreateNodeInput', {
@@ -122,15 +123,26 @@ export function domainMutations(nodeType: GraphQLInterfaceType, scoped: boolean)
       const { from, to, ...fields } = input as Args;
       return { ...body(fields), from: decodeNodeId(from, scoped), to: decodeNodeId(to, scoped) };
     }, (value) => {
-      const { from, to, ...fields } = value as Args;
-      return { ...fields, from: encodeNodeId(from), to: encodeNodeId(to) };
+      const { id, from, to, ...fields } = value as Args;
+      return { ...fields, id: encodeEdgeId(id), from: encodeNodeId(from), to: encodeNodeId(to) };
     })
   };
+  if (canEditOntology) {
+    graphMutations.applyOntology = {
+      ...write('POST', '/api/ontology', {
+        circle: { ...text, description: 'Editable circle, omitted for the installation scope.' },
+        expectedRevision: requiredInt,
+        definitions: { type: new GraphQLNonNull(GraphJson) }
+      }, ({ circle, expectedRevision, definitions }) => ({
+        scope: circle ?? null, expected_revision: expectedRevision, definitions
+      })),
+      description: 'Add ontology definitions in an authorized scope and return its current revision.'
+    };
+  }
   if (scoped) return graphMutations;
 
   const editable = { project: text, summary: text, body: text, priority: text, tags: strings, assignee: text, components: strings, properties };
   const nodeRef = input('GraphNodeRefInput', { kind: required, key: required });
-  const requiredInt = { type: new GraphQLNonNull(GraphQLInt) };
   return {
     ...graphMutations,
     importMeeting: {
@@ -166,7 +178,7 @@ export function domainMutations(nodeType: GraphQLInterfaceType, scoped: boolean)
     link: write('POST', '/api/edges', {
       input: input('GraphLinkInput', { src: nodeRef, dst: nodeRef, rel: required, state: text, name: text, properties: { type: GraphJson } })
     }),
-    unlink: write('POST', ({ edgeId }) => `/api/edges/${encodeURIComponent(String(edgeId))}/close`, {
+    unlink: write('POST', ({ edgeId }) => `/api/edges/${decodeEdgeId(edgeId)}/close`, {
       edgeId: id, reason: required
     }, ({ reason }) => ({ reason })),
     setEstimate: write('PUT', ({ code }) => `${ticketPath(code)}/estimate`, {

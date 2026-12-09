@@ -2,11 +2,20 @@
 
 use anyhow::Context;
 use axum::{Extension, Json, extract::State, http::StatusCode};
+use serde::Deserialize;
 use serde_json::Value;
-use sqlx::PgPool;
+use sqlx::{PgPool, types::Json as DbJson};
 use tracing::Instrument;
 
-use crate::{AppError, callers::Caller, meetings, telemetry, tx::Actor};
+use crate::{
+    AppError, bad,
+    callers::Caller,
+    meetings, telemetry,
+    tx::{self, Actor},
+};
+
+pub(crate) const PATH: &str = "/api/ontology";
+pub(crate) const EDIT_BODY_LIMIT: usize = 64 * 1024;
 
 /// A single snapshot of the type catalog. It does not read node or edge instances.
 pub(crate) async fn get(
@@ -26,6 +35,7 @@ pub(crate) async fn get(
         select jsonb_build_object(
             'scoped', graph.scoped(),
             'circles', graph.visible_circles(),
+            'edit_scopes', graph.ontology_edit_scopes(),
             'node_kinds', (
                 select coalesce(jsonb_agg(jsonb_build_object(
                     'name', initcap(replace(n.kind, '_', ' ')),
@@ -78,6 +88,57 @@ pub(crate) async fn get(
     .context("select ontology catalog")?;
     tx.commit().await.context("close ontology snapshot")?;
     Ok(Json(catalog))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Edit {
+    scope: Option<String>,
+    expected_revision: i32,
+    definitions: Value,
+}
+
+fn edit_error(error: sqlx::Error) -> AppError {
+    if let Some(cause) = error.as_database_error() {
+        match cause.code().as_deref() {
+            Some("GRDEN" | "42501") => {
+                return AppError::Client(StatusCode::FORBIDDEN, "ontology edit not authorized");
+            }
+            Some("GRCFL" | "23505") => {
+                return AppError::Client(
+                    StatusCode::CONFLICT,
+                    "ontology revision or definition conflict",
+                );
+            }
+            Some("22023" | "GPRVL") => return bad("invalid ontology definitions"),
+            _ => (),
+        }
+    }
+    anyhow::Error::new(error)
+        .context("apply ontology definitions")
+        .into()
+}
+
+pub(crate) async fn apply(
+    State(db): State<PgPool>,
+    Extension(caller): Extension<Caller>,
+    actor: Actor,
+    Json(input): Json<Edit>,
+) -> Result<Json<Value>, AppError> {
+    meetings::graph_reader(&caller, &actor)?.ok_or(AppError::Client(
+        StatusCode::FORBIDDEN,
+        "a verified sign-in is required",
+    ))?;
+    let mut tx = tx::begin(&db, &actor).await?;
+    let result = sqlx::query_scalar("select graph.apply_ontology($1, $2, $3)")
+        .bind(input.scope)
+        .bind(input.expected_revision)
+        .bind(DbJson(input.definitions))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(edit_error)?;
+    tx.commit().await.map_err(edit_error)?;
+    Ok(Json(result))
 }
 
 #[cfg(test)]

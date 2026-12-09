@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { GraphQLError } from 'graphql';
-import { actorHeaders, hubFetch, type Actor, type Claim } from '#lib/server/hub';
+import { actorHeaders, hubFetch, parseHubJson, type Actor, type Claim } from '#lib/server/hub';
 import type { GraphChange, GraphqlContext, Ontology } from '#lib/server/graphql-schema';
 
 export type { GraphqlContext } from '#lib/server/graphql-schema';
@@ -32,7 +32,7 @@ export function createGraphqlContext({ userId, clientId, signal, claim, actorKin
     const text = await response.text();
     let data: unknown = text || null;
     if (text && response.headers.get('content-type')?.includes('application/json')) {
-      data = JSON.parse(text);
+      data = parseHubJson(text, path, response.ok);
     }
     if (!response.ok) {
       throw new GraphQLError(`Hub request failed (${response.status})`, {

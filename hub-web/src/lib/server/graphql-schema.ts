@@ -1,19 +1,21 @@
 import {
-  GraphQLBoolean, GraphQLError, GraphQLFloat, GraphQLID, GraphQLInt, GraphQLInterfaceType, GraphQLList,
+  GraphQLBoolean, GraphQLError, GraphQLFloat, GraphQLInt, GraphQLInterfaceType, GraphQLList,
   GraphQLNonNull, GraphQLObjectType, GraphQLScalarType, GraphQLSchema, GraphQLString, Kind,
   type GraphQLFieldConfigMap, type GraphQLType, getNamedType, isInputObjectType, valueFromASTUntyped
 } from 'graphql';
 import { domainMutations, domainQueries } from '#lib/server/graphql-operations';
-import { decodeNodeId, encodeNodeId } from '#lib/server/node-id';
+import { decodeNodeId, encodeEdgeId, encodeNodeId, GraphId } from '#lib/server/node-id';
 
 type NodeKind = { name: string; label: string; writable?: boolean; properties: Record<string, unknown> };
 type EdgeShape = NodeKind & { from: string; to: string; single: boolean; acyclic: boolean; needs_confirm: boolean };
+type OntologyEditScope = { circle: string | null; namespace: string | null; revision: number };
 
 export interface Ontology {
   node_kinds: NodeKind[];
   edge_types: EdgeShape[];
   scoped?: boolean;
   circles?: string[];
+  edit_scopes?: OntologyEditScope[];
 }
 
 export interface GraphChange {
@@ -125,12 +127,12 @@ async function nodeById(context: GraphqlContext, id: string | undefined, label?:
 }
 
 const entityFields: Fields = {
-  id: { type: new GraphQLNonNull(GraphQLID) },
+  id: { type: new GraphQLNonNull(GraphId) },
   name: { type: new GraphQLNonNull(GraphQLString) },
   label: { type: new GraphQLNonNull(GraphQLString) },
   properties: { type: new GraphQLNonNull(GraphJson) }
 };
-const nodeIdField = { type: new GraphQLNonNull(GraphQLID), description: 'The opaque Base32 identifier of a graph node.' };
+const nodeIdField = { type: new GraphQLNonNull(GraphId), description: 'The opaque Crockford Base32 identifier of a graph node.' };
 const nodeFields: Fields = {
   ...entityFields,
   id: { ...nodeIdField, resolve: ({ id }) => encodeNodeId(id) }
@@ -161,11 +163,18 @@ const EdgeShapeType = new GraphQLObjectType({ name: 'EdgeType', fields: {
   acyclic: { type: new GraphQLNonNull(GraphQLBoolean) },
   needsConfirm: { type: new GraphQLNonNull(GraphQLBoolean) }
 } });
+const OntologyEditScopeType = new GraphQLObjectType({ name: 'OntologyEditScope', fields: {
+  circle: { type: GraphQLString },
+  namespace: { type: GraphQLString },
+  revision: { type: new GraphQLNonNull(GraphQLInt) }
+} });
 const OntologyType = new GraphQLObjectType({ name: 'Ontology', fields: {
   nodeKinds: { type: list(NodeKindType) },
   edgeTypes: { type: list(EdgeShapeType) },
   scoped: { type: new GraphQLNonNull(GraphQLBoolean) },
-  circles: { type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(GraphQLString))) }
+  circles: { type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(GraphQLString))) },
+  revision: { type: GraphQLInt, description: 'Current installation-wide revision when editable.' },
+  editScopes: { type: list(OntologyEditScopeType) }
 } });
 const ChangeType = new GraphQLObjectType({ name: 'GraphChange', fields: {
   cursor: { type: new GraphQLNonNull(GraphQLString) },
@@ -175,14 +184,15 @@ const ChangeType = new GraphQLObjectType({ name: 'GraphChange', fields: {
 
 export function createGraphqlSchema(ontology: Ontology): GraphQLSchema {
   const scoped = ontology?.scoped === true;
+  const editScopes = ontology?.edit_scopes ?? [];
   const nodeTypes = new Map<string, GraphQLObjectType>();
   const Node = new GraphQLInterfaceType({ name: 'Node', fields: nodeFields,
     resolveType: (node: Entity) => nodeTypes.get(node.label)?.name ?? 'GenericNode' });
   const queries = scoped ? {} : domainQueries();
-  const mutations = domainMutations(Node, scoped);
+  const mutations = domainMutations(Node, scoped, editScopes.length > 0);
   const usedNames = new Set([
     'Node', 'Edge', 'GenericNode', 'GenericEdge', 'NodePage', 'EdgePage', 'Query', 'Mutation', 'Subscription',
-    'Ontology', 'NodeKind', 'EdgeType', 'PropertyDefinition', 'GraphChange', 'JSON', 'DateTime',
+    'Ontology', 'OntologyEditScope', 'NodeKind', 'EdgeType', 'PropertyDefinition', 'GraphChange', 'JSON', 'DateTime',
     'String', 'ID', 'Boolean', 'Int', 'Float'
   ]);
   // Persisted labels can collide with names of input objects declared by domain operations.
@@ -216,6 +226,8 @@ export function createGraphqlSchema(ontology: Ontology): GraphQLSchema {
   const edgeFields = (source: GraphQLObjectType | GraphQLInterfaceType = Node, target = source,
     fromLabel?: string, toLabel?: string): Fields => ({
     ...entityFields,
+    id: { type: new GraphQLNonNull(GraphId), description: 'The opaque Crockford Base32 identifier of a graph edge.',
+      resolve: ({ id }) => encodeEdgeId(id) },
     from: { ...nodeIdField, resolve: ({ from }) => encodeNodeId(from) },
     to: { ...nodeIdField, resolve: ({ to }) => encodeNodeId(to) },
     source: { type: source, resolve: (edge, _, context) => nodeById(context, edge.from, fromLabel) },
@@ -255,7 +267,8 @@ export function createGraphqlSchema(ontology: Ontology): GraphQLSchema {
     query: new GraphQLObjectType<unknown, GraphqlContext>({ name: 'Query', fields: {
       ...queries,
       ontology: { type: new GraphQLNonNull(OntologyType),
-        resolve: () => ({ nodeKinds, edgeTypes: edgeKinds, scoped, circles: ontology?.circles ?? [] }) },
+        resolve: () => ({ nodeKinds, edgeTypes: edgeKinds, scoped, circles: ontology?.circles ?? [],
+          editScopes, revision: editScopes.find(({ circle }) => circle === null)?.revision }) },
       changeCursor: {
         type: new GraphQLNonNull(GraphQLString),
         description: 'Current cursor for a new changes subscription.',
@@ -263,9 +276,9 @@ export function createGraphqlSchema(ontology: Ontology): GraphQLSchema {
       },
       nodes: { type: new GraphQLNonNull(pageType('NodePage', Node)), args: pagination,
         resolve: (_, filters, context) => graph(context, 'node', filters) },
-      node: { type: Node, args: { id: { type: new GraphQLNonNull(GraphQLID) } },
+      node: { type: Node, args: { id: { type: new GraphQLNonNull(GraphId) } },
         resolve: (_, { id }, context) => nodeById(context, decodeNodeId(id, scoped)) },
-      edges: { type: new GraphQLNonNull(pageType('EdgePage', Edge)), args: { ...pagination, node: { type: GraphQLID } },
+      edges: { type: new GraphQLNonNull(pageType('EdgePage', Edge)), args: { ...pagination, node: { type: GraphId } },
         resolve: (_, { node, ...filters }, context) => graph(context, 'edge', {
           ...filters, node: node == null ? undefined : decodeNodeId(node, scoped)
         }) }

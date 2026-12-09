@@ -288,6 +288,9 @@ pub fn route_allowed(caller: &str, method: &Method, path: &str) -> bool {
     if path.starts_with("/api/property-graph/nodes/") {
         return caller == "hub-web" && method == Method::PATCH;
     }
+    if path == crate::ontology::PATH {
+        return caller == "hub-web" && matches!(*method, Method::GET | Method::POST);
+    }
     if matches!(
         path,
         crate::property_graph::PATH | crate::graph_events::PATH
@@ -326,6 +329,7 @@ fn header_str(req: &Request, name: impl header::AsHeaderName) -> Option<&str> {
 pub async fn require(State(callers): State<Callers>, mut req: Request, next: Next) -> Response {
     if !callers.enforced()
         && (crate::meetings::is_route(req.uri().path())
+            || (req.uri().path() == crate::ontology::PATH && req.method() == Method::POST)
             || req.uri().path().starts_with("/api/property-graph/")
             || matches!(
                 req.uri().path(),
@@ -409,6 +413,16 @@ mod tests {
             &Method::PUT,
             "/api/meetings/tickets"
         ));
+    }
+
+    #[test]
+    fn only_web_can_manage_ontology() {
+        let path = crate::ontology::PATH;
+        assert!(route_allowed("hub-web", &Method::GET, path));
+        assert!(route_allowed("hub-web", &Method::POST, path));
+        assert!(!route_allowed("hub-web", &Method::PUT, path));
+        assert!(!route_allowed("hub-ingest", &Method::POST, path));
+        assert!(!route_allowed(crate::meetings::CALLER, &Method::POST, path));
     }
 
     #[test]

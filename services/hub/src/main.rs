@@ -17,6 +17,8 @@ mod mailbox;
 mod meetings;
 mod migrations;
 mod ontology;
+#[cfg(test)]
+mod ontology_edits_pg_tests;
 mod people;
 #[cfg(test)]
 mod pg_tests;
@@ -671,7 +673,12 @@ fn build_app(db: PgPool, callers: callers::Callers, monitor: bool) -> Router {
         legacy
     };
     let api = Router::new()
-        .route("/api/ontology", get(ontology::get))
+        .route(
+            ontology::PATH,
+            get(ontology::get).merge(
+                post(ontology::apply).layer(DefaultBodyLimit::max(ontology::EDIT_BODY_LIMIT)),
+            ),
+        )
         .route(graph_events::PATH, get(graph_events::get))
         .route(property_graph::PATH, get(property_graph::get))
         .route(graph_records::NODES_PATH, post(graph_records::create_node))
@@ -890,6 +897,39 @@ mod tests {
             ),
             false,
         )
+    }
+
+    #[tokio::test]
+    async fn ontology_edits_require_a_verified_caller_and_user() {
+        let request = |caller: &str, secret: &str, actor: bool| {
+            let mut request = Request::post(ontology::PATH)
+                .header("x-hub-caller", caller)
+                .header("authorization", format!("Bearer {secret}"))
+                .header("content-type", "application/json");
+            if actor {
+                request = request
+                    .header("x-hub-actor", "user:editor")
+                    .header("x-hub-actor-kind", "agent");
+            }
+            request
+                .body(Body::from(r#"{"expected_revision":0,"definitions":{}}"#))
+                .unwrap()
+        };
+        let response = test_app()
+            .oneshot(request("hub-web", WEB_SECRET, true))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let response = guarded_app()
+            .oneshot(request("docs-demo", DOCS_SECRET, true))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response = guarded_app()
+            .oneshot(request("hub-web", WEB_SECRET, false))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
