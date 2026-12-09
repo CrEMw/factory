@@ -62,7 +62,7 @@ test('only query, mutate and subscribe register and operate with the MCP user', 
         ? Response.json({ ...imported, node_id: '10' }) : new Response(null, { status: 403 });
     }
     assert.match(url, /\/api\/graph-events\?limit=1&after=1$/);
-    return Response.json({ cursor: '2', items: [{ cursor: '2', kind: 'updated', nodeId: '4' }] });
+    return Response.json({ cursor: '2', items: [{ cursor: '2', kind: 'updated', nodeId: '10' }] });
   });
   const request = async (method: string, params = {}, sub?: string) => {
     const response = await mcpHandler.fetch(new Request('https://hub.example.com/mcp', {
@@ -97,7 +97,7 @@ test('only query, mutate and subscribe register and operate with the MCP user', 
     assert.deepEqual(JSON.parse(seen[1].body ?? ''), { project: 'example', summary: 'Synthetic task' });
 
     const subscription = await tool('subscribe', { query: 'subscription { changes(after: "1") { cursor nodeId } }' }, 'reader');
-    assert.deepEqual(JSON.parse(subscription.result.content[0].text), { data: { changes: { cursor: '2', nodeId: '4' } } });
+    assert.deepEqual(JSON.parse(subscription.result.content[0].text), { data: { changes: { cursor: '2', nodeId: 'a' } } });
     assert.equal(seen[3].headers['x-hub-actor'], 'user:reader');
     assert.equal(seen[3].headers['x-hub-actor-kind'], 'agent');
     assert.equal(seen.length, 4);
@@ -113,7 +113,7 @@ test('only query, mutate and subscribe register and operate with the MCP user', 
     assert.equal(JSON.parse(forbidden.result.content[0].text).errors[0].extensions.httpStatus, 403);
     const importResult = await tool('mutate', importArgs, 'writer');
     assert.deepEqual(JSON.parse(importResult.result.content[0].text), {
-      data: { importMeeting: { ...imported, nodeId: 'A' } }
+      data: { importMeeting: { ...imported, nodeId: 'a' } }
     });
     const sent = seen[7];
     assert.equal(sent.method, 'PUT');
