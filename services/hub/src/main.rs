@@ -638,6 +638,10 @@ fn build_app(db: PgPool, callers: callers::Callers, monitor: bool) -> Router {
             post(transcripts::import_private_transcript)
                 .layer(DefaultBodyLimit::max(meetings::BODY_LIMIT)),
         )
+        .route(
+            transcripts::EMBEDDING_PATH,
+            patch(transcripts::set_private_embedding),
+        )
         .route(meeting_knowledge::PATH, post(meeting_knowledge::add))
         .route("/api/graph", get(graph_view::get_graph))
         .route("/api/delivery-graph", get(delivery_graph::get))

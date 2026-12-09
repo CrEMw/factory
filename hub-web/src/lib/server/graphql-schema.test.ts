@@ -336,6 +336,24 @@ test('addMeetingKnowledge uses the additive route with decoded endpoints and sou
   }]]);
 });
 
+test('setPrivateTranscriptEmbedding patches only the identified private capture', async () => {
+  const requests: unknown[][] = [];
+  const input = { source_sha256: 'a'.repeat(64), embedding: [0.25, 0.75] };
+  const context: GraphqlContext = { ...fixture(), async request(method, path, body) {
+    requests.push([method, path, body]);
+    return { node_id: '14', dimensions: 2 };
+  } };
+  const result = await graphql({ schema: createGraphqlSchema(ontology), contextValue: context,
+    source: `mutation Set($input: JSON!) {
+      setPrivateTranscriptEmbedding(series: "planning", occurrence: "first", capture: "E", input: $input)
+    }`, variableValues: { input } });
+  assert.equal(result.errors, undefined);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.data)), {
+    setPrivateTranscriptEmbedding: { nodeId: 'E', dimensions: 2 }
+  });
+  assert.deepEqual(requests, [['PATCH', '/api/meetings/planning/first/private-transcripts/14/embedding', input]]);
+});
+
 test('a Teams part ID resolves to the same transcript and meeting reads encode its node IDs', async () => {
   const context: GraphqlContext = { ...fixture(), async request(method, path) {
     assert.equal(method, 'GET');

@@ -213,6 +213,15 @@ export function domainMutations(nodeType: GraphQLInterfaceType, scoped: boolean,
       }, ({ input }) => input, encodeMeetingResult),
       description: 'Import a private transcript into an existing meeting for the signed-in reader only.'
     },
+    setPrivateTranscriptEmbedding: {
+      ...write('PATCH', ({ series, occurrence, capture }) =>
+        `${meetingPath(String(series), String(occurrence))}/private-transcripts/${decodeNodeId(capture, false)}/embedding`, {
+        series: required, occurrence: required, capture: id,
+        input: { type: new GraphQLNonNull(GraphJson), description:
+          'An embedding and source_sha256 of the UTF-8 JSON array of ordered transcript cue texts.' }
+      }, ({ input }) => input, encodeMeetingResult),
+      description: 'Attach a capture embedding to your private transcript if its source text still matches.'
+    },
     createTicket: write('POST', '/api/tickets', {
       input: input('CreateTicketInput', { ...editable, project: required, summary: required })
     }),
