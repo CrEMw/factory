@@ -16,13 +16,104 @@ use crate::meetings::{
 };
 
 use super::{
-    Capture, MAX_CAPTURES, PERSONAL_SOURCE, PRIVATE_CAPTURE_PREFIX, Property, Segment, clean,
-    import::unmatched_tickets,
+    Capture, MAX_CAPTURES, PERSONAL_SOURCE, PRIVATE_CAPTURE_PREFIX, Property, Segment,
+    check_embedding, clean, import::unmatched_tickets,
 };
+
+pub(crate) const EMBEDDING_PATH: &str =
+    "/api/meetings/{series}/{occurrence}/private-transcripts/{capture}/embedding";
 
 pub(crate) fn is_private_transcript_route(path: &str) -> bool {
     path.strip_suffix("/private-transcripts")
         .is_some_and(is_occurrence_route)
+}
+
+pub(crate) fn is_private_embedding_route(path: &str) -> bool {
+    path.strip_suffix("/embedding")
+        .and_then(|path| path.rsplit_once("/private-transcripts/"))
+        .is_some_and(|(path, capture)| !capture.contains('/') && is_occurrence_route(path))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PrivateEmbeddingInput {
+    source_sha256: String,
+    embedding: Vec<f32>,
+}
+
+pub(crate) async fn set_private_embedding(
+    State(db): State<PgPool>,
+    Extension(caller): Extension<Caller>,
+    Path((series, occurrence, capture)): Path<(String, String, i64)>,
+    actor: Actor,
+    Json(input): Json<PrivateEmbeddingInput>,
+) -> Result<Json<Value>, AppError> {
+    if graph_reader(&caller, &actor)?.is_none() {
+        return Err(AppError::Client(
+            StatusCode::FORBIDDEN,
+            "a verified sign-in is required",
+        ));
+    }
+    if !key(&series) || !key(&occurrence) || capture < 1 {
+        return Err(bad("invalid series, occurrence or transcript ID"));
+    }
+    if input.source_sha256.len() != 64
+        || !input
+            .source_sha256
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(bad("invalid transcript source digest"));
+    }
+    check_embedding(Some(&input.embedding))?;
+
+    let mut tx = begin_series_write(&db, &actor, false).await?;
+    let DbJson(texts): DbJson<Vec<String>> = sqlx::query_scalar(
+        "select jsonb_path_query_array(segments, '$[*].text') from graph.meeting_capture \
+         where account = public.instance_account() and series = $1 and occurrence = $2 \
+           and node_id = $3 and private_owner = $4 for update",
+    )
+    .bind(&series)
+    .bind(&occurrence)
+    .bind(capture)
+    .bind(&actor.id)
+    .fetch_optional(&mut *tx)
+    .await
+    .context("read private transcript embedding source")?
+    .ok_or(AppError::Client(
+        StatusCode::NOT_FOUND,
+        "private transcript not found",
+    ))?;
+    if texts.is_empty() {
+        return Err(bad("empty private transcript"));
+    }
+    let source =
+        serde_json::to_vec(&texts).context("encode private transcript embedding source")?;
+    if input.source_sha256 != format!("{:x}", Sha256::digest(&source)) {
+        return Err(AppError::Client(
+            StatusCode::CONFLICT,
+            "private transcript source changed",
+        ));
+    }
+    sqlx::query(
+        "update graph.meeting_capture set embedding = $5 \
+         where account = public.instance_account() and series = $1 and occurrence = $2 \
+           and node_id = $3 and private_owner = $4 and embedding is distinct from $5",
+    )
+    .bind(&series)
+    .bind(&occurrence)
+    .bind(capture)
+    .bind(&actor.id)
+    .bind(&input.embedding)
+    .execute(&mut *tx)
+    .await
+    .context("set private transcript embedding")?;
+    tx.commit()
+        .await
+        .context("commit private transcript embedding")?;
+    Ok(Json(
+        json!({"node_id":capture.to_string(),"dimensions":input.embedding.len()}),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -104,10 +195,13 @@ pub(crate) async fn import_private_transcript(
         "insert into graph.meeting_capture as stored (series,occurrence,external_id,source,segments,properties,embedding,private_owner) \
          values ($1,$2,$3,$4,$5,$6,$7,$8) \
          on conflict (account,series,occurrence,external_id) do update set segments=excluded.segments, \
-           properties=excluded.properties, embedding=excluded.embedding \
+           properties=excluded.properties, embedding=coalesce(excluded.embedding, case when \
+             jsonb_path_query_array(stored.segments, '$[*].text') = \
+             jsonb_path_query_array(excluded.segments, '$[*].text') then stored.embedding end) \
          where stored.private_owner = excluded.private_owner and \
-           (stored.segments,stored.properties,stored.embedding) is distinct from \
-           (excluded.segments,excluded.properties,excluded.embedding) returning node_id::text",
+           ((stored.segments,stored.properties) is distinct from (excluded.segments,excluded.properties) \
+             or (excluded.embedding is not null and stored.embedding is distinct from excluded.embedding)) \
+         returning node_id::text",
     )
     .bind(&series).bind(&occurrence).bind(&capture.external_id).bind(&capture.source)
     .bind(DbJson(&capture.segments)).bind(DbJson(&capture.properties)).bind(&capture.embedding).bind(&actor.id)
@@ -215,6 +309,10 @@ async fn save_links(
     .execute(&mut **tx).await.context("reconcile private transcript ticket evidence")?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "private_embedding_tests.rs"]
+mod private_embedding_pg_tests;
 
 #[cfg(test)]
 mod pg_tests {

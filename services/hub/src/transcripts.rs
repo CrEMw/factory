@@ -16,7 +16,10 @@ mod private;
 mod teams;
 
 pub(crate) use import::{UnmatchedTicket, import_shared, unmatched_tickets};
-pub(crate) use private::{import_private_transcript, is_private_transcript_route};
+pub(crate) use private::{
+    EMBEDDING_PATH, import_private_transcript, is_private_embedding_route,
+    is_private_transcript_route, set_private_embedding,
+};
 
 const MAX_CAPTURES: i64 = 8;
 const PERSONAL_SOURCE: &str = "personal";

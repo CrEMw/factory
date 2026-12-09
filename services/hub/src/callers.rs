@@ -302,6 +302,9 @@ pub fn route_allowed(caller: &str, method: &Method, path: &str) -> bool {
             && (method == Method::PUT
                 || (path == crate::meetings::SERIES_PATH && method == Method::GET));
     }
+    if crate::transcripts::is_private_embedding_route(path) {
+        return caller == "hub-web" && method == Method::PATCH;
+    }
     if crate::transcripts::is_private_transcript_route(path)
         || crate::meeting_knowledge::is_route(path)
     {
@@ -436,6 +439,15 @@ mod tests {
         assert!(!route_allowed(crate::meetings::CALLER, &Method::POST, path));
         assert!(!route_allowed(crate::meetings::CALLER, &Method::GET, path));
         assert!(!route_allowed("hub-ingest", &Method::POST, path));
+        let embedding = format!("{path}/27/embedding");
+        assert!(route_allowed("hub-web", &Method::PATCH, &embedding));
+        assert!(!route_allowed("hub-web", &Method::GET, &embedding));
+        assert!(!route_allowed(
+            crate::meetings::CALLER,
+            &Method::PATCH,
+            &embedding
+        ));
+        assert!(!route_allowed("hub-ingest", &Method::PATCH, &embedding));
     }
 
     fn set(list: &[(&str, &str)]) -> CallerSet {

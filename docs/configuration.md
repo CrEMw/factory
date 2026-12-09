@@ -252,6 +252,12 @@ Send `segments` in the same format as a Teams capture. Optional `properties`, `e
 to the private transcript. Each ticket link takes `legacy_id`, `relation` and `segment_index`. Hub takes ownership
 from the signed-in account. Repeating the import returns the same Base32 transcript `nodeId`.
 
+To backfill a capture vector through MCP, use `setPrivateTranscriptEmbedding(series:, occurrence:, capture:, input:)`
+with the private transcript's Base32 ID. The input takes `embedding` and `source_sha256`, the lowercase SHA-256
+of the UTF-8 compact JSON array of cue texts in transcript order. Hub checks the digest under the owner's access
+before updating the private capture's vector. The receipt contains the node ID and vector dimensions.
+Reimporting with unchanged cue text preserves the capture vector when the input omits it.
+
 PostgreSQL row-level security protects the transcript, its graph node and edges, ticket evidence, and transcript
 content including its properties and embeddings. The owner must remain a reader of the series. Other readers
 continue to see the same meeting and its shared transcripts. The scheduled importer sees shared transcripts and

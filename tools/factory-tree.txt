@@ -312,6 +312,7 @@ services/hub/src/transcripts.rs
 services/hub/src/transcripts/graph.rs
 services/hub/src/transcripts/import.rs
 services/hub/src/transcripts/private.rs
+services/hub/src/transcripts/private_embedding_tests.rs
 services/hub/src/transcripts/teams.rs
 services/hub/src/tx.rs
 services/rust-toolchain.toml
