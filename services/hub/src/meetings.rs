@@ -656,25 +656,60 @@ async fn replace_evidence(
     occurrence: &str,
     input: &Import,
 ) -> Result<Vec<UnmatchedTicket>, AppError> {
-    // Keep initially unmatched evidence even when a refresh omits the link after the ticket resolves.
-    let retained: Value = sqlx::query_scalar(
-        "select coalesce(jsonb_agg(jsonb_build_object(\
+    // Keep evidence for unchanged cues when another import omits it. The Teams worker
+    // uses "Unknown" for a missing VTT speaker, while MCP can leave the speaker unset.
+    let (retained_mentions, retained_links, provenance): (Value, Value, Value) = sqlx::query_as(
+        "with prior as materialized (\
+            select c.external_id,lower(c.source) = 'teams' as teams,c.segments,c.properties, \
+              f.segments as fresh_segments,f.properties as fresh_properties \
+            from graph.meeting_capture c \
+            join jsonb_to_recordset($3) f(external_id text,source text,segments jsonb,properties jsonb) \
+              on f.external_id = c.external_id \
+              and (f.source = c.source or (lower(f.source) = 'teams' and lower(c.source) = 'teams')) \
+            where c.account = public.instance_account() and c.series = $1 and c.occurrence = $2 and c.private_owner is null\
+         ), compared_teams as materialized (\
+            select p.external_id,coalesce(cues.unchanged,array[]::boolean[]) as unchanged \
+            from prior p cross join lateral (\
+              select array_agg(coalesce(\
+                (a.segment - array['properties','embedding','speaker']) = \
+                  (b.segment - array['properties','embedding','speaker']) \
+                and nullif(a.segment->>'speaker','Unknown') is not distinct from nullif(b.segment->>'speaker','Unknown'), \
+                false) order by idx) as unchanged \
+              from jsonb_array_elements(p.segments) with ordinality a(segment,idx) \
+              full join jsonb_array_elements(p.fresh_segments) with ordinality b(segment,idx) using (idx)\
+            ) cues where p.teams\
+         ) \
+         select coalesce((select jsonb_agg(jsonb_build_object(\
             'legacy_id',m.legacy_id,'relation',m.relation,'capture_id',m.capture_id,\
-            'segment_index',m.segment_index,'ticket_seq',m.ticket_seq)), '[]') \
-         from graph.meeting_ticket_mention m join graph.meeting_capture c \
-           on (c.account,c.series,c.occurrence,c.external_id) = (m.account,m.series,m.occurrence,m.capture_id) \
-         join jsonb_to_recordset($3) fresh(external_id text,source text,segments jsonb) \
-           on (fresh.external_id,fresh.source) = (c.external_id,c.source) \
-         where m.account = public.instance_account() and m.series = $1 and m.occurrence = $2 and c.private_owner is null \
-           and (c.segments->m.segment_index) - array['properties','embedding'] \
-             = (fresh.segments->m.segment_index) - array['properties','embedding']",
+            'segment_index',m.segment_index,'ticket_seq',m.ticket_seq)) \
+            from graph.meeting_ticket_mention m join prior p on p.external_id = m.capture_id \
+            left join compared_teams cues on cues.external_id = m.capture_id \
+            where m.account = public.instance_account() and m.series = $1 and m.occurrence = $2 \
+              and case when p.teams then cues.unchanged[m.segment_index + 1] \
+                else (p.segments->m.segment_index) - array['properties','embedding'] \
+                  = (p.fresh_segments->m.segment_index) - array['properties','embedding'] end), '[]'), \
+         coalesce((select jsonb_agg(jsonb_build_object(\
+            'ticket_seq',t.ticket_seq,'relation',t.relation,'capture_id',t.capture_id,\
+            'segment_index',t.segment_index,'name',t.name,'properties',t.properties)) \
+            from graph.meeting_ticket t join compared_teams cues on cues.external_id = t.capture_id \
+            where t.account = public.instance_account() and t.series = $1 and t.occurrence = $2 \
+              and t.private_owner is null and cues.unchanged[t.segment_index + 1]), '[]'), \
+         coalesce((select jsonb_agg(jsonb_build_object('external_id',p.external_id,'properties',coalesce((\
+            select jsonb_agg(old.property order by old.idx) from jsonb_array_elements(p.properties) \
+              with ordinality as old(property,idx) \
+            where old.property->>'key' in ('capture_started_at','capture_ended_at','capture_created_at', \
+              'content_correlation_id','source_vtt_sha256') \
+              and not exists (select from jsonb_array_elements(p.fresh_properties) f(property) \
+                where f.property->>'key' = old.property->>'key') \
+              and (old.property->>'key' <> 'source_vtt_sha256' or true = all(cues.unchanged))\
+            ), '[]'))) from prior p join compared_teams cues using (external_id)), '[]')",
     )
     .bind(series)
     .bind(occurrence)
     .bind(DbJson(&input.captures))
     .fetch_one(&mut **tx)
     .await
-    .context("keep ticket mentions for unchanged segments")?;
+    .context("keep meeting ticket evidence and Teams part provenance")?;
     // A provider can stop returning older captures. Replace evidence only for supplied captures and explicit tombstones.
     let touched: Vec<_> = input
         .captures
@@ -686,10 +721,11 @@ async fn replace_evidence(
         .bind(series).bind(occurrence).bind(&touched).execute(&mut **tx).await.context("reconcile meeting captures")?;
     sqlx::query(
         "insert into graph.meeting_capture (series, occurrence, external_id, source, segments, properties, embedding) \
-         select $1,$2,c.external_id,c.source,c.segments,c.properties,c.embedding \
-         from jsonb_to_recordset($3) c(external_id text, source text, segments jsonb, properties jsonb, embedding real[])",
+         select $1,$2,c.external_id,c.source,c.segments,coalesce(p.properties,'[]') || c.properties,c.embedding \
+         from jsonb_to_recordset($3) c(external_id text, source text, segments jsonb, properties jsonb, embedding real[]) \
+         left join jsonb_to_recordset($4) p(external_id text, properties jsonb) using (external_id)",
     )
-    .bind(series).bind(occurrence).bind(DbJson(&input.captures))
+    .bind(series).bind(occurrence).bind(DbJson(&input.captures)).bind(DbJson(provenance))
     .execute(&mut **tx).await.context("save meeting captures")?;
     let captures: i64 = sqlx::query_scalar(
         "select count(*) from graph.meeting_capture where account = public.instance_account() and series = $1 and occurrence = $2 and private_owner is null",
@@ -702,6 +738,13 @@ async fn replace_evidence(
     if captures > MAX_CAPTURES {
         return Err(bad("too many retained captures"));
     }
+    sqlx::query(
+        "insert into graph.meeting_ticket (series, occurrence, ticket_seq, relation, capture_id, segment_index, name, properties) \
+         select $1,$2,t.ticket_seq,t.relation,t.capture_id,t.segment_index,t.name,t.properties \
+         from jsonb_to_recordset($3) t(ticket_seq bigint,relation text,capture_id text,segment_index integer,name text,properties jsonb)",
+    )
+    .bind(series).bind(occurrence).bind(DbJson(retained_links))
+    .execute(&mut **tx).await.context("restore matched Teams ticket evidence")?;
     sqlx::query(
         "with links as (\
              select l.*, t.seq from jsonb_to_recordset($3) l(legacy_id text, relation text, capture_id text, segment_index integer) \
@@ -725,7 +768,7 @@ async fn replace_evidence(
          select $1,$2,legacy_id,relation,capture_id,segment_index,ticket_seq from carried \
          on conflict do nothing",
     )
-    .bind(series).bind(occurrence).bind(DbJson(&input.ticket_links)).bind(DbJson(retained))
+    .bind(series).bind(occurrence).bind(DbJson(&input.ticket_links)).bind(DbJson(retained_mentions))
     .execute(&mut **tx).await.context("save meeting ticket links")?;
     sqlx::query(
         "insert into graph.meeting_ticket_annotation (series, occurrence, ticket_seq, properties, embedding) \
@@ -964,15 +1007,237 @@ struct Detail {
     series_properties: Value,
 }
 
-#[derive(Serialize, sqlx::FromRow)]
-struct CaptureOutput {
-    id: String,
+#[derive(Clone, sqlx::FromRow)]
+struct CaptureRow {
+    node_id: i64,
     external_id: String,
     source: String,
     segment_count: i32,
     properties: Value,
+    shared_teams: bool,
+}
+
+impl CaptureRow {
+    fn timestamp(&self, key: &str) -> Option<DateTime<Utc>> {
+        let property = self
+            .properties
+            .as_array()?
+            .iter()
+            .find(|p| p["key"].as_str() == Some(key))?;
+        DateTime::parse_from_rfc3339(property["value"].as_str()?)
+            .ok()
+            .map(|instant| instant.with_timezone(&Utc))
+    }
+}
+
+#[derive(Serialize)]
+struct CapturePart {
+    node_id: String,
+    external_id: String,
+    segment_count: i32,
+    segment_offset: i64,
+    properties: Value,
+    #[serde(skip)]
+    timeline_offset_ms: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct CaptureOutput {
+    id: String,
+    node_id: String,
+    external_id: String,
+    source: String,
+    segment_count: i64,
+    properties: Value,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    parts: Vec<CapturePart>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    segments: Option<Value>,
+    segments: Option<Vec<Value>>,
+}
+
+impl From<CaptureRow> for CaptureOutput {
+    fn from(row: CaptureRow) -> Self {
+        Self {
+            id: row.external_id.clone(),
+            node_id: row.node_id.to_string(),
+            external_id: row.external_id,
+            source: row.source,
+            segment_count: row.segment_count.into(),
+            properties: row.properties,
+            parts: Vec::new(),
+            segments: None,
+        }
+    }
+}
+
+impl CaptureOutput {
+    fn source_parts(&self) -> impl Iterator<Item = (&str, i64, i64, Option<i64>)> {
+        self.parts
+            .is_empty()
+            .then_some((self.external_id.as_str(), 0, self.segment_count, None))
+            .into_iter()
+            .chain(self.parts.iter().map(|part| {
+                (
+                    part.external_id.as_str(),
+                    part.segment_offset,
+                    part.segment_count.into(),
+                    part.timeline_offset_ms,
+                )
+            }))
+    }
+}
+
+fn project_captures(rows: Vec<CaptureRow>) -> Vec<CaptureOutput> {
+    let (teams, other): (Vec<_>, Vec<_>) = rows.into_iter().partition(|row| row.shared_teams);
+    let mut captures: Vec<_> = other.into_iter().map(CaptureOutput::from).collect();
+    if let Some(representative) = teams.iter().min_by_key(|row| row.node_id) {
+        let mut logical = CaptureOutput::from(representative.clone());
+        let mut parts: Vec<_> = teams
+            .into_iter()
+            .map(|row| {
+                let start = row.timestamp("capture_started_at");
+                let order = start.or_else(|| row.timestamp("capture_created_at"));
+                (order, start, row)
+            })
+            .collect();
+        parts.sort_unstable_by_key(|(order, _, row)| (order.is_none(), *order, row.node_id));
+        // A creation timestamp orders a part but does not establish its recording clock.
+        let origin = parts
+            .first()
+            .and_then(|(_, start, _)| *start)
+            .filter(|_| parts.iter().all(|(_, start, _)| start.is_some()));
+        let mut offset = 0;
+        logical.parts = parts
+            .into_iter()
+            .map(|(_, start, part)| {
+                let segment_offset = offset;
+                offset += i64::from(part.segment_count);
+                CapturePart {
+                    node_id: part.node_id.to_string(),
+                    external_id: part.external_id,
+                    segment_count: part.segment_count,
+                    segment_offset,
+                    properties: part.properties,
+                    timeline_offset_ms: origin.zip(start).map(|(origin, start)| {
+                        start.signed_duration_since(origin).num_milliseconds()
+                    }),
+                }
+            })
+            .collect();
+        logical.segment_count = offset;
+        logical.source = "teams".to_owned();
+        if logical.parts.len() > 1 {
+            logical.properties = json!([]);
+        }
+        captures.push(logical);
+    }
+    captures.sort_unstable_by(|a, b| a.external_id.cmp(&b.external_id));
+    captures
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_teams_parts_keep_their_order_without_inventing_a_clock() {
+    let part = |node_id: i64, external_id: &str| CaptureRow {
+        node_id,
+        external_id: external_id.to_owned(),
+        source: "teams".to_owned(),
+        segment_count: 2,
+        properties: json!([{"key":"capture_started_at","value":"invalid time"}]),
+        shared_teams: true,
+    };
+    let captures = project_captures(vec![part(13, "part-a"), part(12, "part-z")]);
+    let [logical] = captures.as_slice() else {
+        panic!("expected one Teams transcript");
+    };
+    assert_eq!(logical.node_id, "12");
+    assert_eq!(
+        logical.source_parts().collect::<Vec<_>>(),
+        [("part-z", 0, 2, None), ("part-a", 2, 2, None)]
+    );
+
+    let mut created = part(13, "part-a");
+    created.properties = json!([{"key":"capture_created_at","value":"2026-01-01T10:00:00Z"}]);
+    let mut started = part(12, "part-z");
+    started.properties = json!([{"key":"capture_started_at","value":"2026-01-01T12:00:00Z"}]);
+    let captures = project_captures(vec![started, created]);
+    assert_eq!(
+        captures[0].source_parts().collect::<Vec<_>>(),
+        [("part-a", 0, 2, None), ("part-z", 2, 2, None)]
+    );
+}
+
+#[derive(Serialize)]
+struct SegmentWindow<'a> {
+    external_id: &'a str,
+    first_index: i64,
+    end_index: i64,
+}
+
+async fn load_capture_segments(
+    tx: &mut Transaction<'_, Postgres>,
+    series: &str,
+    occurrence: &str,
+    captures: &mut [CaptureOutput],
+    offset: i64,
+    limit: i64,
+) -> anyhow::Result<()> {
+    let windows: Vec<_> = captures
+        .iter()
+        .flat_map(CaptureOutput::source_parts)
+        .filter_map(|(external_id, part_start, part_count, _)| {
+            let first_index = offset.max(part_start) - part_start;
+            let end_index = (offset + limit).min(part_start + part_count) - part_start;
+            (first_index < end_index).then_some(SegmentWindow {
+                external_id,
+                first_index,
+                end_index,
+            })
+        })
+        .collect();
+    let mut pages: HashMap<_, _> = sqlx::query_as::<_, (String, DbJson<Vec<Value>>)>(
+        "select c.external_id, coalesce((select jsonb_agg(
+             (s.segment - 'embedding') || case when c.private_owner is null and lower(c.source) = 'teams'
+                 then jsonb_build_object('capture_id',c.external_id,'segment_index',s.idx - 1)
+                 else '{}'::jsonb end order by s.idx)
+             from jsonb_array_elements(c.segments) with ordinality as s(segment,idx)
+             where s.idx > w.first_index and s.idx <= w.end_index), '[]'::jsonb)
+         from graph.meeting_capture c
+         join jsonb_to_recordset($3) w(external_id text,first_index bigint,end_index bigint) using (external_id)
+         where c.account = public.instance_account() and c.series = $1 and c.occurrence = $2",
+    )
+    .bind(series)
+    .bind(occurrence)
+    .bind(DbJson(windows))
+    .fetch_all(&mut **tx)
+    .await
+    .context("read visible meeting segments")?
+    .into_iter()
+    .map(|(id, DbJson(segments))| (id, segments))
+    .collect();
+    for capture in captures {
+        let mut segments = Vec::new();
+        for (id, _, _, timeline_offset_ms) in capture.source_parts() {
+            let mut page = pages.remove(id).unwrap_or_default();
+            if let Some(offset) = timeline_offset_ms {
+                for segment in &mut page {
+                    let start = segment["start_ms"]
+                        .as_i64()
+                        .and_then(|n| n.checked_add(offset));
+                    let end = segment["end_ms"]
+                        .as_i64()
+                        .and_then(|n| n.checked_add(offset));
+                    if let Some((start, end)) = start.zip(end) {
+                        segment["timeline_start_ms"] = json!(start);
+                        segment["timeline_end_ms"] = json!(end);
+                    }
+                }
+            }
+            segments.extend(page);
+        }
+        capture.segments = Some(segments);
+    }
+    Ok(())
 }
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -1025,16 +1290,18 @@ pub(crate) async fn detail(
         .await
         .context("read visible meeting")?
         .ok_or(AppError::Client(StatusCode::NOT_FOUND, "meeting not found"))?;
-    let captures = sqlx::query_as(
-        "select c.external_id as id,c.external_id,c.source,jsonb_array_length(c.segments) as segment_count,c.properties, \
-         case when $3 then coalesce((select jsonb_agg(s.segment - 'embedding' order by s.idx) \
-             from jsonb_array_elements(c.segments) with ordinality as s(segment,idx) \
-             where s.idx > $4 and s.idx <= $4 + $5), '[]'::jsonb) end as segments \
-         from graph.meeting_capture c where c.account = public.instance_account() and c.series = $1 and c.occurrence = $2 \
-         order by c.external_id",
+    let rows = sqlx::query_as(
+        "select c.node_id,c.external_id,c.source,jsonb_array_length(c.segments) as segment_count,c.properties, \
+            c.private_owner is null and lower(c.source) = 'teams' as shared_teams \
+         from graph.meeting_capture c join graph.node n on (n.account,n.id) = (c.account,c.node_id) \
+         where c.account = public.instance_account() and c.series = $1 and c.occurrence = $2 and n.retired_at is null",
     )
-    .bind(&series).bind(&occurrence).bind(filter.include_transcript).bind(offset).bind(limit)
+    .bind(&series).bind(&occurrence)
     .fetch_all(&mut *tx).await.context("read visible meeting captures")?;
+    let mut captures = project_captures(rows);
+    if filter.include_transcript {
+        load_capture_segments(&mut tx, &series, &occurrence, &mut captures, offset, limit).await?;
+    }
     let ticket_links = sqlx::query_as(
         "select t.code,t.legacy_id,l.relation,l.capture_id,l.segment_index \
          from graph.meeting_ticket l join public.tickets t on t.seq = l.ticket_seq \

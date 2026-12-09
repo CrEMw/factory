@@ -1,6 +1,7 @@
 import { error } from '@sveltejs/kit';
 import { t } from '#lib/i18n/index';
 import { actorHeaders, hubFetch, missingRoute, type Actor } from '#lib/server/hub';
+import { encodeNodeId } from '#lib/server/node-id';
 
 export type MeetingSummary = {
   series: string;
@@ -19,16 +20,28 @@ export type MeetingSeriesPage = { items: MeetingSeries[]; total: number };
 export type MeetingSegment = {
   start_ms: number;
   end_ms: number;
+  timeline_start_ms?: number;
+  timeline_end_ms?: number;
+  capture_id?: string;
+  segment_index?: number;
   speaker: string | null;
   text: string;
   properties?: MeetingProperty[];
 };
 export type MeetingCapture = {
   id: string;
+  node_id?: string;
   source: string;
   external_id: string;
   segment_count: number;
   properties?: MeetingProperty[];
+  parts?: {
+    external_id: string;
+    node_id: string;
+    segment_offset: number;
+    segment_count: number;
+    properties: MeetingProperty[];
+  }[];
   segments?: MeetingSegment[];
 };
 export type MeetingLink = {
@@ -48,6 +61,17 @@ export type Meeting = MeetingSummary & {
 
 export const MEETING_PAGE_SIZE = 50;
 export const MAX_MEETING_OFFSET = 1_000_000;
+
+export function encodeMeetingNodes(meeting: Meeting): Meeting {
+  return {
+    ...meeting,
+    captures: meeting.captures.map(capture => ({
+      ...capture,
+      ...(capture.node_id && { node_id: encodeNodeId(capture.node_id) }),
+      ...(capture.parts && { parts: capture.parts.map(part => ({ ...part, node_id: encodeNodeId(part.node_id) })) })
+    }))
+  };
+}
 
 function query(params: Record<string, string | number | undefined>): string {
   const search = new URLSearchParams();

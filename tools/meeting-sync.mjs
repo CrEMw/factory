@@ -277,7 +277,13 @@ export async function collectMeetingTranscripts(manifest, { token, fetchImpl = f
           break;
         }
         if (!segments.length) continue;
-        captures.push({ source: 'teams', external_id: artifact.id, segments });
+        const capture = { source: 'teams', external_id: artifact.id, segments };
+        const createdAt = graphTime(artifact.createdDateTime);
+        if (Number.isFinite(createdAt)) {
+          capture.properties = [{ key: 'capture_created_at', value: typeof artifact.createdDateTime === 'string'
+            ? artifact.createdDateTime : new Date(createdAt).toISOString() }];
+        }
+        captures.push(capture);
       }
       if (incomplete || (artifacts.length && !captures.length)) {
         skipped.push({ series, occurrence, reason: incomplete ?? 'No transcript cues' });

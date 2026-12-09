@@ -123,7 +123,10 @@ async function graph(context: GraphqlContext, kind: 'node' | 'edge', filters: Fi
 async function nodeById(context: GraphqlContext, id: string | undefined, label?: string): Promise<Entity | null> {
   if (!id) return null;
   const page = await graph(context, 'node', { id });
-  return page.items.find((item) => item.id === id && (!label || item.label === label)) ?? null;
+  const [item] = page.items;
+  if (page.total !== 1 || page.items.length !== 1 || (label && item.label !== label)) return null;
+  // The graph resolves a Teams part ID to its visible logical transcript.
+  return item.id === id || item.label === 'transcript' ? item : null;
 }
 
 const entityFields: Fields = {

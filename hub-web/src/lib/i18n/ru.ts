@@ -40,6 +40,8 @@ export const ru = {
   'meetings.relation.mentioned_in': 'Упоминался',
   'meetings.evidence': 'Фрагмент стенограммы {segment}',
   'meetings.source': 'Открыть встречу в источнике',
+  'meetings.sourceParts': 'Исходные части',
+  'meetings.sourceTime': 'Время в источнике {time}',
   'meetings.transcript': 'Стенограмма',
   'meetings.showTranscript': 'Показать стенограмму',
   'meetings.noTranscript': 'На этой странице нет фрагментов стенограммы.',

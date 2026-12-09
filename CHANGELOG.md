@@ -6,6 +6,11 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+### Changed
+
+- Read one shared Teams transcript and paginated timeline per meeting occurrence. Existing part node IDs
+  resolve to the shared transcript while its source parts, timecodes and ticket evidence remain available.
+
 ## [0.13.0] - 2026-12-09
 
 ### Added

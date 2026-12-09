@@ -311,6 +311,33 @@ test('importMeeting forwards the existing meeting payload with a stable occurren
   assert.deepEqual(requests, [['PUT', `/api/meetings/planning%3Areview/${occurrence}`, snapshot]]);
 });
 
+test('a Teams part ID resolves to the same transcript and meeting reads encode its node IDs', async () => {
+  const context: GraphqlContext = { ...fixture(), async request(method, path) {
+    assert.equal(method, 'GET');
+    const url = new URL(path, 'https://example.com');
+    if (url.pathname === '/api/property-graph') {
+      assert.equal(url.searchParams.get('id'), '101');
+      return { total: 1, items: [{ id: '100', label: 'transcript', name: 'Teams', properties: {} }] };
+    }
+    assert.equal(url.pathname, '/api/meetings/planning/first');
+    assert.equal(url.searchParams.get('segment_offset'), '1');
+    return { captures: [{ node_id: '100', parts: [{ node_id: '100' }, { node_id: '101' }],
+      segments: [{ capture_id: 'part-b', segment_index: 0, start_ms: 10 }] }] };
+  } };
+  const result = await graphql({ schema: createGraphqlSchema(ontology), contextValue: context,
+    variableValues: { id: encodeNodeId('101') }, source: `query($id: ID!) {
+      node(id: $id) { id label }
+      meeting(series: "planning", occurrence: "first", includeTranscript: true, segmentOffset: 1)
+    }` });
+  assert.equal(result.errors, undefined);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.data)), {
+    node: { id: encodeNodeId('100'), label: 'transcript' },
+    meeting: { captures: [{ node_id: encodeNodeId('100'),
+      parts: [{ node_id: encodeNodeId('100') }, { node_id: encodeNodeId('101') }],
+      segments: [{ capture_id: 'part-b', segment_index: 0, start_ms: 10 }] }] }
+  });
+});
+
 test('a required circle property can be absent on another record of the same type', async () => {
   const schema = createGraphqlSchema({ ...ontology, scoped: true });
   const context: GraphqlContext = { ...fixture(), async request(_method, path) {

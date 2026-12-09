@@ -5,7 +5,7 @@ import {
   type GraphQLInputFieldConfigMap, type GraphQLInterfaceType
 } from 'graphql';
 import { GraphJson, type GraphqlContext } from '#lib/server/graphql-schema';
-import { meetingPath } from '#lib/server/meetings';
+import { encodeMeetingNodes, meetingPath, type Meeting } from '#lib/server/meetings';
 import { decodeEdgeId, decodeNodeId, encodeEdgeId, encodeNodeId, GraphId } from '#lib/server/node-id';
 
 type Args = Record<string, unknown>;
@@ -37,11 +37,22 @@ function documentPath(path: unknown): string {
   return `/api/documents/${parts.map(encodeURIComponent).join('/')}`;
 }
 
-function read(path: string | ((args: Args) => string), args: GraphQLFieldConfigArgumentMap = {}): Field {
+function read(
+  path: string | ((args: Args) => string), args: GraphQLFieldConfigArgumentMap = {},
+  result?: (value: unknown) => unknown
+): Field {
   return {
     type: GraphJson, args,
-    resolve: (_root, values, context) => context.request('GET', typeof path === 'string' ? withQuery(path, values) : path(values))
+    resolve: (_root, values, context) => {
+      const request = context.request('GET', typeof path === 'string' ? withQuery(path, values) : path(values));
+      return result ? request.then(result) : request;
+    }
   };
+}
+
+function encodeMeetingDetail(value: unknown): unknown {
+  const meeting = value as Meeting;
+  return Array.isArray(meeting?.captures) ? encodeMeetingNodes(meeting) : value;
 }
 
 export function domainQueries(): Fields {
@@ -74,7 +85,8 @@ export function domainQueries(): Fields {
     meeting: read(({ series, occurrence, includeTranscript, segmentOffset, segmentLimit }) => withQuery(
       `/api/meetings/${encodeURIComponent(String(series))}/${encodeURIComponent(String(occurrence))}`,
       includeTranscript ? { includeTranscript, segmentOffset, segmentLimit } : {}
-    ), { series: required, occurrence: required, includeTranscript: flag, segmentOffset: integer, segmentLimit: integer })
+    ), { series: required, occurrence: required, includeTranscript: flag, segmentOffset: integer, segmentLimit: integer },
+    encodeMeetingDetail)
   };
 }
 

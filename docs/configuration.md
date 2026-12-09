@@ -199,6 +199,19 @@ evidence includes `legacy_id`, `relation`, `capture_id`, `segment_index` and `st
 the Hub attaches the evidence to that ticket if the relation can satisfy the installed ontology. In circle mode this
 mutation is unavailable.
 
+#### Shared Teams transcripts
+
+The browser and MCP read one shared Teams transcript and one `has_transcript` edge per meeting occurrence.
+The oldest visible source part supplies the graph node ID. Other active part IDs still resolve to that transcript
+and can filter its edges. Imports continue to address the original source parts by their `external_id`.
+
+The meeting response paginates the shared Teams cues together in part order, then by the original cue index.
+Parts use the recording start, artifact creation time, or stable node order as available. Each part keeps its graph node ID, source ID,
+properties and starting position in the combined timeline (`segment_offset`). Each cue keeps its source
+`capture_id`, zero-based `segment_index` and original timecodes. When every recording start is known, the response also
+provides timestamps relative to the first recording. Existing ticket links still address the original part and
+local cue index. Private captures have independent timelines.
+
 #### Private transcripts
 
 A signed-in reader can attach their own transcript to an existing meeting. Use MCP `mutate` with a write
