@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::buffers::Entry;
-use super::model::{HalfDay, Seq};
+use super::model::{HalfDay, ResourceConstraints, ResourceKind, ResourceLane, ResourceWindow, Seq};
 use super::network::Node;
 
 /// Interval `[start, end)` in half-days.
@@ -61,17 +61,167 @@ fn topo(nodes: &BTreeMap<Seq, Node>, preds: &BTreeMap<Seq, BTreeSet<Seq>>) -> Ve
     out
 }
 
-/// Serial SSGS: a ready task by the key `(LF, -tail, priority nulls last, seq)`, start
-/// `max(EF of predecessors, release, base, free_from[assignee])`. doing tasks go first for their assignee,
-/// in seq order. `fixed`: already placed predecessors outside `nodes`. Returns the intervals and the tasks
-/// with `multitasking`.
-pub fn forward(
-    nodes: &BTreeMap<Seq, Node>,
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Resource<'a> {
+    Person(&'a str),
+    Pool(&'a str),
+}
+
+impl Resource<'_> {
+    fn windows(self, cfg: Option<&ResourceConstraints>) -> &[ResourceWindow] {
+        cfg.and_then(|cfg| match self {
+            Self::Person(key) => cfg.people.get(key).map(Vec::as_slice),
+            Self::Pool(key) => cfg.pools.get(key).map(|p| p.unavailable.as_slice()),
+        })
+        .unwrap_or_default()
+    }
+}
+
+fn demands<'a>(
+    seq: Seq,
+    node: &'a Node,
+    cfg: Option<&'a ResourceConstraints>,
+) -> impl Iterator<Item = (Resource<'a>, usize)> {
+    let person = node
+        .assignee
+        .as_deref()
+        .map(|key| (Resource::Person(key), 1));
+    let pools = cfg.into_iter().filter_map(move |cfg| cfg.demands.get(&seq));
+    person.into_iter().chain(pools.flat_map(|pools| {
+        pools
+            .iter()
+            .map(|(key, &units)| (Resource::Pool(key), units as usize))
+    }))
+}
+
+fn windows<'a>(
+    seq: Seq,
+    node: &'a Node,
+    cfg: Option<&'a ResourceConstraints>,
+) -> impl Iterator<Item = &'a ResourceWindow> {
+    demands(seq, node, cfg).flat_map(move |(r, _)| r.windows(cfg))
+}
+
+pub fn earliest(
+    seq: Seq,
+    node: &Node,
+    cfg: Option<&ResourceConstraints>,
+    mut start: HalfDay,
+) -> HalfDay {
+    while let Some(end) = windows(seq, node, cfg)
+        .filter(|w| w.start < w.end && w.start < start.saturating_add(node.a) && start < w.end)
+        .map(|w| w.end)
+        .max()
+    {
+        start = end;
+    }
+    start
+}
+
+fn latest(seq: Seq, node: &Node, cfg: Option<&ResourceConstraints>, mut end: HalfDay) -> HalfDay {
+    while let Some(start) = windows(seq, node, cfg)
+        .filter(|w| w.start < w.end && w.start < end && end.saturating_sub(node.a) < w.end)
+        .map(|w| w.start)
+        .min()
+    {
+        end = start;
+    }
+    end - node.a
+}
+
+#[derive(Default)]
+pub struct Forward<'a> {
+    pub slots: BTreeMap<Seq, Slot>,
+    pub multi: BTreeSet<Seq>,
+    pub resource_wait: BTreeSet<Seq>,
+    lanes: BTreeMap<Resource<'a>, Vec<Vec<Seq>>>,
+}
+
+impl<'a> Forward<'a> {
+    fn reserve(
+        &mut self,
+        seq: Seq,
+        node: &'a Node,
+        cfg: Option<&'a ResourceConstraints>,
+        release: HalfDay,
+    ) {
+        let mut start = release;
+        let mut explicitly_constrained = false;
+        for (resource, units) in demands(seq, node, cfg) {
+            let capacity = match resource {
+                Resource::Person(_) => 1,
+                Resource::Pool(key) => cfg.expect("pool config").pools[key].capacity as usize,
+            };
+            explicitly_constrained |=
+                matches!(resource, Resource::Pool(_)) || !resource.windows(cfg).is_empty();
+            let lanes = self
+                .lanes
+                .entry(resource)
+                .or_insert_with(|| vec![vec![]; capacity]);
+            let mut candidates: Vec<_> = (0..lanes.len()).collect();
+            let free = |unit: usize| {
+                lanes[unit]
+                    .last()
+                    .map_or(HalfDay::MIN, |s| self.slots[s].end)
+            };
+            candidates.sort_unstable_by_key(|&unit| (free(unit), unit));
+            let start_of_units = candidates
+                .iter()
+                .take(units)
+                .map(|&unit| free(unit))
+                .max()
+                .unwrap_or(start);
+            start = start.max(start_of_units);
+            for unit in candidates.into_iter().take(units) {
+                // The old booking cannot move past this task in the final buffered placement.
+                lanes[unit].push(seq);
+            }
+        }
+        start = earliest(seq, node, cfg, start);
+        if explicitly_constrained && start > release {
+            self.resource_wait.insert(seq);
+        }
+        self.slots.insert(seq, Slot::new(start, node.a));
+    }
+
+    pub fn resource_edges(&self) -> impl Iterator<Item = (Seq, Seq)> {
+        self.lanes
+            .values()
+            .flatten()
+            .flat_map(|lane| lane.windows(2).map(|w| (w[0], w[1])))
+    }
+
+    pub fn resource_order(&self) -> Vec<ResourceLane> {
+        self.lanes
+            .iter()
+            .flat_map(|(resource, lanes)| {
+                let (kind, key) = match *resource {
+                    Resource::Person(key) => (ResourceKind::Person, key),
+                    Resource::Pool(key) => (ResourceKind::Pool, key),
+                };
+                lanes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, tasks)| !tasks.is_empty())
+                    .map(move |(unit, tasks)| ResourceLane {
+                        kind,
+                        key: key.to_owned(),
+                        unit: unit + 1,
+                        tasks: tasks.clone(),
+                    })
+            })
+            .collect()
+    }
+}
+
+/// Serial SSGS: pick by `(LF, -tail, priority nulls last, seq)` and reserve the earliest permitted interval.
+/// Doing tasks reserve resources first, in seq order.
+pub fn forward<'a>(
+    nodes: &'a BTreeMap<Seq, Node>,
     preds: &BTreeMap<Seq, BTreeSet<Seq>>,
     base: HalfDay,
-    free_from: &mut BTreeMap<String, HalfDay>,
-    fixed: &BTreeMap<Seq, Slot>,
-) -> (BTreeMap<Seq, Slot>, BTreeSet<Seq>) {
+    cfg: Option<&'a ResourceConstraints>,
+) -> Forward<'a> {
     let order = topo(nodes, preds);
     let release = |s: Seq| nodes[&s].release.max(base);
     // CPM without resources: early dates and the tail to the virtual finish.
@@ -79,12 +229,7 @@ pub fn forward(
     for &x in &order {
         let es = preds[&x]
             .iter()
-            .map(|p| {
-                ef.get(p)
-                    .copied()
-                    .or_else(|| fixed.get(p).map(|s| s.end))
-                    .unwrap_or(base)
-            })
+            .filter_map(|p| ef.get(p).copied())
             .fold(release(x), HalfDay::max);
         ef.insert(x, es + nodes[&x].a);
     }
@@ -114,77 +259,36 @@ pub fn forward(
         )
     };
 
-    let mut slots: BTreeMap<Seq, Slot> = BTreeMap::new();
-    let mut multi: BTreeSet<Seq> = BTreeSet::new();
-    let mut doing_by: BTreeMap<Option<&str>, Vec<Seq>> = BTreeMap::new();
+    let mut out = Forward::default();
+    let mut doing_by = BTreeMap::<&str, Seq>::new();
     for (&s, n) in nodes.iter().filter(|(_, n)| n.doing) {
-        doing_by.entry(n.assignee.as_deref()).or_default().push(s);
-    }
-    for (who, seqs) in &doing_by {
-        match who {
-            Some(w) => {
-                if seqs.len() > 1 {
-                    multi.extend(seqs.iter().copied());
-                }
-                for &s in seqs {
-                    let st = release(s).max(free_from.get(*w).copied().unwrap_or(base));
-                    let slot = Slot::new(st, nodes[&s].a);
-                    free_from.insert(w.to_string(), slot.end);
-                    slots.insert(s, slot);
-                }
-            }
-            None => {
-                for &s in seqs {
-                    slots.insert(s, Slot::new(release(s), nodes[&s].a));
-                }
-            }
+        if let Some(previous) = n
+            .assignee
+            .as_deref()
+            .and_then(|who| doing_by.insert(who, s))
+        {
+            out.multi.extend([previous, s]);
         }
+        out.reserve(s, n, cfg, release(s));
     }
 
-    let end_of =
-        |slots: &BTreeMap<Seq, Slot>, p: &Seq| slots.get(p).or_else(|| fixed.get(p)).map(|s| s.end);
-    while slots.len() < nodes.len() {
+    while out.slots.len() < nodes.len() {
         let pick = nodes
             .keys()
             .copied()
-            .filter(|s| !slots.contains_key(s))
+            .filter(|s| !out.slots.contains_key(s))
             .filter(|s| {
                 preds[s]
                     .iter()
-                    .all(|p| !nodes.contains_key(p) || slots.contains_key(p))
+                    .all(|p| !nodes.contains_key(p) || out.slots.contains_key(p))
             })
             .min_by_key(|&s| key(s))
             .expect("an acyclic network always has a ready task");
-        let n = &nodes[&pick];
-        let mut st = preds[&pick]
+        let start = preds[&pick]
             .iter()
-            .filter_map(|p| end_of(&slots, p))
+            .filter_map(|p| out.slots.get(p).map(|s| s.end))
             .fold(release(pick), HalfDay::max);
-        if let Some(w) = &n.assignee {
-            st = st.max(free_from.get(w).copied().unwrap_or(base));
-        }
-        let slot = Slot::new(st, n.a);
-        if let Some(w) = &n.assignee {
-            free_from.insert(w.clone(), slot.end);
-        }
-        slots.insert(pick, slot);
-    }
-    (slots, multi)
-}
-
-/// Sequence of each assignee's tasks by start.
-pub fn resource_order(
-    nodes: &BTreeMap<Seq, Node>,
-    slots: &BTreeMap<Seq, Slot>,
-) -> BTreeMap<String, Vec<Seq>> {
-    let mut out: BTreeMap<String, Vec<Seq>> = BTreeMap::new();
-    for (&s, n) in nodes {
-        if let Some(w) = &n.assignee {
-            out.entry(w.clone()).or_default().push(s);
-        }
-    }
-    for seqs in out.values_mut() {
-        seqs.sort_by_key(|s| (slots[s].start, *s));
+        out.reserve(pick, &nodes[&pick], cfg, start);
     }
     out
 }
@@ -203,6 +307,7 @@ pub struct Layout<'a> {
     pub member: &'a BTreeMap<Seq, Entry>,
     pub fb_size: &'a BTreeMap<Entry, i64>,
     pub pb: i64,
+    pub resources: Option<&'a ResourceConstraints>,
 }
 
 #[derive(Debug)]
@@ -233,9 +338,19 @@ pub fn place(l: &Layout, shift0: i64) -> Placed {
     for round in 0..limit {
         let mut slots: BTreeMap<Seq, Slot> = BTreeMap::new();
         // doing tasks are already running and stay in place; a gap after them is flagged `chain_gap`.
-        for &c in l.chain {
-            let by = if l.nodes[&c].doing { 0 } else { shift };
-            slots.insert(c, l.fwd[&c].shifted(by));
+        for &c in l.order.iter().filter(|c| l.chain.contains(c)) {
+            let n = &l.nodes[&c];
+            let candidate = l.fwd[&c].shifted(if n.doing { 0 } else { shift });
+            let slot = if n.doing || l.resources.is_none() {
+                candidate
+            } else {
+                let start = l.pred[&c]
+                    .iter()
+                    .filter_map(|p| slots.get(p).map(|s: &Slot| s.end))
+                    .fold(candidate.start, HalfDay::max);
+                Slot::new(earliest(c, n, l.resources, start), n.a)
+            };
+            slots.insert(c, slot);
         }
         // PB right after the largest end of the placed links: the last doing link does not shift, and
         // `chain_end + shift` would leave slack outside the buffer between it and PB.
@@ -271,7 +386,7 @@ pub fn place(l: &Layout, shift0: i64) -> Placed {
                 };
                 lf = lf.min(v);
             }
-            late_start.insert(x, lf - l.nodes[&x].a);
+            late_start.insert(x, latest(x, &l.nodes[&x], l.resources, lf));
         }
         for &x in l.order {
             if l.chain.contains(&x) {
@@ -281,10 +396,11 @@ pub fn place(l: &Layout, shift0: i64) -> Placed {
             let st = if n.doing {
                 l.fwd[&x].start
             } else {
-                l.pred[&x]
+                let start = l.pred[&x]
                     .iter()
                     .map(|p| slots[p].end)
-                    .fold(late_start[&x].max(n.release), HalfDay::max)
+                    .fold(late_start[&x].max(n.release), HalfDay::max);
+                earliest(x, n, l.resources, start)
             };
             slots.insert(x, Slot::new(st, n.a));
         }

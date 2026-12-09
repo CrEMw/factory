@@ -115,11 +115,17 @@ export const actions: Actions = {
   update: async ({ request, fetch, params, locals }) => {
     const form = await request.formData();
     const priority = String(form.get('priority') ?? '');
+    const status = form.get('status');
+    const remaining = status === 'doing' ? String(form.get('remaining_hd') ?? '').trim() : '';
+    if (remaining && !/^(?:[1-9][0-9]{0,2}|1000)$/.test(remaining)) {
+      return fail(400, { message: t('plan.form.startRemaining') });
+    }
     const res = await sendJson(
       fetch,
       'PATCH',
       `/api/tickets/${encodeURIComponent(params.code)}`,
-      { status: form.get('status'), project: form.get('project'), priority: priority || null },
+      { status, project: form.get('project'), priority: priority || null,
+        ...(remaining && { remaining_hd: Number(remaining) }) },
       formActor(locals)
     );
     if (!res.ok) return fail(res.status, { message: await refused('PATCH ticket', res) });

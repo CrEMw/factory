@@ -35,7 +35,7 @@ against that row at startup.
 | `HUB_ADOPT_CHECKSUMS` | none | `hub migrate --adopt` | Expected journal of the migration chain, one `<version> <sha384 hex>` per line, see [migrations.md](migrations.md). |
 | `HUB_CALLERS_DIR` | unset | `hub` | Directory of caller secrets: one file per caller, the file name is the caller name, the content its secret. Reread every 30 seconds. The chart mounts it at `/var/run/secrets/hub-callers`. |
 | `HUB_CALLERS_REQUIRED` | `false` | `hub` | `true` or `1`: refuse to start without caller secrets. Without secrets and without this flag, `/api` is open to anyone who reaches the port (local runs only). The chart sets `true`. |
-| `HUB_SEED_DIR` | unset | `hub` | Directory with seed files (`people.toml`, `components.toml`, `scopes.toml`, `repositories.toml`, `tracker.toml`, `delivery.json`, `ticket-readiness.json`, `tickets/*.jsonl`, `links/*.jsonl`), see `examples/seed` and [Tracker sync](#tracker-sync). |
+| `HUB_SEED_DIR` | unset | `hub` | Directory with seed files (`people.toml`, `components.toml`, `scopes.toml`, `repositories.toml`, `tracker.toml`, `delivery.json`, `ticket-readiness.json`, `project-schedule.json`, `project-flow.json`, `tickets/*.jsonl`, `links/*.jsonl`), see `examples/seed` and [Tracker sync](#tracker-sync). |
 | `HUB_SEED_REQUIRED` | `false` | `hub` | `true` or `1`: fail the start when the seed directory is missing or empty. |
 | `HUB_DEFAULT_DOCS_REPO` | unset | `hub` | `owner/name` used by `GET /api/documents/<path>` without `?repo=`. Unset: such a request answers 400 `repo_required`. A bad shape fails the start. |
 
@@ -136,6 +136,49 @@ aggressive estimate in working half-days. Work already started needs a positive 
 after the latest start. An unfinished predecessor can be scheduled first and blocks starting the dependent item.
 The tracker mirrors Jira sprint membership as source data. The readiness result provides the Hub-side admission check
 without changing membership in Jira.
+
+#### Project capacity and flow
+
+`project-schedule.json` declares the resource calendar and pools for individual projects already listed in
+`ticket-readiness.json`. The normal planner still owns estimates, scope hierarchy, confirmed dependencies,
+baselines, and buffers. Set an optional local calendar `anchor` as the earliest planned start. Calendar intervals
+are half-open working half-days in the planner's existing calendar, whose epoch is 2024-01-01. The positive integer
+`capacity` counts simultaneous units; `people` optionally supplies unavailable intervals by assignee handle.
+
+```json
+[{"project":"apps","anchor":"2027-01-04","pools":{"qa":{"capacity":2,"unavailable":[]}},"people":{}}]
+```
+
+Read `PlanResource` in the generated graph. Connect a ticket to a pool in its own project with `requires_resource`
+and the positive integer `units` property. A confirmed demand consumes that many units for the duration of the
+scheduled work. Assign an individual through the existing `assigned_to` relation. Removing a pool makes its existing
+demands unavailable for scheduling. The graph retains its identity and recorded requirements. Use the existing plan
+query for task forecasts, resource order, and buffer consumption. `Ticket.planAnchor` and `Ticket.planFinish` expose the
+scope's configured anchor and latest computed finish. Resource waits are separate from feeding and project buffers.
+
+When setting a configured project's task to `doing`, pass `remainingHd` to `updateTicket` to record the duration in
+the same transaction. Use `setEstimate` to revise a running task's duration. A scope uses explicit working time and
+applicable resources for admission. Story points and WSJF still support backlog ordering and sprint planning.
+
+`project-flow.json` declares named value streams for projects with a readiness policy. Each stream has one entry and
+one delivery stage, and can declare a blocked stage. A stage can count committed work towards WIP and set a reporting
+limit. Source status changes, confirmed blockers and changes to `flow_blocked_reason` provide transition history.
+
+```json
+[{"project":"apps","stream":"delivery","stages":[
+  {"stage":"queue","statuses":["open"]},
+  {"stage":"active","statuses":["doing"],"entry":true,"counts_wip":true,"wip_limit":2},
+  {"stage":"blocked","blocked":true,"counts_wip":true},
+  {"stage":"delivered","statuses":["done"],"delivery":true}
+]}]
+```
+
+Use the existing ticket edit to record `work_category` as `business_project`, `internal_it_project`,
+`operational_change`, or `unplanned`. `Ticket.flowStages` exposes the current stage and timestamped history.
+`Project.flowStreams` exposes WIP, configured limits, delivery counts, and lead time from entry to delivery. The
+project stream and Jira sprint memberships remain independently readable. Each supplied file replaces its configured
+project declarations. Omit a file to keep existing declarations, or supply `[]` to clear them. Circle mode requires
+circle-aware native planning before these project declarations can be enabled there.
 
 #### Cross-session handoffs
 

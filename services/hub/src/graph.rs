@@ -275,6 +275,10 @@ pub fn db_error(e: sqlx::Error, what: &'static str) -> AppError {
             Some("GRHUM") => simple(StatusCode::FORBIDDEN, "confirm_requires_human"),
             Some("GRHCL") => simple(StatusCode::FORBIDDEN, "close_requires_human"),
             Some("GRJIR") => simple(StatusCode::FORBIDDEN, "jira_sprint_source_owned"),
+            Some("PLRES") => simple(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_project_resource_requirement",
+            ),
             Some("GRDEL") => simple(StatusCode::FORBIDDEN, "delivery_seed_required"),
             Some("GRRET") => simple(StatusCode::CONFLICT, "retired"),
             Some("GRSHP") => simple(StatusCode::UNPROCESSABLE_ENTITY, "unknown_shape"),

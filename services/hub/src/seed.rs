@@ -24,6 +24,8 @@ use crate::{meetings, migrations, people, tx};
 
 const MEETING_KNOWLEDGE_GRANTS: &str = "meeting-knowledge-grants.json";
 const TICKET_READINESS: &str = "ticket-readiness.json";
+const PROJECT_SCHEDULE: &str = "project-schedule.json";
+const PROJECT_FLOW: &str = "project-flow.json";
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(deny_unknown_fields)]
@@ -44,6 +46,8 @@ pub struct Seeds {
     pub tracker: Option<String>,
     pub delivery: Option<String>,
     pub ticket_readiness: Option<String>,
+    pub project_schedule: Option<String>,
+    pub project_flow: Option<String>,
     meeting_knowledge_grants: Option<Vec<MeetingKnowledgeGrant>>,
     /// `tickets/*.jsonl`: file name and text, in ascending name order.
     pub tickets: Vec<(String, String)>,
@@ -99,6 +103,8 @@ impl Seeds {
             tracker: file("tracker.toml")?,
             delivery: file("delivery.json")?,
             ticket_readiness: file(TICKET_READINESS)?,
+            project_schedule: file(PROJECT_SCHEDULE)?,
+            project_flow: file(PROJECT_FLOW)?,
             meeting_knowledge_grants: file(MEETING_KNOWLEDGE_GRANTS)?
                 .as_deref()
                 .map(parse_meeting_knowledge_grants)
@@ -121,6 +127,8 @@ impl Seeds {
             ("tracker.toml", &self.tracker),
             ("delivery.json", &self.delivery),
             (TICKET_READINESS, &self.ticket_readiness),
+            (PROJECT_SCHEDULE, &self.project_schedule),
+            (PROJECT_FLOW, &self.project_flow),
         ]
         .into_iter()
         .filter(|(_, t)| t.is_some())
@@ -167,6 +175,27 @@ pub(crate) async fn sync_scoped_ticket_readiness(db: &PgPool) -> anyhow::Result<
     };
     let text = optional(&PathBuf::from(dir).join(TICKET_READINESS))?;
     sync_ticket_readiness(db, text.as_deref()).await
+}
+
+pub(crate) async fn sync_project_flow(db: &PgPool, text: Option<&str>) -> anyhow::Result<()> {
+    let Some(text) = text else { return Ok(()) };
+    anyhow::ensure!(
+        migrations::uses_baseline(),
+        "project flow requires the baseline"
+    );
+    let streams: serde_json::Value =
+        serde_json::from_str(text).context("parse project-flow.json")?;
+    let mut transaction = db.begin().await.context("begin project flow seed")?;
+    tx::set_actor(&mut transaction, &tx::Actor::seed("project-flow")).await?;
+    sqlx::query("select plan.replace_flow_streams($1)")
+        .bind(Json(streams))
+        .execute(&mut *transaction)
+        .await
+        .context("replace project flow declarations")?;
+    transaction
+        .commit()
+        .await
+        .context("commit project flow declarations")
 }
 
 pub(crate) async fn sync_ticket_readiness(db: &PgPool, text: Option<&str>) -> anyhow::Result<()> {

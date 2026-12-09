@@ -28,7 +28,7 @@ use network::flag;
 use schedule::{Layout, Slot};
 
 /// Algorithm version: part of `input_hash`, changes with any change of the computed result.
-pub const CCPM_ALGO_VERSION: u32 = 2;
+pub const CCPM_ALGO_VERSION: u32 = 3;
 
 pub fn plan(
     input: &PlanInput,
@@ -43,11 +43,10 @@ pub fn plan(
     }
 
     // Forward SSGS and resource sequences.
-    let mut free: BTreeMap<String, HalfDay> = BTreeMap::new();
-    let (fwd, multi) =
-        schedule::forward(&net.nodes, &net.preds, today, &mut free, &BTreeMap::new());
-    let res = schedule::resource_order(&net.nodes, &fwd);
-    let mut res_prev: BTreeMap<Seq, Seq> = BTreeMap::new();
+    let resources = input.resources.as_ref();
+    let forward = schedule::forward(&net.nodes, &net.preds, today, resources);
+    let fwd = &forward.slots;
+    let mut res_prev: BTreeMap<Seq, BTreeSet<Seq>> = BTreeMap::new();
     let mut gsucc: BTreeMap<Seq, BTreeSet<Seq>> = BTreeMap::new();
     let mut gpred: BTreeMap<Seq, BTreeSet<Seq>> = BTreeMap::new();
     for &s in net.nodes.keys() {
@@ -61,18 +60,16 @@ pub fn plan(
         );
         gpred.insert(s, net.preds[&s].clone());
     }
-    for seqs in res.values() {
-        for w in seqs.windows(2) {
-            res_prev.insert(w[1], w[0]);
-            gsucc.get_mut(&w[0]).expect("gsucc").insert(w[1]);
-            gpred.get_mut(&w[1]).expect("gpred").insert(w[0]);
-        }
+    for (prev, next) in forward.resource_edges() {
+        res_prev.entry(next).or_default().insert(prev);
+        gsucc.get_mut(&prev).expect("gsucc").insert(next);
+        gpred.get_mut(&next).expect("gpred").insert(prev);
     }
     let mut order: Vec<Seq> = net.nodes.keys().copied().collect();
     order.sort_by_key(|s| (fwd[s].start, *s));
 
     // Critical chain: fresh from the forward schedule; with a baseline, its members come from the baseline.
-    let fresh = chain::extract(&fwd, &net.preds, &res_prev);
+    let fresh = chain::extract(fwd, &net.preds, &res_prev);
     let mut flags = Flags::new();
     let links = match baseline {
         None => fresh.clone(),
@@ -93,7 +90,14 @@ pub fn plan(
             if dropped || fresh_set != seqs.iter().copied().collect() {
                 flag(&mut flags, "chain_drift");
             }
-            chain::links_for(&seqs, &net.preds, |s| net.nodes[&s].assignee.clone())
+            chain::links_for(&seqs, &net.preds, |prev, next| {
+                if resources.is_some() {
+                    res_prev.get(&next).is_some_and(|p| p.contains(&prev))
+                } else {
+                    net.nodes[&next].assignee.is_some()
+                        && net.nodes[&next].assignee == net.nodes[&prev].assignee
+                }
+            })
         }
     };
     let chain_set: BTreeSet<Seq> = links.iter().map(|l| l.seq).collect();
@@ -106,7 +110,7 @@ pub fn plan(
         .unwrap_or(today);
 
     // Subnets and buffer sizes.
-    let member = buffers::membership(&order, &chain_set, &gsucc, &fwd);
+    let member = buffers::membership(&order, &chain_set, &gsucc, fwd);
     let mut groups: BTreeMap<Entry, Vec<Seq>> = BTreeMap::new();
     for &x in &order {
         if let Some(&e) = member.get(&x) {
@@ -146,7 +150,7 @@ pub fn plan(
     let layout = Layout {
         nodes: &net.nodes,
         order: &order,
-        fwd: &fwd,
+        fwd,
         pred: &gpred,
         succ: &gsucc,
         chain: &chain_set,
@@ -154,6 +158,7 @@ pub fn plan(
         member: &member,
         fb_size: &fb_size,
         pb,
+        resources,
     };
     let placed = schedule::place(&layout, shift0);
     if !placed.converged {
@@ -208,7 +213,7 @@ pub fn plan(
                 .iter()
                 .filter_map(|p| proj.get(p))
                 .fold(st, |m, &e| m.max(e));
-            proj.insert(x, st + n.a);
+            proj.insert(x, schedule::earliest(x, n, resources, st) + n.a);
         }
     }
 
@@ -281,8 +286,11 @@ pub fn plan(
         } else {
             slots.get(&seq).copied()
         };
-        if multi.contains(&seq) {
+        if forward.multi.contains(&seq) {
             flag(&mut fl, "multitasking");
+        }
+        if forward.resource_wait.contains(&seq) {
+            flag(&mut fl, "resource_wait");
         }
         if gaps.contains(&seq) {
             flag(&mut fl, "chain_gap");
@@ -350,6 +358,7 @@ pub fn plan(
         buffers: bufs,
         ignored_edges: ignored,
         resource_warnings: Vec::new(),
+        resource_order: resources.map_or_else(Vec::new, |_| forward.resource_order()),
     };
     if let Some(b) = baseline {
         fever::apply(&mut out, b, &by_seq, &proj, cfg);

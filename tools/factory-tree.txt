@@ -260,11 +260,14 @@ services/hub/baseline/1021_plan_ticket_events.sql
 services/hub/baseline/1022_handoffs.sql
 services/hub/baseline/1023_jira_sprints.sql
 services/hub/baseline/1024_ticket_readiness.sql
+services/hub/baseline/1025_project_capacity.sql
+services/hub/baseline/1026_project_flow.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/pg-schema.sql
 services/hub/src/adopt.rs
 services/hub/src/callers.rs
+services/hub/src/capacity.rs
 services/hub/src/ccpm/buffers.rs
 services/hub/src/ccpm/chain.rs
 services/hub/src/ccpm/fever.rs
@@ -365,6 +368,7 @@ tools/test-people.mjs
 tools/test-pg-schema.sh
 tools/test-plan-seed.mjs
 tools/test-plan.mjs
+tools/test-project-flow.mjs
 tools/test-repository-documents.mjs
 tools/test-seed-repos.mjs
 tools/test-ticket-status.mjs

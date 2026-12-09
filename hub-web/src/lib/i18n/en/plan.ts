@@ -19,6 +19,8 @@ export default {
   'plan.flag.placement_unconverged': 'placement did not converge',
   'plan.flag.readiness_missing': 'missing required planning inputs',
   'plan.flag.blocked_by_readiness': 'a predecessor is missing required planning inputs',
+  'plan.flag.resource_wait': 'scheduled later because a resource is unavailable',
+  'plan.flag.resource_invalid': 'resource requirement exceeds the available capacity',
   'plan.flag.scope_change': 'added after the baseline',
   'plan.flag.started_while_blocked': 'started while a blocker was open',
   'plan.flag.umbrella': 'umbrella',
@@ -52,6 +54,7 @@ export default {
   'plan.form.aggressive': 'Aggressive estimate: half-days from 1 to 1000.',
   'plan.form.safe': 'Safe estimate: half-days from 1 to 2000, not less than the aggressive one.',
   'plan.form.remaining': 'Remaining: half-days from 0 to 1000.',
+  'plan.form.startRemaining': 'Enter 1 to 1000 working half-days of remaining work.',
   'plan.form.startNotBefore': 'Not before: a date between 2000 and 2100.',
   'plan.form.wsjf': 'Value, urgency and risk: each a Fibonacci number 1, 2, 3, 5, 8, 13 or 21.',
   // Gantt (lib/plan/gantt.ts, Gantt.svelte).

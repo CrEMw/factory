@@ -75,6 +75,7 @@ pub fn next_task(
                 || unavailable.contains(&t.seq)
                 || t.flags.contains("readiness_missing")
                 || t.flags.contains("blocked_by_readiness")
+                || t.flags.contains("resource_invalid")
             {
                 continue;
             }

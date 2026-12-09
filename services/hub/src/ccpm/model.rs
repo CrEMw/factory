@@ -121,6 +121,46 @@ pub struct BlockEdge {
     pub dst: Seq,
 }
 
+/// A half-open interval of unavailable working time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceWindow {
+    pub start: HalfDay,
+    pub end: HalfDay,
+}
+
+pub const MAX_RESOURCE_CAPACITY: u32 = 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourcePool {
+    pub capacity: u32,
+    #[serde(default)]
+    pub unavailable: Vec<ResourceWindow>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceConstraints {
+    #[serde(default)]
+    pub anchor: Option<HalfDay>,
+    #[serde(default)]
+    pub pools: BTreeMap<String, ResourcePool>,
+    #[serde(default)]
+    pub demands: BTreeMap<Seq, BTreeMap<String, u32>>,
+    #[serde(default)]
+    pub people: BTreeMap<String, Vec<ResourceWindow>>,
+}
+
+impl ResourceConstraints {
+    pub fn valid_demand(&self, seq: Seq) -> bool {
+        self.demands.get(&seq).is_none_or(|demands| {
+            demands.iter().all(|(key, &units)| {
+                self.pools.get(key).is_some_and(|pool| {
+                    units > 0 && units <= pool.capacity && pool.capacity <= MAX_RESOURCE_CAPACITY
+                })
+            })
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanInput {
     /// Scope root (umbrella).
@@ -133,6 +173,8 @@ pub struct PlanInput {
     /// Leaves with an enabled policy and unmet planning inputs. Keep their edges for readiness.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub unadmitted: BTreeSet<Seq>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<ResourceConstraints>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,7 +288,7 @@ pub struct TaskPlan {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChainLink {
     pub seq: Seq,
-    /// Linked to the previous link by a resource (the same assignee), not by a dependency.
+    /// Linked to the previous link by a resource, not by a dependency.
     pub resource_link: bool,
 }
 
@@ -290,6 +332,22 @@ pub struct ResourceWarning {
     pub reason: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResourceKind {
+    Person,
+    Pool,
+}
+
+/// Ordered reservations for one interchangeable unit of a resource.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceLane {
+    pub kind: ResourceKind,
+    pub key: String,
+    pub unit: usize,
+    pub tasks: Vec<Seq>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Plan {
     pub algo_version: u32,
@@ -310,6 +368,8 @@ pub struct Plan {
     pub buffers: Vec<BufferPlan>,
     pub ignored_edges: Vec<IgnoredEdge>,
     pub resource_warnings: Vec<ResourceWarning>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resource_order: Vec<ResourceLane>,
 }
 
 impl Plan {

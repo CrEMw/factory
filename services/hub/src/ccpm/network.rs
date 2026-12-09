@@ -149,6 +149,7 @@ pub fn build(input: &PlanInput, today: HalfDay, cfg: &PlanConfig) -> Net {
     let is_leaf =
         |s: Seq| tasks.contains_key(&s) && !children.contains_key(&s) && !dup.contains(&s);
     let active = |s: Seq| is_leaf(s) && !tasks[&s].status.finished();
+    let mut unadmitted = input.unadmitted.clone();
 
     for (&seq, t) in &tasks {
         let mut info = Info::default();
@@ -160,6 +161,14 @@ pub fn build(input: &PlanInput, today: HalfDay, cfg: &PlanConfig) -> Net {
             net.umbrellas.insert(seq, leaves(seq));
         } else if input.unadmitted.contains(&seq) {
             flag(&mut info.flags, "readiness_missing");
+        } else if active(seq)
+            && input
+                .resources
+                .as_ref()
+                .is_some_and(|r| !r.valid_demand(seq))
+        {
+            flag(&mut info.flags, "resource_invalid");
+            unadmitted.insert(seq);
         } else {
             let (a, s, fl) = durations(t, cfg);
             info.a = Some(a);
@@ -263,7 +272,7 @@ pub fn build(input: &PlanInput, today: HalfDay, cfg: &PlanConfig) -> Net {
 
     // Keep an unadmitted predecessor in the real dependency topology. Its unfinished
     // successors need its date before they can be given a date of their own.
-    let mut withheld = input.unadmitted.clone();
+    let mut withheld = unadmitted.clone();
     if !withheld.is_empty() {
         let mut successors = BTreeMap::<Seq, Vec<Seq>>::new();
         for (&seq, predecessors) in &blockers {
@@ -281,7 +290,7 @@ pub fn build(input: &PlanInput, today: HalfDay, cfg: &PlanConfig) -> Net {
                 }
             }
         }
-        for seq in withheld.difference(&input.unadmitted) {
+        for seq in withheld.difference(&unadmitted) {
             let info = net.info.get_mut(seq).expect("info");
             info.a = None;
             info.a_full = None;
@@ -400,6 +409,13 @@ pub fn build(input: &PlanInput, today: HalfDay, cfg: &PlanConfig) -> Net {
             today
         } else {
             today
+                .max(
+                    input
+                        .resources
+                        .as_ref()
+                        .and_then(|r| r.anchor)
+                        .unwrap_or(today),
+                )
                 .max(snb.unwrap_or(today))
                 .max(release.get(&seq).copied().unwrap_or(today))
         };
@@ -411,7 +427,13 @@ pub fn build(input: &PlanInput, today: HalfDay, cfg: &PlanConfig) -> Net {
             priority: t.priority,
             release: rel,
         };
-        if t.assignee.is_none() {
+        if t.assignee.is_none()
+            && input
+                .resources
+                .as_ref()
+                .and_then(|r| r.demands.get(&seq))
+                .is_none_or(BTreeMap::is_empty)
+        {
             flag(
                 &mut net.info.get_mut(&seq).expect("info").flags,
                 "unassigned",

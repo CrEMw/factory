@@ -92,12 +92,15 @@
     </div>
 
     <aside>
-      <form class="card" method="POST" action="?/update" use:enhance={() => ({ update }) => update({ reset: false })}>
+      <form class="card ticket-update" method="POST" action="?/update" use:enhance={() => ({ update }) => update({ reset: false })}>
         <label
           >{t('tickets.field.status')} <select name="status" value={ticket.status}>
-            <option>open</option><option>doing</option><option>done</option><option>cancelled</option>
+            <option>open</option><option value="doing">doing</option><option>done</option><option>cancelled</option>
           </select></label
         >
+        <label class="starting-duration" title={t('tickets.estimate.remainingHint')}>
+          {t('tickets.estimate.remaining')} <input name="remaining_hd" type="number" min="1" max="1000" step="1" inputmode="numeric" />
+        </label>
         <label
           >{t('tickets.field.priority')} <select name="priority" value={ticket.priority ?? ''}>
             <option value="">—</option><option>p0</option><option>p1</option><option>p2</option><option>p3</option>
@@ -437,6 +440,9 @@
   .actions form {
     display: inline;
     padding: 0;
+  }
+  .ticket-update:not(:has(select[name='status'] option[value='doing']:checked)) .starting-duration {
+    display: none;
   }
   form.link {
     display: flex;
