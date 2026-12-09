@@ -1,0 +1,55 @@
+name: publish-main
+on:
+  workflow_run:
+    workflows: [ci]
+    branches: [main]
+    types: [completed]
+permissions: {}
+concurrency:
+  group: publish-main
+  cancel-in-progress: false
+jobs:
+  dispatch:
+    if: >-
+      github.repository == 'CrEMw/factory' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - name: Dispatch the signed release workflow on the qualified commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_SHA: ${{ github.event.workflow_run.head_sha }}
+          CI_RUN: ${{ github.event.workflow_run.run_number }}
+        run: |
+          [[ "$CI_SHA" =~ ^[0-9a-f]{40}$ && "$CI_RUN" =~ ^[1-9][0-9]*$ ]]
+          current="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)"
+          if [[ "$current" != "$CI_SHA" ]]; then
+            echo 'A newer commit is already on main.'
+            exit 0
+          fi
+          tag="main-$CI_RUN-$CI_SHA"
+          if target="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.sha 2>/dev/null)"; then
+            [[ "$target" == "$CI_SHA" ]]
+          fi
+          if ! gh release view "$tag" -R "$GITHUB_REPOSITORY" --json tagName >/dev/null 2>&1; then
+            gh release create "$tag" -R "$GITHUB_REPOSITORY" --target "$CI_SHA" \
+              --title "$tag" --notes '' --prerelease --latest=false
+          fi
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.sha)" == "$CI_SHA" ]]
+          receipt="$(gh release view "$tag" -R "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,targetCommitish)"
+          jq -e --arg sha "$CI_SHA" '.isPrerelease and (.isDraft | not) and .targetCommitish == $sha' \
+            <<< "$receipt" >/dev/null
+          active="$(gh run list -R "$GITHUB_REPOSITORY" -w release.yml -b "$tag" -c "$CI_SHA" \
+            --json status,conclusion --jq 'any(.[]; .status != "completed" or .conclusion == "success")')"
+          if [[ "$active" != true ]]; then
+            # The GitHub token creates the tag without firing a push workflow.
+            gh workflow run release.yml -R "$GITHUB_REPOSITORY" --ref "$tag"
+          fi

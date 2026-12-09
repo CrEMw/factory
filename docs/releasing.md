@@ -11,6 +11,17 @@ Every pull request and every push to `main` run `.github/workflows/ci.yml`:
 - `leak`: gitleaks over the whole history with `.gitleaks.toml`, GitHub noreply addresses for authors and
   committers, no Cyrillic in the tree, a printable ASCII title and branch of the pull request.
 
+## Main builds
+
+After both checks pass on the current `main` commit, `publish-main.yml` creates a prerelease with git tag
+`main-<ci-run-number>-<full-sha>` and dispatches `release.yml` on that exact tag. The workflow rechecks the
+commit, its `main` ancestry and its successful `ci.yml` push run before publishing. The OCI version is
+`0.0.0-main.<ci-run-number>.sha<full-sha>`. The prerelease does not change GitHub's latest stable release.
+
+The digest receipt appears in the prerelease notes after the same image builds, signatures and attestations
+as a stable release, plus provenance for the chart. Before promoting a main build, verify the source commit,
+the successful `main` CI run and the signatures against the exact release workflow and git tag.
+
 ## Cutting a release
 
 A maintainer creates the tag through the GitHub API, never with a local `git tag`:

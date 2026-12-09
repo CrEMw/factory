@@ -1,4 +1,5 @@
 .github/workflows/ci.yml
+.github/workflows/publish-main.yml
 .github/workflows/release.yml
 .gitignore
 .gitleaks.toml
