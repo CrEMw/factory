@@ -110,6 +110,31 @@ meeting pages call those operations through the same authenticated GraphQL execu
 graph operations for new graph clients. Migrate each caller to a typed equivalent before removing its compatibility
 operation. Scheduled source adapters keep their signed ingestion contracts and write through the Hub domain modules.
 
+#### Cross-session handoffs
+
+Use the existing `createNode` mutation with the `handoff` label and a caller-stable `requestKey`. Supply the existing
+ticket code, source and destination session references, and the requesting message's reference, timestamp and text.
+Historical records may supply a verified `messageSha256` in place of text retained in its source.
+Include the source author when verified. The Hub separately records the signed-in submitting identity. An optional
+decision with its source reference links to the project, ticket and requesting message. The handoff and delivery
+outbox commit together. Submitting the same request returns the same handoff.
+
+Use `edges(node: ...)` to read the handoff's work, sessions, request and evidence. The ticket's scope and the submitting
+identity apply to the handoff, its related source records, and change events. The legacy ticket history excludes these
+private edges. The Hub requires a write reason from the MCP claim or the authenticated graph input.
+
+A dispatcher uses `updateNode` with the handoff ID, a distinct `eventKey` and the transition. A successful `claim` on
+a queued record grants one dispatch attempt. A replayed claim returns a conflict. Record the provider's receipt as
+`accepted`. Record `delivered` only with evidence from the destination, followed by `acknowledged` with a separate
+source reference. Record `completed` and `released` with evidence. Use `attach_evidence` to link source artifacts
+without advancing delivery. Verification and deployment evidence require the exact revision. An optional
+`observedAt` preserves the original event time when backfilling.
+
+After an uncertain send, check the destination for the handoff marker before changing state. A confirmed match can
+record delivery even when the provider's acceptance response was lost. Keep an unconfirmed attempt in `dispatching`.
+Returning it to the queue requires a human to record evidence that the earlier attempt did not send. Dispatch
+messages carry the handoff reference so the receiver can read authorized source material from the Hub.
+
 #### Circles in one home
 
 Provision circles while Hub is stopped, then start a build that supports circle access. The installation owner sets one home in
@@ -316,6 +341,10 @@ mode = "dry_run"
 cloud_id = "00000000-0000-4000-8000-000000000001"
 # The Forge app id: the audience of the invocation token.
 app_id = "ari:cloud:ecosystem::app/00000000-0000-4000-8000-0000000000aa"
+# Optional Jira Software sprint boards this installation is authorized to mirror.
+sprint_boards = []
+# Verified Hub login IDs with access to every board and issue covered by this mirror.
+sprint_readers = []
 
 # A hub project and its Jira project; a hub ticket of the project without legacy_id becomes an issue of issue_type.
 [[project]]
@@ -427,6 +456,51 @@ permissions:
 ```
 
 Changing scopes or `remotes` later needs the site admin to consent again; declare them all in the first version.
+
+#### Jira Software sprint mirror
+
+Set `sprint_boards` to the authorized Jira board IDs, for example `[11, 12]`, and `sprint_readers` to
+the Hub login IDs of their authorized readers. Before enabling the mirror, independently verify each
+reader's Jira access to all mirrored boards and issues, including Jira issue security. Remove readers
+when their Jira access changes. Hub applies this installation-owned allowlist to the site, configured
+boards and mapped projects. Removing the configuration revokes access to the retained history.
+The mirror reads Jira with the same Forge app system token. It needs `read:board-scope:jira-software`, `read:sprint:jira-software`,
+`read:issue-details:jira`, and `read:jql:jira`. To trigger reconciliation when a sprint changes, add a
+separate Forge trigger pointing to the existing `hub-events` endpoint without the issue project filter,
+and subscribe it to the sprint events:
+
+```yaml
+- key: hub-sprint-events
+  endpoint: hub-events
+  events:
+    - avi:jira-software:created:sprint
+    - avi:jira-software:started:sprint
+    - avi:jira-software:updated:sprint
+    - avi:jira-software:closed:sprint
+    - avi:jira-software:deleted:sprint
+```
+
+Mapped issue events and the scheduled tick also reconcile. The mirror only sends Jira GET requests, including
+in `dry_run` mode. Existing tracker push behavior follows the installation's tracker mode.
+
+Query the generated GraphQL graph for `jira_sprint` and `jira_board`. Each node belongs to a Jira site and
+keeps its Jira numeric ID as text. `visible_on_board` records each board that reports a sprint. `in_sprint`
+connects matched Hub tickets from mapped Jira projects and keeps each separately observed assignment.
+`first_observed_at` records when this installation first saw the assignment. `last_observed_at` records when
+a later complete read first found it absent. It is null while the source still reports the assignment.
+The initial import includes historical sprints and memberships still available through Jira. These observation
+timestamps describe observations by this installation. `participates_in_sprint` connects the mapped projects
+whose issues were observed.
+
+A meeting source can declare planning or review references in the occurrence's import metadata:
+
+```json
+{"key":"jira_sprints","value":[{"site":"00000000-0000-4000-8000-000000000001","id":21,"role":"planning"}]}
+```
+
+The graph projects `plans_sprint` or `reviews_sprint` for explicitly identified sprints when both nodes are
+visible to the reader. These relationships use exact source IDs, leaving ticket hierarchy separate.
+Sprint mirrors are available in installations with circles disabled.
 
 ### Telemetry
 

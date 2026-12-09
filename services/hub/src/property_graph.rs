@@ -17,6 +17,7 @@ use crate::{
     graph, meeting_knowledge,
     meetings::{self, graph as meeting_graph},
     plan, telemetry,
+    tracker::sprints,
     transcripts::graph as transcript_graph,
     tx::Actor,
 };
@@ -183,6 +184,14 @@ pub(crate) async fn get(
             query.push_str(&edges());
             query.push_str(meeting_graph::EDGES);
             query.push_str(transcript_graph::EDGES);
+            if filter.label.as_deref().is_none_or(sprints::edge_label)
+                && sqlx::query_scalar("select to_regclass('sync.jira_board_sprint') is not null")
+                    .fetch_one(&mut *tx)
+                    .await
+                    .context("check Jira sprint graph availability")?
+            {
+                query.push_str(sprints::EDGES);
+            }
             query.push_str(EDGE_PAGE);
             ("edge", filter.node)
         }

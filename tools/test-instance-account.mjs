@@ -15,6 +15,7 @@ const hasMeetingKnowledge = migrations.some((file) => file.endsWith('_meeting_kn
 const hasOntology = migrations.some((file) => file.endsWith('_graph_ontology.sql'));
 const hasGraphEvents = migrations.some((file) => file.endsWith('_graph_events.sql'));
 const hasOntologyValidation = migrations.some((file) => file.endsWith('_ontology_validation.sql'));
+const hasHandoffs = migrations.some((file) => file.endsWith('_handoffs.sql'));
 const root = new URL('../', import.meta.url);
 const read = (path) => readFile(new URL(path, root), 'utf8');
 const code = (c) => (e) => e.code === c;
@@ -98,10 +99,14 @@ await test('a fresh base with account demo writes demo rows in every table and p
     const [{ n: d }] = await sql(`SELECT count(*)::int AS n FROM ${table} WHERE account = 'demo'${live}`);
     assert.ok(d > 0, `${table}: demo ${d}`);
   }
+  const kinds = (account) => sql(`SELECT kind FROM graph.node_kind WHERE account = $1 ORDER BY kind`, [account]);
+  // Work types are registered on the installation, so they can inherit ticket scopes.
+  const workKinds = hasHandoffs ? ['handoff', 'work_decision', 'work_evidence', 'work_message', 'work_session'] : [];
+  const expected = [...(await kinds('template')).map(({ kind }) => kind), ...workKinds].sort();
+  assert.deepEqual((await kinds('demo')).map(({ kind }) => kind), expected);
   // A repeated seeding copies nothing a second time.
   await sql(`SELECT public.seed_instance('demo', 'UTC', 20, NULL, ARRAY['docs/superpowers'])`);
-  const kinds = (account) => sql(`SELECT kind FROM graph.node_kind WHERE account = $1 ORDER BY kind`, [account]);
-  assert.deepEqual(await kinds('demo'), await kinds('template'));
+  assert.deepEqual((await kinds('demo')).map(({ kind }) => kind), expected);
 
   if (hasOntologyValidation) {
     await sql(`INSERT INTO graph.node_kind(kind) VALUES ('custom_kind')`);

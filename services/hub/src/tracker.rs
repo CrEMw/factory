@@ -24,6 +24,8 @@
 //!
 //! shortcut: one worker per hub, no row lease (SKIP LOCKED); add one if the hub ever runs more than one replica.
 
+pub(crate) mod sprints;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -90,6 +92,12 @@ pub struct Config {
     /// Hub relation to the name of a Jira link type; other relations stay in the hub.
     #[serde(default)]
     links: BTreeMap<String, String>,
+    /// Opt-in Jira Software boards whose sprint data this install is authorized to read.
+    #[serde(default)]
+    sprint_boards: Vec<i64>,
+    /// Hub login IDs whose access to the mirrored Jira data has been verified by the installation owner.
+    #[serde(default)]
+    sprint_readers: Vec<String>,
     #[serde(skip)]
     api_base: String,
     #[serde(skip)]
@@ -148,6 +156,24 @@ impl Config {
         ensure!(
             c.status.len() == 4 && STATUSES.iter().all(|s| c.status.contains_key(*s)),
             "tracker.toml: [status] maps exactly open, doing, done and cancelled"
+        );
+        ensure!(
+            c.sprint_boards.len() <= 50
+                && c.sprint_boards.iter().all(|id| *id > 0)
+                && c.sprint_boards.iter().collect::<BTreeSet<_>>().len() == c.sprint_boards.len(),
+            "tracker.toml: sprint_boards must contain at most 50 distinct positive board IDs"
+        );
+        ensure!(
+            c.sprint_boards.is_empty() == c.sprint_readers.is_empty()
+                && c.sprint_readers.len() <= 500
+                && c.sprint_readers.iter().all(|id| {
+                    (1..=128).contains(&id.len())
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                })
+                && c.sprint_readers.iter().collect::<BTreeSet<_>>().len() == c.sprint_readers.len(),
+            "tracker.toml: sprint_boards requires 1–500 distinct verified sprint_readers (Hub login IDs)"
         );
         c.api_base = format!("https://api.atlassian.com/ex/jira/{}", c.cloud_id);
         c.jwks_url = JWKS_URL.to_owned();
@@ -249,6 +275,8 @@ pub struct Tracker {
     /// Issue keys to read, from events, the reconcile and pushes.
     inbox: Mutex<BTreeMap<String, Seen>>,
     reconcile: AtomicBool,
+    sprint_reconcile: AtomicBool,
+    sprint_retry_at: Mutex<Option<Instant>>,
     pause_until: Mutex<Option<Instant>>,
     jwks: Mutex<(Option<Instant>, Vec<Jwk>)>,
 }
@@ -260,10 +288,12 @@ pub async fn start(
     text: Option<&str>,
     account: &str,
 ) -> anyhow::Result<Option<Arc<Tracker>>> {
-    let Some(text) = text else {
+    let config = text.map(Config::parse).transpose()?;
+    sprints::sync_readers(db, config.as_ref()).await?;
+    let Some(config) = config else {
         return Ok(None);
     };
-    let t = Arc::new(Tracker::new(Config::parse(text)?, account)?);
+    let t = Arc::new(Tracker::new(config, account)?);
     let outbox: Option<String> = sqlx::query_scalar("select to_regclass('sync.dirty')::text")
         .fetch_one(db)
         .await
@@ -290,6 +320,8 @@ impl Tracker {
             token: Mutex::new(None),
             inbox: Mutex::new(BTreeMap::new()),
             reconcile: AtomicBool::new(true),
+            sprint_reconcile: AtomicBool::new(true),
+            sprint_retry_at: Mutex::new(None),
             pause_until: Mutex::new(None),
             jwks: Mutex::new((None, Vec::new())),
         })
@@ -397,6 +429,24 @@ impl Tracker {
                 break;
             }
             self.process(db, seq).await?;
+        }
+        let sprint_due = self
+            .sprint_retry_at
+            .lock()
+            .unwrap()
+            .is_none_or(|retry| Instant::now() >= retry);
+        if !self.cfg.sprint_boards.is_empty()
+            && !self.paused()
+            && sprint_due
+            && self.sprint_reconcile.swap(false, Ordering::Relaxed)
+            && let Err(error) = sprints::reconcile(self, db).await
+        {
+            *self.sprint_retry_at.lock().unwrap() = Some(Instant::now() + sprints::RETRY_INTERVAL);
+            self.sprint_reconcile.store(true, Ordering::Relaxed);
+            tracing::warn!(
+                error = format!("{error:#}"),
+                "Jira sprints reconcile failed"
+            );
         }
         Ok(())
     }
@@ -1246,6 +1296,10 @@ pub async fn events(
     if v["selfGenerated"] == true {
         return StatusCode::OK;
     }
+    if sprints::event(&v["eventType"]) {
+        t.sprint_reconcile.store(true, Ordering::Relaxed);
+        return StatusCode::OK;
+    }
     let Some(key) = v["issue"]["key"].as_str().filter(|k| valid_issue_key(k)) else {
         return StatusCode::BAD_REQUEST;
     };
@@ -1256,6 +1310,7 @@ pub async fn events(
     {
         return StatusCode::OK;
     }
+    t.sprint_reconcile.store(true, Ordering::Relaxed);
     let mut inbox = t.inbox.lock().unwrap();
     let seen = inbox.entry(key.to_owned()).or_default();
     seen.created |= v["eventType"] == "avi:jira:created:issue";
@@ -1272,6 +1327,7 @@ pub async fn tick(Extension(t): Extension<Option<Arc<Tracker>>>, headers: Header
         return s;
     }
     t.reconcile.store(true, Ordering::Relaxed);
+    t.sprint_reconcile.store(true, Ordering::Relaxed);
     StatusCode::OK
 }
 
@@ -1344,11 +1400,10 @@ duplicates = "Duplicate"
     }
 
     #[tokio::test]
-    async fn no_config_no_worker() {
+    async fn invalid_config_is_rejected_without_database() {
         let db = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://x@127.0.0.1:1/x")
             .unwrap();
-        assert!(start(&db, None, "acme").await.unwrap().is_none());
         assert!(start(&db, Some("kind = \"jira\""), "acme").await.is_err());
     }
 

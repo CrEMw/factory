@@ -257,6 +257,8 @@ services/hub/baseline/1018_circle_owner_ontology.sql
 services/hub/baseline/1019_meeting_knowledge.sql
 services/hub/baseline/1020_ticket_wsjf_property.sql
 services/hub/baseline/1021_plan_ticket_events.sql
+services/hub/baseline/1022_handoffs.sql
+services/hub/baseline/1023_jira_sprints.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/pg-schema.sql
@@ -293,6 +295,7 @@ services/hub/src/graph.rs
 services/hub/src/graph_events.rs
 services/hub/src/graph_records.rs
 services/hub/src/graph_view.rs
+services/hub/src/handoffs.rs
 services/hub/src/logins.rs
 services/hub/src/mailbox.rs
 services/hub/src/main.rs
@@ -314,6 +317,8 @@ services/hub/src/seed.rs
 services/hub/src/telemetry.rs
 services/hub/src/ticket_seed.rs
 services/hub/src/tracker.rs
+services/hub/src/tracker/sprints.rs
+services/hub/src/tracker/sprints/pg_tests.rs
 services/hub/src/transcripts.rs
 services/hub/src/transcripts/graph.rs
 services/hub/src/transcripts/import.rs
@@ -330,6 +335,7 @@ tools/delivery-worker.mjs
 tools/doc-sync-client.mjs
 tools/doc-sync-client.test.mjs
 tools/factory-tree.txt
+tools/handoff-dispatch.mjs
 tools/hub-migrations.mjs
 tools/meeting-enrich.mjs
 tools/meeting-sync.mjs
@@ -347,6 +353,7 @@ tools/test-document-url.mjs
 tools/test-graph-import.mjs
 tools/test-graph-pg.sh
 tools/test-graph.mjs
+tools/test-handoff-dispatch.mjs
 tools/test-instance-account.mjs
 tools/test-instance.mjs
 tools/test-meeting-enrich.mjs
