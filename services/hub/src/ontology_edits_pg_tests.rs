@@ -125,6 +125,42 @@ async fn ontology_edits_require_independent_grants_and_isolate_circle_fields() {
             json!({"properties":[{"nodeKind":"product_plan","key":"release","type":"boolean","required":true}]}),
             "GRCFL",
         ),
+        (1, json!({"nodeKinds":[{"label":"product__plan"}]}), "GRCFL"),
+        (
+            1,
+            json!({"nodeKinds":[{"label":"product_plan_node"}]}),
+            "GRCFL",
+        ),
+        (
+            1,
+            json!({"nodeKinds":[{"label":"plans_product_plan_to_project_edge"}]}),
+            "GRCFL",
+        ),
+        (
+            1,
+            json!({"edgeTypes":[{"label":"plans_","from":"product_plan","to":"project"}]}),
+            "GRCFL",
+        ),
+        (
+            1,
+            json!({"properties":[{"nodeKind":"product_plan","key":"Release","type":"integer"}]}),
+            "GRCFL",
+        ),
+        (
+            1,
+            json!({"properties":[{"nodeKind":"product_plan","key":"property_release","type":"integer"}]}),
+            "GRCFL",
+        ),
+        (
+            1,
+            json!({"properties":[{"nodeKind":"product_plan","key":"property_release2","type":"integer"}]}),
+            "GRCFL",
+        ),
+        (
+            1,
+            json!({"properties":[{"nodeKind":"product_plan","key":"Release[","type":"integer"}]}),
+            "22023",
+        ),
         (
             1,
             json!({"nodeKinds":[{"label":"rollback_type"}],"edgeTypes":[{"label":"bad_ref","from":"rollback_type","to":"missing"}]}),

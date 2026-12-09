@@ -130,8 +130,9 @@ their own types and shapes. Those fields apply within the declaring circle. Chil
 sibling do not inherit them. Creating a record of a new circle type still requires the separate circle write grant.
 Set `required: true` when adding a field and its new type or shape in the same declaration. Populated types need
 an owner-managed backfill. Definitions are additive. Repeating an exact declaration returns the
-current `revision` with `added: 0`. A conflicting definition or a stale revision with new changes rejects the whole
-declaration. Hub journals applied revisions with the authenticated actor and write claim.
+current `revision` with `added: 0`. A conflicting definition, a generated GraphQL name collision, or a stale revision
+with new changes rejects the whole declaration. Revisions track MCP declarations. Hub journals each applied revision
+with the authenticated actor and write claim.
 
 ### Scheduled meeting import
 

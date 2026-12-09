@@ -75,6 +75,54 @@ CREATE FUNCTION graph.valid_ontology_entry(d jsonb, fields text[], optional text
         ) ELSE false END
 $$;
 
+-- Match the public GraphQL name generator for identifiers admitted by the catalog.
+CREATE FUNCTION graph.ontology_pascal_name(raw text) RETURNS text
+    LANGUAGE sql IMMUTABLE SET search_path TO 'pg_catalog', 'pg_temp' AS $$
+    SELECT string_agg(upper(substr(part, 1, 1) COLLATE "C") || substr(part, 2), '' ORDER BY pos)
+    FROM unnest(string_to_array(raw, '_')) WITH ORDINALITY AS parts(part, pos)
+    WHERE part <> ''
+$$;
+
+CREATE FUNCTION graph.ontology_type_name_conflicts(p_account text, p_kind text, p_rel text, p_src text, p_dst text)
+    RETURNS boolean LANGUAGE sql STABLE SET search_path TO 'pg_catalog', 'pg_temp' AS $$
+    WITH names AS (
+        SELECT graph.ontology_pascal_name(n.kind) AS preferred, 'Node' AS suffix
+        FROM graph.node_kind n WHERE n.account = p_account AND n.kind IS DISTINCT FROM p_kind
+        UNION ALL
+        SELECT graph.ontology_pascal_name(s.rel) || graph.ontology_pascal_name(s.src_kind) || 'To' ||
+            graph.ontology_pascal_name(s.dst_kind) || 'Edge', 'Type'
+        FROM graph.rel_shape s WHERE s.account = p_account
+            AND (s.rel, s.src_kind, s.dst_kind) IS DISTINCT FROM (p_rel, p_src, p_dst)
+    ), requested AS (
+        SELECT CASE WHEN p_kind IS NOT NULL THEN graph.ontology_pascal_name(p_kind)
+            ELSE graph.ontology_pascal_name(p_rel) || graph.ontology_pascal_name(p_src) || 'To' ||
+                graph.ontology_pascal_name(p_dst) || 'Edge' END AS preferred,
+            CASE WHEN p_kind IS NOT NULL THEN 'Node' ELSE 'Type' END AS suffix
+    )
+    SELECT EXISTS (
+        SELECT FROM names n CROSS JOIN requested r
+        WHERE ARRAY[n.preferred, n.preferred || n.suffix] && ARRAY[r.preferred, r.preferred || r.suffix]
+    )
+$$;
+
+CREATE FUNCTION graph.ontology_field_name_conflicts(p_account text, p_kind text, p_rel text, p_src text, p_dst text, p_key text)
+    RETURNS boolean LANGUAGE sql STABLE SET search_path TO 'pg_catalog', 'pg_temp' AS $$
+    WITH names AS (
+        SELECT graph.ontology_pascal_name(d.key) AS preferred
+        FROM graph.property_definition d
+        WHERE (d.account, d.node_kind, d.rel, d.src_kind, d.dst_kind) IS NOT DISTINCT FROM
+            (p_account, p_kind, p_rel, p_src, p_dst) AND d.key <> p_key
+    ), requested AS (SELECT graph.ontology_pascal_name(p_key) AS preferred)
+    SELECT EXISTS (
+        SELECT FROM names n CROSS JOIN requested r
+        WHERE n.preferred = r.preferred
+            OR (starts_with(n.preferred, 'Property' || r.preferred)
+                AND substr(n.preferred, length('Property' || r.preferred) + 1) ~ '^[0-9]*$')
+            OR (starts_with(r.preferred, 'Property' || n.preferred)
+                AND substr(r.preferred, length('Property' || n.preferred) + 1) ~ '^[0-9]*$')
+    )
+$$;
+
 CREATE FUNCTION graph.apply_ontology(p_scope text, p_expected_revision integer, p_definitions jsonb) RETURNS jsonb
     LANGUAGE plpgsql SECURITY DEFINER SET search_path TO 'pg_catalog', 'pg_temp' AS $$
 DECLARE
@@ -112,6 +160,14 @@ BEGIN
         RAISE EXCEPTION 'invalid ontology declaration or revision' USING ERRCODE = '22023';
     END IF;
 
+    IF NOT EXISTS (
+        SELECT FROM jsonb_array_elements(graph.ontology_edit_scopes()) s(entry)
+        WHERE (s.entry ->> 'circle') IS NOT DISTINCT FROM p_scope
+    ) THEN
+        RAISE EXCEPTION 'ontology scope is not writable' USING ERRCODE = 'GRDEN';
+    END IF;
+    -- Names are shared between scopes. Recheck the grant with row locks after taking the name lock.
+    PERFORM pg_advisory_xact_lock(hashtextextended('graph.ontology.names', 0));
     IF p_scope IS NULL THEN
         -- Keep a global declaration from racing the initial setup of circles.
         LOCK TABLE graph.circle IN SHARE MODE;
@@ -161,6 +217,9 @@ BEGIN
         INSERT INTO graph.node_kind (account, kind, circle_labels, writer_circle)
         VALUES (v_account, v_kind, v_labels, p_scope) ON CONFLICT DO NOTHING;
         IF FOUND THEN
+            IF graph.ontology_type_name_conflicts(v_account, v_kind, NULL, NULL, NULL) THEN
+                RAISE EXCEPTION 'ontology definition conflicts with the catalog' USING ERRCODE = 'GRCFL';
+            END IF;
             IF p_scope IS NOT NULL THEN
                 -- Data still requires a human with a separate circle write grant.
                 INSERT INTO graph.node_write_policy (account, kind) VALUES (v_account, v_kind);
@@ -202,6 +261,9 @@ BEGIN
         INSERT INTO graph.rel_shape (account, rel, src_kind, dst_kind, circle_labels, writer_circle)
         VALUES (v_account, v_rel, v_src, v_dst, v_labels, p_scope) ON CONFLICT DO NOTHING;
         IF FOUND THEN
+            IF graph.ontology_type_name_conflicts(v_account, NULL, v_rel, v_src, v_dst) THEN
+                RAISE EXCEPTION 'ontology definition conflicts with the catalog' USING ERRCODE = 'GRCFL';
+            END IF;
             v_new_shapes := array_append(v_new_shapes, concat_ws('/', v_rel, v_src, v_dst));
             v_added := v_added + 1;
         ELSIF NOT EXISTS (
@@ -221,6 +283,7 @@ BEGIN
         v_key := v_entry ->> 'key';
         IF NOT (graph.valid_ontology_entry(v_entry, ARRAY['nodeKind','key','type'], ARRAY['required'])
             OR graph.valid_ontology_entry(v_entry, ARRAY['edgeType','from','to','key','type'], ARRAY['required']))
+            OR v_key !~ '^[A-Za-z][A-Za-z0-9_]{0,99}$'
             OR (v_entry ? 'required' AND jsonb_typeof(v_entry -> 'required') <> 'boolean')
         THEN
             RAISE EXCEPTION 'invalid ontology property definition' USING ERRCODE = '22023';
@@ -261,6 +324,9 @@ BEGIN
             INSERT INTO graph.property_definition
                 (account, node_kind, rel, src_kind, dst_kind, key, descriptor, circle_labels, writer_circle, delegated)
             VALUES (v_account, v_kind, v_rel, v_src, v_dst, v_key, v_descriptor, v_labels, p_scope, p_scope IS NOT NULL);
+            IF graph.ontology_field_name_conflicts(v_account, v_kind, v_rel, v_src, v_dst, v_key) THEN
+                RAISE EXCEPTION 'ontology definition conflicts with the catalog' USING ERRCODE = 'GRCFL';
+            END IF;
             v_added := v_added + 1;
         END IF;
     END LOOP;
@@ -288,6 +354,8 @@ END;
 $$;
 
 REVOKE ALL ON FUNCTION graph.valid_ontology_entry(jsonb, text[], text[]), graph.ontology_edit_scopes(),
+    graph.ontology_pascal_name(text), graph.ontology_type_name_conflicts(text, text, text, text, text),
+    graph.ontology_field_name_conflicts(text, text, text, text, text, text),
     graph.apply_ontology(text, integer, jsonb) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION graph.ontology_edit_scopes(), graph.apply_ontology(text, integer, jsonb) TO hub;
 

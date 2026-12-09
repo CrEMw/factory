@@ -43,9 +43,16 @@ test('only query, mutate and subscribe register and operate with the MCP user', 
   const fetchMock = mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
     seen.push({ url, ...init });
     if (url.endsWith('/api/ontology')) {
-      if (init.method === 'POST') return Response.json({ revision: 3, added: 1 });
+      if (init.method === 'POST') {
+        const { definitions } = JSON.parse(init.body ?? '');
+        if (definitions.properties?.[0]?.key === 'Title') {
+          return new Response('ontology revision or definition conflict', { status: 409 });
+        }
+        return Response.json({ revision: 3, added: 1 });
+      }
       const editor = init.headers['x-hub-actor'] === 'user:editor';
-      return Response.json({ node_kinds: [], edge_types: [], scoped: editor,
+      const node_kinds = editor ? [{ label: 'one_plan', name: 'Plan', properties: { title: { type: 'string' } } }] : [];
+      return Response.json({ node_kinds, edge_types: [], scoped: editor,
         edit_scopes: editor ? [{ circle: 'team-one', namespace: 'one', revision: 2 }] : []
       });
     }
@@ -131,6 +138,20 @@ test('only query, mutate and subscribe register and operate with the MCP user', 
     assert.equal(sentEdit.headers['x-hub-actor'], 'user:editor');
     assert.deepEqual(JSON.parse(sentEdit.headers['x-hub-actor-meta']), { client: 'test-client', claim: provenance });
     assert.deepEqual(JSON.parse(sentEdit.body ?? ''), { scope: 'team-one', expected_revision: 2, definitions });
+
+    const inspection = { query: '{ ontology { nodeKinds { label graphqlType fields { key field } } } }' };
+    const before = await tool('query', inspection, 'editor');
+    assert.deepEqual(JSON.parse(before.result.content[0].text), { data: { ontology: { nodeKinds: [{
+      label: 'one_plan', graphqlType: 'OnePlan', fields: [{ key: 'title', field: 'title' }]
+    }] } } });
+    const conflict = await tool('mutate', { ...edit, variables: { defs: {
+      properties: [{ nodeKind: 'one_plan', key: 'Title', type: 'integer' }]
+    } } }, 'editor');
+    const failure = JSON.parse(conflict.result.content[0].text);
+    assert.equal(failure.errors[0].extensions.httpStatus, 409);
+    assert.equal(failure.errors[0].extensions.hub, 'ontology revision or definition conflict');
+    const after = await tool('query', inspection, 'editor');
+    assert.deepEqual(JSON.parse(after.result.content[0].text), JSON.parse(before.result.content[0].text));
   } finally {
     fetchMock.mock.restore();
     warn.mock.restore();
