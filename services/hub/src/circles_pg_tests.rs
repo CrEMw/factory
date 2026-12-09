@@ -228,6 +228,27 @@ async fn another_circle_does_not_change_the_visible_graph() {
     assert!(schema.to_string().contains("shared_record"));
     assert_eq!(revoked["node_kinds"], json!([]));
 
+    let mut transaction = owner.begin().await.unwrap();
+    sqlx::raw_sql(
+        "select set_config('hub.actor', 'fixture', true), set_config('hub.actor_kind', 'seed', true);
+         insert into public.tickets (code, project, summary) values ('sc01', 'demo', 'Scoped ticket');
+         insert into plan.ticket_estimate (ticket_seq, effort_sp)
+           select seq, 3 from public.tickets where code = 'sc01';
+         insert into plan.ticket_wsjf (ticket_seq, business_value, time_criticality, risk_opportunity)
+           select seq, 5, 3, 2 from public.tickets where code = 'sc01';",
+    )
+    .execute(&mut *transaction)
+    .await
+    .unwrap();
+    transaction.commit().await.unwrap();
+    let tickets = read(&hub, "bob", "/api/property-graph?label=ticket").await;
+    assert_eq!(tickets["total"], 1);
+    assert_eq!(tickets["items"][0]["properties"]["wsjf"], 333);
+    assert_eq!(
+        request(&hub, "alice", "GET", "/api/property-graph", Value::Null).await,
+        outside
+    );
+
     drop(hub);
     db.close().await;
     owner.close().await;

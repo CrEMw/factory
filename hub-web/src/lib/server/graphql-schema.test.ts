@@ -106,6 +106,49 @@ test('the installed graph appears in GraphQL introspection and ontology metadata
   });
 });
 
+test('native read-model fields are generated from ontology descriptors', async () => {
+  const catalog: Ontology = {
+    ...ontology,
+    node_kinds: ontology.node_kinds.map(entry => entry.label !== 'ticket' ? entry : {
+      ...entry,
+      properties: { ...entry.properties, wsjf: { type: 'integer', storage: 'native',
+        description: 'WSJF in hundredths.' } }
+    })
+  };
+  const context = fixture();
+  const request = context.request;
+  context.request = async (method, path, body) => {
+    const data = await request(method, path, body) as { items: { label: string; properties: object }[] };
+    return { ...data, items: data.items.map(item => item.label !== 'ticket' ? item :
+      { ...item, properties: { ...item.properties, wsjf: 333 } }) };
+  };
+  const schema = createGraphqlSchema(catalog);
+  const result = await graphql({ schema, contextValue: context, source: `{
+    direct: node(id: "1") { ... on Ticket { wsjf } }
+    list: nodes(label: "ticket", limit: 2, offset: 1) { items { ... on Ticket { wsjf } } }
+    edges(label: "discussed_in", node: "1") { items { ... on DiscussedInTicketToMeetingEdge { source { wsjf } } } }
+    ontology { nodeKinds { label fields { key readOnly } } }
+    ticket: __type(name: "Ticket") { fields { name description type { kind name } } }
+  }` });
+  assert.equal(result.errors, undefined);
+  const { direct, list, edges, ontology: metadata, ticket } = JSON.parse(JSON.stringify(result.data)) as {
+    direct: { wsjf: number };
+    list: { items: object[] };
+    edges: { items: object[] };
+    ontology: { nodeKinds: { label: string; fields: object[] }[] };
+    ticket: { fields: { name: string }[] };
+  };
+  assert.equal(direct.wsjf, 333);
+  assert.deepEqual(list, { items: [{ wsjf: 333 }] });
+  assert.deepEqual(edges, { items: [{ source: { wsjf: 333 } }] });
+  assert.deepEqual(metadata.nodeKinds.find(k => k.label === 'ticket')?.fields,
+    [{ key: 'summary', readOnly: false }, { key: 'wsjf', readOnly: true }]);
+  assert.deepEqual(ticket.fields.find(f => f.name === 'wsjf'),
+    { name: 'wsjf', description: 'WSJF in hundredths.', type: { kind: 'SCALAR', name: 'Int' } });
+  assert.ok(schema.getMutationType()?.getFields().setWsjf);
+  assert.equal(schema.getMutationType()?.getFields().setWsjfScore, undefined);
+});
+
 test('compact graph IDs keep decimal and fixed-width Base32 aliases unambiguous', () => {
   for (const [decimal, compact, fixed] of [
     ['10', 'A', 'AAAAAAAAAAAAU'],

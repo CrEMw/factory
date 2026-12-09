@@ -34,7 +34,7 @@ type Entity = NodeKind & { id: string; from?: string; to?: string; from_label?: 
 type Page = { items: Entity[]; total: number };
 type Filters = { label?: string; offset?: number; limit?: number; id?: string; node?: string };
 type Fields = GraphQLFieldConfigMap<Entity, GraphqlContext>;
-type DeclaredProperty = { key: string; field: string; type: string; required: boolean };
+type DeclaredProperty = { key: string; field: string; type: string; required: boolean; readOnly: boolean };
 type KindMetadata = { graphqlType: string; fields: DeclaredProperty[] };
 
 export const GraphJson = new GraphQLScalarType({
@@ -97,10 +97,11 @@ function propertyFields(definition: NodeKind, base: Fields, scoped: boolean) {
     const required = descriptor.required === true;
     configs[field] = {
       type: required && !scoped ? new GraphQLNonNull(scalar) : scalar,
+      description: typeof descriptor.description === 'string' ? descriptor.description : undefined,
       deprecationReason: typeof descriptor.deprecationReason === 'string' ? descriptor.deprecationReason : undefined,
       resolve: (entity) => entity.properties && Object.hasOwn(entity.properties, key) ? entity.properties[key] : null
     };
-    metadata.push({ key, field, type: descriptor.type, required });
+    metadata.push({ key, field, type: descriptor.type, required, readOnly: descriptor.storage === 'native' });
   }
   return { configs, metadata };
 }
@@ -145,7 +146,9 @@ const DeclaredField = new GraphQLObjectType({ name: 'PropertyDefinition', fields
   key: { type: new GraphQLNonNull(GraphQLString) },
   field: { type: new GraphQLNonNull(GraphQLString) },
   type: { type: new GraphQLNonNull(GraphQLString) },
-  required: { type: new GraphQLNonNull(GraphQLBoolean) }
+  required: { type: new GraphQLNonNull(GraphQLBoolean) },
+  readOnly: { type: new GraphQLNonNull(GraphQLBoolean),
+    description: 'The value is supplied by a Hub module and cannot be set in the generic properties object.' }
 } });
 const typeFields = {
   name: { type: new GraphQLNonNull(GraphQLString) },

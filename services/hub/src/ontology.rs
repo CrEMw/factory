@@ -193,6 +193,9 @@ mod pg_tests {
         let ticket = kinds.iter().find(|row| row["label"] == "ticket").unwrap();
         assert_eq!(ticket["name"], "Ticket");
         assert_eq!(ticket["properties"]["summary"]["type"], "string");
+        assert_eq!(ticket["properties"]["wsjf"]["type"], "integer");
+        assert_eq!(ticket["properties"]["wsjf"]["storage"], "native");
+        assert_eq!(ticket["properties"]["wsjf"]["required"], false);
         assert!(!catalog.to_string().contains("foreign_catalog_only"));
 
         let edges = catalog["edge_types"].as_array().unwrap();

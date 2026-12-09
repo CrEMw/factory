@@ -88,6 +88,12 @@ To enable generic writes for a custom node label, the installation owner adds it
 merges supplied property keys and keeps values that were omitted. Built-in labels retain their domain operations.
 Use the optional `properties` object on `createTicket` and `updateTicket` for additional ticket properties.
 
+Hub modules supply native fields in the graph read model. The ontology declares their types and marks them
+`readOnly` for generic property writes. GraphQL uses the same generator for native and custom fields.
+The planning module supplies `Ticket.wsjf` as a nullable `Int` in hundredths. It uses the current scoring
+inputs and effort estimate and returns null until both exist. Read it with `node`, `nodes`, or a typed edge endpoint.
+`setWsjf` and `setEstimate` edit the planning inputs.
+
 #### Circles in one home
 
 Provision circles while Hub is stopped, then start a build that supports circle access. The installation owner sets one home in

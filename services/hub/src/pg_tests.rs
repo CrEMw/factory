@@ -1538,6 +1538,101 @@ async fn plan_of_a_small_scope_through_the_router() {
             .iter()
             .any(|s| s["root"] == json!(r) && s["wsjf_root"] == json!(333))
     );
+
+    if migrations::Source::from_env().unwrap() != migrations::Source::Baseline {
+        return;
+    }
+
+    let signed = crate::app(
+        db.clone(),
+        callers::Callers::from_set(
+            callers::CallerSet::new([("hub-web", "wsjf-fixture-secret-synthetic-material")])
+                .unwrap(),
+        ),
+    );
+    let graph_ticket = |code: &str| {
+        let db = db.clone();
+        let signed = signed.clone();
+        let code = code.to_owned();
+        async move {
+            let id: String = sqlx::query_scalar(
+                "select g.node_id::text from graph.ticket g join tickets t on t.seq = g.ticket_seq \
+                 where g.account = public.instance_account() and t.code = $1",
+            )
+            .bind(&code)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+            let response = signed
+                .oneshot(
+                    Request::get(format!(
+                        "/api/property-graph?kind=node&label=ticket&id={id}"
+                    ))
+                    .header(callers::CALLER_HEADER, "hub-web")
+                    .header(
+                        "authorization",
+                        "Bearer wsjf-fixture-secret-synthetic-material",
+                    )
+                    .header(tx::ACTOR_KIND_HEADER, "human")
+                    .header(tx::ACTOR_HEADER, "user:wsjf_fixture")
+                    .body(Body::empty())
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let page: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(page["total"], 1);
+            assert_eq!(page["items"][0]["properties"]["code"], code);
+            page["items"][0]["properties"].clone()
+        }
+    };
+
+    assert_eq!(graph_ticket(&a).await["wsjf"], w["wsjf"]);
+    assert!(
+        graph_ticket(&b).await["wsjf"].is_null(),
+        "estimate without WSJF inputs"
+    );
+    let without_estimate = ok(
+        &app,
+        "PUT",
+        &format!("/api/tickets/{x}/wsjf"),
+        "agent",
+        json!({"business_value": 5, "time_criticality": 3, "risk_opportunity": 2}),
+    )
+    .await;
+    assert_eq!(without_estimate["cost_of_delay"], 10);
+    assert!(
+        graph_ticket(&x).await["wsjf"].is_null(),
+        "WSJF inputs without an estimate"
+    );
+
+    ok(
+        &app,
+        "PUT",
+        &format!("/api/tickets/{a}/estimate"),
+        "agent",
+        json!({"effort_sp": 5}),
+    )
+    .await;
+    assert_eq!(graph_ticket(&a).await["wsjf"], 200);
+
+    let (status, error) = call(
+        &app,
+        "PATCH",
+        &format!("/api/tickets/{a}"),
+        "agent",
+        json!({"summary":"pg attempted WSJF overwrite", "properties":{"wsjf":999}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{error}");
+    assert_eq!(error["error"], "ontology_validation");
+    let properties = graph_ticket(&a).await;
+    assert_eq!(properties["summary"], "pg plan a");
+    assert_eq!(properties["wsjf"], 200);
 }
 
 /// Two transactions touch scopes A and B in different orders: marks accumulate until commit and

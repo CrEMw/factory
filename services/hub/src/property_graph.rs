@@ -12,7 +12,7 @@ use sqlx::PgPool;
 use tracing::Instrument;
 
 use crate::{
-    AppError, bad, callers::Caller, graph, meetings, telemetry,
+    AppError, bad, callers::Caller, graph, meetings, plan, telemetry,
     transcripts::graph as transcript_graph, tx::Actor,
 };
 
@@ -90,6 +90,7 @@ select (select count(*) from filtered), coalesce(jsonb_agg(jsonb_build_object(
         else '{}'::jsonb end) || (case
         when t.seq is not null then jsonb_build_object('code', t.code, 'summary', t.summary, 'legacy_id', t.legacy_id,
             'project', t.project, 'status', t.status, 'priority', t.priority, 'tags', t.tags)
+            || coalesce(planning.fields, '{}'::jsonb)
         when o.node_id is not null then jsonb_build_object(
             'series', o.series, 'occurrence', o.occurrence, 'starts_at', o.starts_at, 'ends_at', o.ends_at)
         when s.node_id is not null then jsonb_build_object('series', s.series)
@@ -98,7 +99,8 @@ select (select count(*) from filtered), coalesce(jsonb_agg(jsonb_build_object(
         else '{}'::jsonb end))
 ) order by case when graph.scoped() then n.public_id end, n.id), '[]'::jsonb)
 from page n
-left join graph.ticket gt on gt.node_id = n.id left join public.tickets t on t.seq = gt.ticket_seq
+left join graph.ticket gt on (gt.account, gt.node_id) = (n.account, n.id)
+left join public.tickets t on t.seq = gt.ticket_seq
 left join graph.meeting_series s on s.node_id = n.id
 left join graph.meeting_occurrence o on o.node_id = n.id
 left join graph.component c on c.node_id = n.id
@@ -182,6 +184,7 @@ pub(crate) async fn get(
         Kind::Node if filter.node.is_none() => {
             query.push_str(NODES);
             query.push_str(transcript_graph::NODE_JOIN);
+            query.push_str(&plan::ticket_graph_join());
             ("node", filter.id)
         }
         Kind::Edge if filter.id.is_none() => {
