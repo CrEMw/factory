@@ -1156,12 +1156,20 @@ async fn project_readiness_gates_execution_without_hiding_intake() {
 
     let db = db().await;
     let app = app(db.clone(), callers::Callers::default());
-    let admin = owner().await;
-    sqlx::query("insert into plan.readiness_policy (project) values ('readiness-fixture')")
-        .execute(&admin)
+    let policy = r#"[{"project":"readiness-fixture"}]"#;
+    crate::seed::sync_ticket_readiness(&db, Some(policy))
         .await
         .unwrap();
-    admin.close().await;
+    let error = crate::seed::sync_ticket_readiness(&db, Some(r#"[{"circle":"review"}]"#))
+        .await
+        .unwrap_err();
+    let failure = error
+        .downcast_ref::<sqlx::Error>()
+        .unwrap()
+        .as_database_error()
+        .unwrap();
+    assert_eq!(failure.code().as_deref(), Some("22023"));
+    assert!(failure.message().contains("expected a project scope"));
     new_person(&app, "readiness-fixture-user").await;
     let code = new_ticket(
         &app,
@@ -1465,6 +1473,27 @@ async fn project_readiness_gates_execution_without_hiding_intake() {
         json!({"status":"doing"}),
     )
     .await;
+    conflict(
+        call(
+            &app,
+            "PATCH",
+            &default_path,
+            "agent",
+            json!({"project":"readiness-fixture"}),
+        )
+        .await,
+        &[
+            "intent",
+            "definition_of_done",
+            "dependencies_declared",
+            "cost_of_delay",
+            "story_points",
+        ],
+    );
+    assert_eq!(
+        ok(&app, "GET", &default_path, "agent", Value::Null).await["project"],
+        "readiness-default"
+    );
     assert_eq!(
         ok(
             &app,
@@ -1476,6 +1505,82 @@ async fn project_readiness_gates_execution_without_hiding_intake() {
         .await["status"],
         "done"
     );
+    let reclassified = ok(
+        &app,
+        "PATCH",
+        &source_path,
+        "agent",
+        json!({"project":"readiness-default"}),
+    )
+    .await;
+    assert_eq!(reclassified["status"], "doing");
+    assert_eq!(reclassified["project"], "readiness-default");
+    conflict(
+        call(
+            &app,
+            "PATCH",
+            &source_path,
+            "agent",
+            json!({"project":"readiness-fixture"}),
+        )
+        .await,
+        &[
+            "intent",
+            "definition_of_done",
+            "dependencies_declared",
+            "cost_of_delay",
+            "story_points",
+        ],
+    );
+
+    ok(
+        &app,
+        "POST",
+        "/api/scopes",
+        "agent",
+        json!({"root":default}),
+    )
+    .await;
+    let marked = || async {
+        sqlx::query_scalar::<_, i64>(
+            "select d.marked from plan.dirty d join tickets t on t.seq=d.root_seq \
+             where d.account=public.instance_account() and t.code=$1",
+        )
+        .bind(&default)
+        .fetch_one(&db)
+        .await
+        .unwrap()
+    };
+    let initial_mark = marked().await;
+    crate::seed::sync_ticket_readiness(&db, Some(policy))
+        .await
+        .unwrap();
+    assert_eq!(marked().await, initial_mark);
+    crate::seed::sync_ticket_readiness(
+        &db,
+        Some(r#"[{"project":"readiness-fixture"},{"project":"readiness-other"}]"#),
+    )
+    .await
+    .unwrap();
+    assert_eq!(marked().await, initial_mark + 1);
+    ok(
+        &app,
+        "PATCH",
+        &default_path,
+        "agent",
+        json!({"properties":{"intent":"Record the verified outcome"}}),
+    )
+    .await;
+    assert_eq!(marked().await, initial_mark + 2);
+    ok(
+        &app,
+        "PATCH",
+        &default_path,
+        "agent",
+        json!({"project":"readiness-other-archive"}),
+    )
+    .await;
+    assert_eq!(marked().await, initial_mark + 3);
 }
 
 /// Plan task codes by flag.

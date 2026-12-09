@@ -112,10 +112,11 @@ operation. Scheduled source adapters keep their signed ingestion contracts and w
 
 #### Ticket readiness
 
-The installation can enable the readiness contract for its owning projects or circles using the baseline migration
-and `ticket-readiness.json` in `HUB_SEED_DIR`. For example, `[{"project":"apps"},{"circle":"review"}]` enables it for
-the `apps` project and the `review` circle. The file replaces the configured scopes for the installation. Use `[]`
-to clear them. If the file is absent, any existing scopes remain in effect.
+The installation can enable ticket readiness by project using the baseline migration and `ticket-readiness.json`
+in `HUB_SEED_DIR`. For example, `[{"project":"apps"}]` enables it for the `apps` project. The file replaces the
+configured project list. Use `[]` to clear it. If the file is absent, any existing policies remain in effect.
+Native tickets use the home circle in scoped mode. Per-circle policies require native ticket ownership and planning
+operations that support circles.
 
 Ticket properties capture `intent` as outcome text or a governing reference, and `definition_of_done` as a list of
 verifiable criteria. Record reviewed dependencies with `dependencies_declared: true` and confirmed `blocks` edges
@@ -125,6 +126,7 @@ Read `Ticket.readiness` in the generated graph alongside `Ticket.wsjf`. It repor
 starting, closing, and Critical Chain admission. Incomplete intake stays visible in the graph and backlog.
 
 `readyTickets`, `nextTask`, and the transition to `doing` check governed work against current inputs and predecessors.
+Moving work already in progress or done into a governed project checks the requirements for that status.
 Trusted Jira imports preserve the source status. The read checks still apply before Hub recommends imported work.
 Closing a governed item requires a `definition_of_done_evidence` object keyed by the exact criteria, with a source
 reference for each. Use an `https://`, `http://`, `hub://`, or `ci://` reference to the verification record.

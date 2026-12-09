@@ -2,10 +2,8 @@
 CREATE TABLE plan.readiness_policy (
     account text NOT NULL DEFAULT public.instance_account()
         CHECK (account ~ '^[a-z][a-z0-9-]{0,39}$'),
-    project text CHECK (project ~ '^[a-z0-9][a-z0-9-]{0,39}$'),
-    circle text REFERENCES graph.circle(id),
-    CHECK (num_nonnulls(project, circle) = 1),
-    UNIQUE NULLS NOT DISTINCT (account, project, circle)
+    project text NOT NULL CHECK (project ~ '^[a-z0-9][a-z0-9-]{0,39}$'),
+    PRIMARY KEY (account, project)
 );
 REVOKE ALL ON plan.readiness_policy FROM PUBLIC, hub;
 
@@ -14,6 +12,7 @@ CREATE FUNCTION plan.replace_readiness_policies(p_policies jsonb) RETURNS void
     SET search_path TO 'pg_catalog', 'pg_temp' AS $$
 DECLARE
     v_account text := public.instance_account();
+    v_removed boolean;
 BEGIN
     IF current_setting('hub.actor', true) IS DISTINCT FROM 'ticket-readiness'
        OR current_setting('hub.actor_kind', true) IS DISTINCT FROM 'seed' THEN
@@ -25,37 +24,38 @@ BEGIN
     IF jsonb_array_length(p_policies) > 500 OR EXISTS (
         SELECT FROM jsonb_array_elements(p_policies) p(value)
         WHERE NOT coalesce(CASE jsonb_typeof(value) WHEN 'object' THEN
-            (value = jsonb_build_object('project', value->'project')
-                AND jsonb_typeof(value->'project') = 'string'
-                AND value->>'project' ~ '^[a-z0-9][a-z0-9-]{0,39}$')
-            OR (value = jsonb_build_object('circle', value->'circle')
-                AND jsonb_typeof(value->'circle') = 'string'
-                AND EXISTS (SELECT FROM graph.circle c WHERE c.id = value->>'circle'))
+            value = jsonb_build_object('project', value->'project')
+            AND jsonb_typeof(value->'project') = 'string'
+            AND value->>'project' ~ '^[a-z0-9][a-z0-9-]{0,39}$'
             ELSE false END, false)
     ) OR EXISTS (
         SELECT FROM jsonb_array_elements(p_policies) p(value)
         GROUP BY value HAVING count(*) > 1
     ) THEN
-        RAISE EXCEPTION 'invalid or duplicate ticket readiness policy' USING ERRCODE = '22023';
+        RAISE EXCEPTION 'invalid or duplicate ticket readiness policy; expected a project scope' USING ERRCODE = '22023';
     END IF;
 
     PERFORM pg_advisory_xact_lock(193700, 174);
     DELETE FROM plan.readiness_policy p
     WHERE p.account = v_account AND NOT EXISTS (
-        SELECT FROM jsonb_to_recordset(p_policies) new(project text, circle text)
-        WHERE (p.project, p.circle) IS NOT DISTINCT FROM (new.project, new.circle)
+        SELECT FROM jsonb_to_recordset(p_policies) new(project text)
+        WHERE p.project = new.project
     );
-    INSERT INTO plan.readiness_policy (account, project, circle)
-    SELECT v_account, p.project, p.circle
-    FROM jsonb_to_recordset(p_policies) p(project text, circle text)
+    v_removed := FOUND;
+    INSERT INTO plan.readiness_policy (account, project)
+    SELECT v_account, p.project
+    FROM jsonb_to_recordset(p_policies) p(project text)
     ON CONFLICT DO NOTHING;
+    IF v_removed OR FOUND THEN
+        PERFORM plan.mark_all_now(v_account);
+    END IF;
 END
 $$;
 REVOKE ALL ON FUNCTION plan.replace_readiness_policies(jsonb) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION plan.replace_readiness_policies(jsonb) TO hub;
 
 CREATE FUNCTION plan.evaluate_ticket_readiness(
-    p_account text, p_ticket_seq bigint, p_check_visibility boolean
+    p_account text, p_ticket_seq bigint, p_check_visibility boolean, p_include_prior_projects boolean
 ) RETURNS jsonb
     LANGUAGE plpgsql STABLE SECURITY DEFINER
     SET search_path TO 'pg_catalog', 'pg_temp' AS $$
@@ -80,8 +80,7 @@ BEGIN
         SELECT n.id, t.status, t.created_at, n.properties, EXISTS (
             SELECT FROM plan.readiness_policy p WHERE p.account = p_account AND (
                 p.project = t.project
-                OR (graph.scoped() AND p.circle = graph.scope_writer(n.writer_circle))
-                OR (NOT p_check_visibility AND EXISTS (
+                OR (p_include_prior_projects AND EXISTS (
                     -- The journal stamps every project move in this transaction with the same timestamp.
                     SELECT FROM public.ticket_change c
                     WHERE (c.account, c.ticket_seq) = (p_account, p_ticket_seq)
@@ -171,12 +170,12 @@ BEGIN
         'start_missing', v_start, 'done_missing', v_done, 'ccpm_missing', v_ccpm);
 END
 $$;
-REVOKE ALL ON FUNCTION plan.evaluate_ticket_readiness(text, bigint, boolean) FROM PUBLIC, hub;
+REVOKE ALL ON FUNCTION plan.evaluate_ticket_readiness(text, bigint, boolean, boolean) FROM PUBLIC, hub;
 
 CREATE FUNCTION plan.ticket_readiness(p_account text, p_ticket_seq bigint) RETURNS jsonb
     LANGUAGE sql STABLE SECURITY DEFINER
     SET search_path TO 'pg_catalog', 'pg_temp' AS $$
-    SELECT plan.evaluate_ticket_readiness(p_account, p_ticket_seq, true)
+    SELECT plan.evaluate_ticket_readiness(p_account, p_ticket_seq, true, false)
 $$;
 REVOKE ALL ON FUNCTION plan.ticket_readiness(text, bigint) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION plan.ticket_readiness(text, bigint) TO hub;
@@ -187,16 +186,36 @@ CREATE FUNCTION plan.check_ticket_readiness() RETURNS trigger
 DECLARE
     v_actor text := current_setting('hub.actor', true);
     v_kind text := current_setting('hub.actor_kind', true);
+    v_account text := public.instance_account();
+    v_before jsonb;
+    v_status_changed boolean := TG_OP = 'INSERT';
     v_missing jsonb;
 BEGIN
     IF (v_kind, v_actor) IN (('seed', 'seed:tickets'), ('service:jira', 'jira'))
        OR NEW.status NOT IN ('doing', 'done')
-       OR (TG_OP = 'UPDATE' AND NEW.status IS NOT DISTINCT FROM OLD.status)
-       OR NOT EXISTS (SELECT FROM public.tickets t WHERE t.seq = NEW.seq AND t.status = NEW.status)
+       OR (TG_OP = 'UPDATE' AND (OLD.status, OLD.project) IS NOT DISTINCT FROM (NEW.status, NEW.project))
+       OR NOT EXISTS (
+            SELECT FROM public.tickets t WHERE (t.seq, t.status, t.project) = (NEW.seq, NEW.status, NEW.project)
+       )
     THEN
         RETURN NULL;
     END IF;
-    v_missing := plan.evaluate_ticket_readiness(public.instance_account(), NEW.seq, false)
+    IF TG_OP = 'UPDATE' THEN
+        -- A deferred check uses the final changes after any intermediate reclassification.
+        SELECT jsonb_object_agg(changes.field, changes.old) INTO v_before FROM (
+            SELECT DISTINCT ON (c.field) c.field, c.old
+            FROM public.ticket_change c
+            WHERE (c.account, c.ticket_seq) = (v_account, NEW.seq) AND c.at = now()
+              AND c.field IN ('project', 'status')
+            ORDER BY c.field, c.id
+        ) changes;
+        v_status_changed := coalesce(v_before->>'status' <> NEW.status, false);
+        IF NOT v_status_changed AND NOT coalesce(v_before->>'project' <> NEW.project, false) THEN
+            RETURN NULL;
+        END IF;
+    END IF;
+    -- Entering a governed project also checks the existing lifecycle. Moving out alone keeps source state.
+    v_missing := plan.evaluate_ticket_readiness(v_account, NEW.seq, false, v_status_changed)
         -> CASE NEW.status WHEN 'doing' THEN 'start_missing' ELSE 'done_missing' END;
     IF jsonb_array_length(v_missing) > 0 THEN
         RAISE EXCEPTION 'ticket does not meet readiness requirements'
@@ -209,9 +228,48 @@ REVOKE ALL ON FUNCTION plan.check_ticket_readiness() FROM PUBLIC, hub;
 
 -- Properties and assignments can be written after the ticket row in the same API transaction.
 CREATE CONSTRAINT TRIGGER ticket_readiness
-    AFTER INSERT OR UPDATE OF status ON public.tickets
+    AFTER INSERT OR UPDATE OF status, project ON public.tickets
     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
     EXECUTE FUNCTION plan.check_ticket_readiness();
+
+-- Project ownership and planning-input edits invalidate cached scope plans.
+DROP TRIGGER plan_dirty ON public.tickets;
+CREATE TRIGGER plan_dirty AFTER UPDATE ON public.tickets FOR EACH ROW
+    WHEN ((OLD.project, OLD.status, OLD.priority, OLD.tags, OLD.code)
+        IS DISTINCT FROM (NEW.project, NEW.status, NEW.priority, NEW.tags, NEW.code))
+    EXECUTE FUNCTION plan.ticket_dirty();
+
+DROP TRIGGER plan_flush ON public.tickets;
+CREATE CONSTRAINT TRIGGER plan_flush AFTER UPDATE ON public.tickets
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+    WHEN ((OLD.project, OLD.status, OLD.priority, OLD.tags, OLD.code)
+        IS DISTINCT FROM (NEW.project, NEW.status, NEW.priority, NEW.tags, NEW.code))
+    EXECUTE FUNCTION plan.flush_dirty();
+
+CREATE FUNCTION plan.ticket_readiness_dirty() RETURNS trigger
+    LANGUAGE plpgsql SET search_path TO 'pg_catalog', 'pg_temp' AS $$
+BEGIN
+    IF (OLD.properties->'intent', OLD.properties->'definition_of_done', OLD.properties->'dependencies_declared')
+        IS DISTINCT FROM
+        (NEW.properties->'intent', NEW.properties->'definition_of_done', NEW.properties->'dependencies_declared')
+    THEN
+        PERFORM plan.mark(NEW.account, plan.roots_of(NEW.account, ARRAY(
+            SELECT g.ticket_seq FROM graph.ticket g WHERE (g.account, g.node_id) = (NEW.account, NEW.id)
+        )));
+    END IF;
+    RETURN NULL;
+END
+$$;
+REVOKE ALL ON FUNCTION plan.ticket_readiness_dirty() FROM PUBLIC;
+
+CREATE TRIGGER plan_readiness_dirty AFTER UPDATE OF properties ON graph.node FOR EACH ROW
+    WHEN (NEW.kind = 'ticket' AND OLD.properties IS DISTINCT FROM NEW.properties)
+    EXECUTE FUNCTION plan.ticket_readiness_dirty();
+
+CREATE CONSTRAINT TRIGGER plan_readiness_flush AFTER UPDATE OF properties ON graph.node
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+    WHEN (NEW.kind = 'ticket' AND OLD.properties IS DISTINCT FROM NEW.properties)
+    EXECUTE FUNCTION plan.flush_dirty();
 
 -- Reserve generated GraphQL names without overwriting existing installation properties.
 UPDATE graph.property_validation_epoch SET version = version + 1 WHERE singleton;
