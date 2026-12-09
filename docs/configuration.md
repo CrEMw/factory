@@ -55,6 +55,8 @@ For `subscribe`, get `changeCursor` with `query` and pass that cursor to `subscr
 kind nodeId } }`. Keep the cursor of the last event applied and use it to resume. The MCP call waits up to 20 seconds
 for one event. An SSE request can keep receiving events. Events carry visible graph identities so clients can refetch
 current data. Hidden objects and their edges stay out of the stream.
+The Hub checks current access for each event before handing it to the transport. A committed access change takes effect
+at the next check. A frame already handed to the transport may still arrive at the client.
 Events are delivered in publication order. A committed change can be delivered while an earlier transaction is still open.
 Upgraded servers accept cursors from the previous release and preserve their history cutoff. While replicas are upgrading,
 a request routed to an older replica may reject a new cursor. Reuse the last cursor after the rollout completes.

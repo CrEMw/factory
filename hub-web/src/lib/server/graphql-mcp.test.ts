@@ -41,7 +41,7 @@ test('only query, mutate and subscribe register and operate with the MCP user', 
     seen.push({ url, headers: init.headers, body: init.body });
     if (url.endsWith('/api/ontology')) return Response.json({ node_kinds: [], edge_types: [] });
     if (url.endsWith('/api/tickets')) return Response.json({ code: 'example-1' });
-    assert.match(url, /\/api\/graph-events\?limit=50&after=1$/);
+    assert.match(url, /\/api\/graph-events\?limit=1&after=1$/);
     return Response.json({ cursor: '2', items: [{ cursor: '2', kind: 'updated', nodeId: '4' }] });
   });
   const request = async (method: string, params = {}, sub?: string) => {

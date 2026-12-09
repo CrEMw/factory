@@ -6,6 +6,14 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.10.2] - 2026-12-09
+
+### Fixed
+
+- Check graph subscription access for each event so an old page cannot continue emitting after access is revoked.
+- Restrict the Hub database role's access to event, cursor key, circle and ontology administration tables.
+- Restore built-in graph reference rows when adopting an older database, including interrupted adoptions.
+
 ## [0.10.1] - 2026-12-08
 
 ### Fixed

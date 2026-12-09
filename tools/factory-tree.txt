@@ -243,6 +243,7 @@ services/hub/baseline/1009_ontology_validation.sql
 services/hub/baseline/1010_graph_circles.sql
 services/hub/baseline/1011_graph_scope_projection.sql
 services/hub/baseline/1012_graph_event_delivery.sql
+services/hub/baseline/1013_graph_runtime_privileges.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/pg-schema.sql

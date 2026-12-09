@@ -52,18 +52,23 @@ Only with `HUB_MIGRATIONS=baseline`; otherwise `hub migrate --adopt` answers wit
 In one transaction, under the advisory lock that sqlx `Migrator::run` takes (`Migrate::lock` on the same
 connection; sqlx 0.8 derives the key from `current_database()` with CRC-32, so a parallel `hub migrate` waits):
 
-1. Version 1000 is in the journal: nothing to do, exit 0.
+1. If version 1000 is already in the journal, resume the normal migration run or repair an interrupted legacy adoption
+   as described below.
 2. The journal versions below 1000 must be exactly the versions of `HUB_ADOPT_CHECKSUMS`, each with
    `success = true` and the listed checksum. An extra version, a missing one, `success = false`, a different
    checksum or any version above 1000 is a refusal.
 3. The schema catalog of the database (`services/hub/pg-schema.sql`) must equal `services/hub/baseline/catalog.txt` byte
    for byte: function bodies and attributes, views, comments, tables, columns, defaults, constraints, indexes,
    triggers, grants, default privileges, sequences, types, extensions.
-4. Then `INSERT INTO public._sqlx_migrations VALUES (1000, 'baseline', true, <sha384 of 1000_baseline.sql>, 0)` and
-   commit.
+4. Ensure the built-in `template` graph reference rows needed by later migrations exist. Insert missing rows and refuse
+   conflicting built-in relationship definitions. Then record version `1000` and commit.
 
-On a refusal nothing is written: the report of differences goes to stderr (`journal: ...` lines and the catalog
-diff, `-` expected, `+` this database, at most 200 lines) and `hub` exits with 1.
+If migration `1004` failed in an earlier adoption and is still pending, rerun `hub migrate --adopt` with the reviewed
+checksums. The migrator verifies the original chain and applied baseline prefix before repairing the reference rows and
+continuing.
+
+If the adoption checks reject the database, their transaction writes nothing. The report of journal or catalog
+differences goes to stderr (`-` expected, `+` this database, at most 200 catalog lines) and `hub` exits with 1.
 
 ### HUB_ADOPT_CHECKSUMS
 

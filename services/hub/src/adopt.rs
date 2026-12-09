@@ -4,12 +4,14 @@
 //!
 //! One transaction under the advisory lock that sqlx `Migrator::run` takes (`Migrate::lock` of the same connection: the id is
 //! derived from the database name, so a parallel `hub migrate` waits for adopt and the other way round):
-//! - version 1000 is in the journal: nothing to do;
+//! - if a legacy database already has 1000 but has not reached 1004, validate its applied prefix and restore the
+//!   baseline graph templates before the pending migrations run;
+//! - any other database with version 1000 is already adopted;
 //! - else the journal versions below 1000 must be exactly the list of HUB_ADOPT_CHECKSUMS, every one applied successfully and
 //!   with the listed checksum, and no version above 1000 may exist;
 //! - the schema catalog (services/hub/pg-schema.sql) must equal the catalog of the baseline (services/hub/baseline/catalog.txt, written
 //!   by `sh tools/test-pg-schema.sh --write-catalog`) byte for byte;
-//! - then the journal row (1000, 'baseline', true, <sqlx checksum of the baseline>, 0) is inserted in the same transaction.
+//! - then restore the baseline graph templates and record 1000 in the same transaction.
 //!
 //! Any difference refuses adopt: the transaction rolls back, the report of differences goes to stderr and `hub` exits with 1.
 //!
@@ -28,6 +30,7 @@ use crate::migrations::baseline;
 
 /// The version of the baseline in the sqlx journal.
 pub const BASELINE_VERSION: i64 = 1000;
+const DELIVERY_GRAPH_VERSION: i64 = 1004;
 
 /// The catalog query shared with tools/test-pg-schema.sh and the clone rehearsal.
 const CATALOG_SQL: &str = include_str!("../pg-schema.sql");
@@ -47,7 +50,7 @@ pub type Journal = BTreeMap<i64, Vec<u8>>;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// Version 1000 was already in the journal; nothing changed.
+    /// Version 1000 was already in the journal.
     AlreadyAdopted,
     /// The baseline row was inserted.
     Adopted,
@@ -162,7 +165,40 @@ async fn adopt_locked(conn: &mut PgConnection, journal: &Journal) -> anyhow::Res
     .fetch_all(&mut *tx)
     .await
     .context("read public._sqlx_migrations")?;
-    if rows.iter().any(|(v, _, _)| *v == BASELINE_VERSION) {
+    let (legacy, applied_baseline) =
+        rows.split_at(rows.partition_point(|(v, _, _)| *v < BASELINE_VERSION));
+    if let Some((BASELINE_VERSION, _, _)) = applied_baseline.first() {
+        if !legacy.is_empty() {
+            let latest = applied_baseline.last().unwrap().0;
+            let through = latest.min(DELIVERY_GRAPH_VERSION);
+            let mut applied = applied_baseline
+                .iter()
+                .take_while(|(version, _, _)| *version <= through);
+            for migration in m
+                .iter()
+                .take_while(|migration| migration.version <= through)
+            {
+                anyhow::ensure!(
+                    applied.next().is_some_and(|(version, success, checksum)| {
+                        *version == migration.version
+                            && *success
+                            && checksum.as_slice() == &*migration.checksum
+                    }),
+                    "adopt refused: invalid applied baseline migration {}",
+                    migration.version
+                );
+            }
+            anyhow::ensure!(
+                applied.next().is_none(),
+                "adopt refused: unexpected applied baseline migration before delivery graph"
+            );
+            if latest < DELIVERY_GRAPH_VERSION {
+                let report = journal_differences(legacy, journal);
+                anyhow::ensure!(report.is_empty(), "adopt refused: {}", report.join("\n"));
+                restore_graph_templates(&mut tx).await?;
+                tx.commit().await.context("commit graph template repair")?;
+            }
+        }
         tracing::info!("baseline already adopted: version 1000 is in the journal");
         return Ok(Outcome::AlreadyAdopted);
     }
@@ -206,6 +242,7 @@ async fn adopt_locked(conn: &mut PgConnection, journal: &Journal) -> anyhow::Res
         );
     }
 
+    restore_graph_templates(&mut tx).await?;
     sqlx::query(
         "insert into public._sqlx_migrations (version, description, success, checksum, execution_time) \
          values ($1, $2, true, $3, 0)",
@@ -222,6 +259,62 @@ async fn adopt_locked(conn: &mut PgConnection, journal: &Journal) -> anyhow::Res
         "baseline adopted: version 1000 recorded"
     );
     Ok(Outcome::Adopted)
+}
+
+/// The legacy chain seeded reference data under its original account. Recording 1000 skips the
+/// template inserts in the baseline, but later migrations and graph authorization rely on them.
+async fn restore_graph_templates(conn: &mut PgConnection) -> anyhow::Result<()> {
+    sqlx::query(
+        "insert into graph.node_kind (account, kind)
+         select 'template', kind from (values
+           ('ticket'), ('project'), ('component'), ('person'), ('meeting'), ('document')
+         ) kinds(kind)
+         on conflict do nothing",
+    )
+    .execute(&mut *conn)
+    .await
+    .context("restore baseline template node kinds")?;
+    let conflicts: Vec<String> = sqlx::query_scalar(
+        "with expected(rel, src_kind, dst_kind, single, acyclic, needs_confirm) as (values
+           ('blocks', 'ticket', 'ticket', false, true, false),
+           ('relates_to', 'ticket', 'ticket', false, false, false),
+           ('duplicates', 'ticket', 'ticket', true, true, false),
+           ('part_of', 'ticket', 'ticket', true, true, false),
+           ('in_component', 'ticket', 'component', false, false, false),
+           ('assigned_to', 'ticket', 'person', true, false, false),
+           ('component_of', 'component', 'project', true, false, false),
+           ('mentioned_in', 'ticket', 'meeting', false, false, true),
+           ('decided_in', 'ticket', 'meeting', false, false, true),
+           ('raised_in', 'ticket', 'meeting', false, false, true),
+           ('attended', 'person', 'meeting', false, false, false),
+           ('about', 'meeting', 'project', false, false, false),
+           ('implements', 'document', 'document', false, false, false),
+           ('specifies', 'document', 'document', false, false, false),
+           ('references', 'document', 'document', false, false, false),
+           ('in_project', 'document', 'project', false, false, false)
+         ), inserted as (
+           insert into graph.rel_shape (account, rel, src_kind, dst_kind, single, acyclic, needs_confirm)
+           select 'template', rel, src_kind, dst_kind, single, acyclic, needs_confirm from expected
+           on conflict do nothing
+           returning rel, src_kind, dst_kind, single, acyclic, needs_confirm
+         ), installed as (
+           select rel, src_kind, dst_kind, single, acyclic, needs_confirm
+           from graph.rel_shape where account = 'template'
+           union all table inserted
+         )
+         select concat_ws('/', rel, src_kind, dst_kind)
+         from (table expected except table installed) mismatches
+         order by rel, src_kind, dst_kind",
+    )
+    .fetch_all(conn)
+    .await
+    .context("restore baseline template relation shapes")?;
+    anyhow::ensure!(
+        conflicts.is_empty(),
+        "adopt refused: baseline template relation shape differs: {}",
+        conflicts.join(", ")
+    );
+    Ok(())
 }
 
 /// Differences between the journal rows and the expected list, one report line per kind.
@@ -408,5 +501,171 @@ mod tests {
             (3, true, j[&3].clone()),
         ];
         assert!(journal_differences(&ok, &j).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod pg_tests {
+    use super::*;
+    use sqlx::Connection;
+
+    async fn graph_reference_rows(conn: &mut PgConnection, account: &str) -> serde_json::Value {
+        sqlx::query_scalar(
+            "select jsonb_build_array(
+               (select jsonb_agg(kind order by kind) from graph.node_kind where account = $1),
+               (select jsonb_agg(to_jsonb(s) - 'account' order by rel, src_kind, dst_kind)
+                from graph.rel_shape s where account = $1)
+             )",
+        )
+        .bind(account)
+        .fetch_one(conn)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
+    async fn adopt_restores_graph_templates_before_delivery_migration() {
+        let uri = std::env::var("HUB_TEST_DB_URI").unwrap();
+        let mut admin = PgConnection::connect(&uri).await.unwrap();
+        let (base, _) = uri.rsplit_once('/').unwrap();
+        let migrations = baseline();
+        let journal = Journal::from([(1, vec![1; 48])]);
+        let before_delivery: Vec<_> = migrations.iter().take(4).collect();
+        assert_eq!(before_delivery.last().unwrap().version, 1003);
+
+        for partial in [false, true] {
+            let database = format!("hub_adopt_templates_{}_{partial}", std::process::id());
+            sqlx::query(&format!("create database {database}"))
+                .execute(&mut admin)
+                .await
+                .unwrap();
+            let mut conn = PgConnection::connect(&format!("{base}/{database}"))
+                .await
+                .unwrap();
+            conn.ensure_migrations_table().await.unwrap();
+            // The canonical schema describes the legacy catalog, but the chain seeded its reference data
+            // under the old installation account, leaving the reserved template account empty.
+            let legacy_sql = before_delivery[0]
+                .sql
+                .replace("('template',", "('legacy-reference',");
+            sqlx::raw_sql(&legacy_sql).execute(&mut conn).await.unwrap();
+            let expected_templates = graph_reference_rows(&mut conn, "legacy-reference").await;
+            sqlx::raw_sql(
+                "select public.seed_instance('demo', 'UTC', 20, null, '{}');
+                 select set_config('hub.actor', 'seed:fixture', false),
+                        set_config('hub.actor_kind', 'seed', false);
+                 insert into public.tickets (project, code, summary)
+                 values ('demo', 'before-adopt', 'Existing ticket');",
+            )
+            .execute(&mut conn)
+            .await
+            .unwrap();
+            sqlx::query("insert into public._sqlx_migrations (version, description, success, checksum, execution_time)
+                         values (1, 'legacy fixture', true, $1, 0)")
+                .bind(&journal[&1])
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            if partial {
+                sqlx::query("insert into public._sqlx_migrations (version, description, success, checksum, execution_time)
+                             values (1000, 'baseline', true, $1, 0)")
+                    .bind(&*before_delivery[0].checksum)
+                    .execute(&mut conn)
+                    .await
+                    .unwrap();
+                for migration in &before_delivery[1..] {
+                    conn.apply(migration).await.unwrap();
+                }
+                let delivery = migrations.iter().find(|m| m.version == 1004).unwrap();
+                let error = conn.apply(delivery).await.unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("rel_shape_account_dst_kind_fkey")
+                );
+                sqlx::query(
+                    "update public._sqlx_migrations set checksum = '\\x00' where version = 1002",
+                )
+                .execute(&mut conn)
+                .await
+                .unwrap();
+                assert!(adopt(&mut conn, &journal).await.is_err());
+                sqlx::query(
+                    "update public._sqlx_migrations set checksum = $1 where version = 1002",
+                )
+                .bind(&*before_delivery[2].checksum)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            } else {
+                let mut conflict = conn.begin().await.unwrap();
+                sqlx::raw_sql(
+                    "insert into graph.node_kind (account, kind) values ('template', 'ticket');
+                     insert into graph.rel_shape (account, rel, src_kind, dst_kind, single, acyclic, needs_confirm)
+                     values ('template', 'blocks', 'ticket', 'ticket', true, true, false);",
+                )
+                .execute(&mut *conflict)
+                .await
+                .unwrap();
+                let before = graph_reference_rows(&mut conflict, "template").await;
+                let error = adopt(&mut conflict, &journal).await.unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("baseline template relation shape differs")
+                );
+                assert_eq!(
+                    graph_reference_rows(&mut conflict, "template").await,
+                    before
+                );
+                conflict.rollback().await.unwrap();
+            }
+
+            let wrong_journal = Journal::from([(1, vec![2; 48])]);
+            assert!(adopt(&mut conn, &wrong_journal).await.is_err());
+            let kinds: i64 = sqlx::query_scalar(
+                "select count(*) from graph.node_kind where account = 'template'",
+            )
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+            assert_eq!(kinds, 0);
+
+            assert_eq!(
+                adopt(&mut conn, &journal).await.unwrap(),
+                if partial {
+                    Outcome::AlreadyAdopted
+                } else {
+                    Outcome::Adopted
+                }
+            );
+            assert_eq!(
+                graph_reference_rows(&mut conn, "template").await,
+                expected_templates
+            );
+            migrations.run(&mut conn).await.unwrap();
+            let summary: String = sqlx::query_scalar(
+                "select summary from public.tickets where code = 'before-adopt'",
+            )
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+            assert_eq!(summary, "Existing ticket");
+            let before_retry = conn.list_applied_migrations().await.unwrap();
+            assert_eq!(
+                adopt(&mut conn, &journal).await.unwrap(),
+                Outcome::AlreadyAdopted
+            );
+            assert_eq!(
+                conn.list_applied_migrations().await.unwrap().len(),
+                before_retry.len()
+            );
+            conn.close().await.unwrap();
+            sqlx::query(&format!("drop database {database}"))
+                .execute(&mut admin)
+                .await
+                .unwrap();
+        }
     }
 }
