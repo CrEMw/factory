@@ -70,13 +70,17 @@ function encodeUuid(number: bigint): string {
   return isRfcId(encoded, 26, 2) ? `0${encoded}` : encoded;
 }
 
-export function encodeNodeId(id: unknown): string {
+function encodeGraphId(id: unknown): string {
   if (typeof id === 'string') {
     if (uuid.test(id)) return encodeUuid(BigInt(`0x${id.replaceAll('-', '')}`));
     const number = decimalId(id);
     if (number !== undefined) return encodeBigint(number);
   }
   throw new GraphQLError('Hub returned an invalid node ID');
+}
+
+export function encodeNodeId(id: unknown): string {
+  return encodeGraphId(id).toLowerCase();
 }
 
 function decodeBigint(id: string): bigint | undefined {
@@ -116,7 +120,7 @@ export function encodeEdgeId(id: unknown): string {
     const digest = createHash('sha256').update(id).digest('hex').slice(0, 24);
     return `0${encodeCrockford(BigInt(`0x${digest}`)).padStart(20, '0')}`;
   }
-  return encodeNodeId(id);
+  return encodeGraphId(id);
 }
 
 export function parseEdgeId(id: unknown): string | undefined {

@@ -62,12 +62,13 @@ Events are delivered in publication order. A committed change can be delivered w
 Upgraded servers accept cursors from the previous release and preserve their history cutoff. While replicas are upgrading,
 a request routed to an older replica may reject a new cursor. Reuse the last cursor after the rollout completes.
 
-GraphQL and MCP use uppercase positional Crockford Base32 (`0123456789ABCDEFGHJKMNPQRSTVWXYZ`) for node and edge IDs.
-For example, the integer key `5998` is published as `5VE`. Treat IDs as opaque strings, including `Node.id`,
-`Edge.id`, edge endpoints and `GraphChange.nodeId`. Reuse them in `node`, `edges`, `updateNode`, `connectNodes`
+GraphQL and MCP publish node IDs in lowercase positional Crockford Base32 (`0123456789abcdefghjkmnpqrstvwxyz`).
+For example, the integer key `5998` is published as `5ve`. The same format applies to edge endpoints,
+node IDs in mutation results and `GraphChange.nodeId`. Edge IDs use uppercase Crockford Base32.
+Treat these IDs as opaque strings. Reuse them in `node`, `edges`, `updateNode`, `connectNodes`
 and, for writable edges in unscoped installations, `unlink`.
 
-Previously issued RFC 4648 IDs, decimal integer keys and raw UUIDs still work as inputs. An all-digit Crockford
+Previously issued uppercase Crockford IDs, RFC 4648 IDs, decimal integer keys and raw UUIDs still work as inputs. An all-digit Crockford
 integer with two or more digits has a leading `0`, so `010` identifies decimal 32 and `10` still identifies
 decimal 10. A scoped ID whose Crockford spelling would also be a valid old UUID encoding has the same leading
 `0` discriminator. Crockford input also accepts lowercase, groups separated by hyphens and the lookalikes

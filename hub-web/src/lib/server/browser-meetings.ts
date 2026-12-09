@@ -5,6 +5,7 @@ import { createGraphqlContext } from '#lib/server/graphql-hub';
 import { executeGraphql, isEventStream, type GraphqlInput } from '#lib/server/graphql-transport';
 import { isFresh } from '#lib/server/hub';
 import type { Meeting, MeetingPage, MeetingSeriesPage } from '#lib/server/meetings';
+import { decodeNodeId, encodeNodeId } from '#lib/server/node-id';
 
 const meetingList = `query BrowserMeetings($series: String, $ticket: String, $offset: Int!, $limit: Int!, $showSeries: Boolean!) {
   meetings(series: $series, ticket: $ticket, offset: $offset, limit: $limit)
@@ -81,4 +82,13 @@ export async function loadBrowserMeeting(
     }
   });
   return readField<Meeting>(response, 'meeting');
+}
+
+export function canonicalCaptureId(meeting: Meeting, capture: string | null): string | null {
+  if (!capture || meeting.captures.some(({ id }) => id === capture)) return capture;
+  try {
+    return encodeNodeId(decodeNodeId(capture, false));
+  } catch {
+    return capture;
+  }
 }

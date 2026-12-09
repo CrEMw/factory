@@ -149,18 +149,18 @@ test('native read-model fields are generated from ontology descriptors', async (
   assert.equal(schema.getMutationType()?.getFields().setWsjfScore, undefined);
 });
 
-test('compact graph IDs keep decimal and fixed-width Base32 aliases unambiguous', () => {
+test('lowercase node IDs keep uppercase, decimal and fixed-width Base32 aliases unambiguous', () => {
   for (const [decimal, compact, fixed] of [
-    ['10', 'A', 'AAAAAAAAAAAAU'],
+    ['10', 'a', 'AAAAAAAAAAAAU'],
     ['32', '010', 'AAAAAAAAAAACA'],
     ['64', '020', 'AAAAAAAAAAAEA'],
-    ['4346', '47T', 'AAAAAAAAAAIPU'],
-    ['5998', '5VE', 'AAAAAAAAAALW4'],
-    ['2677753171990096202', '2AAAAAAAAAAAA', 'EUUUUUUUUUUUU'],
-    ['9223372036854775807', '7ZZZZZZZZZZZZ', 'P777777777776']
+    ['4346', '47t', 'AAAAAAAAAAIPU'],
+    ['5998', '5ve', 'AAAAAAAAAALW4'],
+    ['2677753171990096202', '2aaaaaaaaaaaa', 'EUUUUUUUUUUUU'],
+    ['9223372036854775807', '7zzzzzzzzzzzz', 'P777777777776']
   ]) {
     assert.equal(encodeNodeId(decimal), compact);
-    for (const id of [decimal, compact, fixed]) assert.equal(decodeNodeId(id, false), decimal);
+    for (const id of [decimal, compact, compact.toUpperCase(), fixed]) assert.equal(decodeNodeId(id, false), decimal);
   }
   for (const id of ['0', '01', '0010', '05VE', '5VE=', '8AAAAAAAAAAAA', 'P777777777777']) {
     assert.throws(() => decodeNodeId(id, false), /Invalid node ID/);
@@ -177,8 +177,9 @@ test('a UUID with an old RFC spelling gets a distinct canonical Crockford ID', (
   const ambiguous = `2${'A'.repeat(25)}`;
   const crockfordUuid = '4a5294a5-294a-5294-a529-4a5294a5294a';
   const oldUuid = 'd0000000-0000-0000-0000-000000000000';
-  assert.equal(encodeNodeId(crockfordUuid), `0${ambiguous}`);
+  assert.equal(encodeNodeId(crockfordUuid), `0${ambiguous.toLowerCase()}`);
   assert.equal(decodeNodeId(`0${ambiguous}`, true), crockfordUuid);
+  assert.equal(decodeNodeId(`0${ambiguous.toLowerCase()}`, true), crockfordUuid);
   assert.equal(decodeNodeId(`o-${ambiguous.toLowerCase()}`, true), crockfordUuid);
   assert.equal(decodeNodeId(ambiguous, true), oldUuid);
   for (const id of [ambiguous.toLowerCase(), `l-${'a'.repeat(25)}`]) {
@@ -188,7 +189,7 @@ test('a UUID with an old RFC spelling gets a distinct canonical Crockford ID', (
   assert.equal(encodeNodeId('00000000-0000-0000-0000-000000000000'), '0');
   assert.equal(decodeNodeId('0', true), '00000000-0000-0000-0000-000000000000');
   const maxUuid = 'ffffffff-ffff-ffff-ffff-ffffffffffff';
-  const maxEncoded = `7${'Z'.repeat(25)}`;
+  const maxEncoded = `7${'z'.repeat(25)}`;
   assert.equal(encodeNodeId(maxUuid), maxEncoded);
   assert.equal(decodeNodeId(maxEncoded, true), maxUuid);
   assert.throws(() => decodeNodeId(`8${'Z'.repeat(25)}`, true), /Invalid node ID/);
@@ -351,9 +352,9 @@ test('mutations write properties through Hub and return the new ontology type', 
   }` });
   assert.equal(result.errors, undefined);
   assert.deepEqual(JSON.parse(JSON.stringify(result.data)), {
-    createNode: { id: '7ZZZZZZZZZZZZ', label: 'review_record', reviewScore: 2 },
-    updateNode: { id: '7ZZZZZZZZZZZZ', name: 'Report', reviewScore: 3 },
-    linkNodes: { id: 'A', from: '5VE', to: '010', properties: {} },
+    createNode: { id: '7zzzzzzzzzzzz', label: 'review_record', reviewScore: 2 },
+    updateNode: { id: '7zzzzzzzzzzzz', name: 'Report', reviewScore: 3 },
+    linkNodes: { id: 'A', from: '5ve', to: '010', properties: {} },
     createTicket: { code: 'example-1' }, updateTicket: { code: 'example-1' }
   });
   assert.deepEqual(JSON.parse(JSON.stringify(requests)), [
@@ -399,7 +400,7 @@ test('importPrivateTranscript uses the authenticated context for an existing mee
       }` });
   assert.equal(result.errors, undefined);
   assert.deepEqual(result.data?.importPrivateTranscript, { series: 'planning', occurrence: 'first',
-    capture_id: 'personal:example', nodeId: '5VE', unmatched_tickets: [] });
+    capture_id: 'personal:example', nodeId: '5ve', unmatched_tickets: [] });
 });
 
 test('importMeeting forwards the existing meeting payload with a stable occurrence key', async () => {
@@ -424,7 +425,7 @@ test('importMeeting forwards the existing meeting payload with a stable occurren
     contextValue: context, source, variableValues: { series, iCalUid, input: snapshot, ...args } });
   const result = await execute();
   assert.equal(result.errors, undefined);
-  assert.deepEqual(JSON.parse(JSON.stringify(result.data)), { importMeeting: { ...imported, nodeId: 'A' } });
+  assert.deepEqual(JSON.parse(JSON.stringify(result.data)), { importMeeting: { ...imported, nodeId: 'a' } });
 
   for (const invalid of ['', ' \t ', '\u00e9'.repeat(513)]) {
     assert.match((await execute({ iCalUid: invalid })).errors?.[0]?.message ?? '', /Invalid iCalUid/);
@@ -451,7 +452,7 @@ test('addMeetingKnowledge uses the additive route with decoded endpoints and sou
     source, variableValues: { input } });
   assert.equal(result.errors, undefined);
   assert.deepEqual(JSON.parse(JSON.stringify(result.data)), { addMeetingKnowledge: {
-    nodeId: 'E', items: [{ key: 'first', nodeId: 'F' }], materials: [{ nodeId: 'G' }]
+    nodeId: 'e', items: [{ key: 'first', nodeId: 'f' }], materials: [{ nodeId: 'g' }]
   } });
   assert.deepEqual(requests, [['POST', '/api/meetings/planning/first/knowledge', {
     ...input, attendees: ['10'], projects: ['11'], document_ids: ['12'],
@@ -472,7 +473,7 @@ test('setPrivateTranscriptEmbedding patches only the identified private capture'
     }`, variableValues: { input } });
   assert.equal(result.errors, undefined);
   assert.deepEqual(JSON.parse(JSON.stringify(result.data)), {
-    setPrivateTranscriptEmbedding: { nodeId: 'E', dimensions: 2 }
+    setPrivateTranscriptEmbedding: { nodeId: 'e', dimensions: 2 }
   });
   assert.deepEqual(requests, [['PATCH', '/api/meetings/planning/first/private-transcripts/14/embedding', input]]);
 });
@@ -551,10 +552,11 @@ test('only scoped node creation accepts circle labels and a writer circle', asyn
   assert.equal(requests.length, 1);
 });
 
-test('scoped queries, mutations and subscriptions use Crockford Base32 graph IDs', async () => {
+test('scoped queries, mutations and subscriptions publish lowercase node IDs and accept old inputs', async () => {
   const schema = createGraphqlSchema({ ...ontology, scoped: true });
   const id = 'a4d1681d-047a-4f66-87ea-fe69d44db652';
-  const publicId = '54T5M1T13T9XK8FTQYD7A4VDJJ';
+  const publicId = '54t5m1t13t9xk8ftqyd7a4vdjj';
+  const edgeId = publicId.toUpperCase();
   const oldId = 'UTIWQHIEPJHWNB7K7ZU5ITNWKI';
   const target = '00000000-0000-0000-0000-000000000001';
   const edge = { id, from: id, to: target, label: 'discussed_in', name: 'Discussed in', properties: {} };
@@ -574,7 +576,7 @@ test('scoped queries, mutations and subscriptions use Crockford Base32 graph IDs
   }, async *changes() { yield { nodeId: id, cursor: '11', kind: 'updated' }; } };
   const result = await graphql({ schema, contextValue: context,
     source: 'mutation Update($id: ID!) { updateNode(id: $id, input: { name: "Updated ticket" }) { id } }',
-    variableValues: { id: publicId }
+    variableValues: { id: publicId.toUpperCase() }
   });
   assert.equal(result.errors, undefined);
   assert.deepEqual(JSON.parse(JSON.stringify(result.data)), { updateNode: { id: publicId } });
@@ -586,12 +588,12 @@ test('scoped queries, mutations and subscriptions use Crockford Base32 graph IDs
     source: 'query Edges($id: ID!) { edges(node: $id) { items { id from to } } }',
     variableValues: { id: publicId } });
   assert.equal(links.errors, undefined);
-  assert.deepEqual(JSON.parse(JSON.stringify(links.data)), { edges: { items: [{ id: publicId, from: publicId, to: '1' }] } });
+  assert.deepEqual(JSON.parse(JSON.stringify(links.data)), { edges: { items: [{ id: edgeId, from: publicId, to: '1' }] } });
   const joined = await graphql({ schema, contextValue: context, source: `mutation {
     linkNodes(input: { from: "${publicId}", to: "1", label: "discussed_in" })
   }` });
   assert.equal(joined.errors, undefined);
-  assert.deepEqual(joined.data?.linkNodes, { ...edge, id: publicId, from: publicId, to: '1' });
+  assert.deepEqual(joined.data?.linkNodes, { ...edge, id: edgeId, from: publicId, to: '1' });
   const stream = await subscribe({ schema, contextValue: context, document: parse('subscription { changes { nodeId } }') });
   assert.ok(Symbol.asyncIterator in stream);
   for await (const event of stream) {

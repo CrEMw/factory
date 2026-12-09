@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { loadBrowserMeeting, loadBrowserMeetings } from '#lib/server/browser-meetings';
+import { canonicalCaptureId, loadBrowserMeeting, loadBrowserMeetings } from '#lib/server/browser-meetings';
 
 process.env.HUB_HTTP = 'http://hub.test';
 delete process.env.HUB_CALLER_SECRET_FILE;
@@ -49,10 +49,13 @@ test('browser meeting detail preserves pagination and encodes transcript and par
   const { fetchImpl, seen } = fixture(url => {
     if (url.pathname === '/api/ontology') return Response.json(ontology);
     assert.equal(url.pathname, '/api/meetings/eng%3Aweekly/first');
-    return Response.json({ captures: [{ node_id: '5998', parts: [{ node_id: '5999' }] }] });
+    return Response.json({ captures: [{ id: 'A', node_id: '5998', parts: [{ node_id: '5999' }] }] });
   });
   const meeting = await loadBrowserMeeting(fetchImpl, locals, 'eng:weekly', 'first', { offset: 0, limit: 50 });
-  assert.deepEqual(meeting.captures, [{ node_id: '5VE', parts: [{ node_id: '5VF' }] }]);
+  assert.deepEqual(meeting.captures, [{ id: 'A', node_id: '5ve', parts: [{ node_id: '5vf' }] }]);
+  for (const id of ['5ve', '5VE', '5998', 'AAAAAAAAAALW4']) assert.equal(canonicalCaptureId(meeting, id), '5ve');
+  assert.equal(canonicalCaptureId(meeting, '5VF'), '5vf');
+  assert.equal(canonicalCaptureId(meeting, 'A'), 'A', 'source capture IDs remain exact');
   assert.deepEqual(seen, [
     '/api/ontology', '/api/meetings/eng%3Aweekly/first?include_transcript=true&segment_limit=50&segment_offset=0'
   ]);
