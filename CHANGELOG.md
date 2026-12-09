@@ -6,6 +6,17 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-09
+
+### Added
+
+- Import meeting snapshots through GraphQL and MCP with an explicit per-series grant. Retain timestamped
+  ticket mentions until the corresponding ticket arrives.
+
+### Changed
+
+- GraphQL and MCP return public node IDs in Base32. Existing node ID formats are still accepted as input.
+
 ## [0.10.2] - 2026-12-09
 
 ### Fixed
