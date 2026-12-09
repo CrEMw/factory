@@ -1,9 +1,12 @@
+import { createHash } from 'node:crypto';
 import {
   GraphQLBoolean, GraphQLError, GraphQLID, GraphQLInputObjectType, GraphQLInt, GraphQLList, GraphQLNonNull, GraphQLString,
   type GraphQLFieldConfig, type GraphQLFieldConfigArgumentMap, type GraphQLFieldConfigMap,
   type GraphQLInputFieldConfigMap, type GraphQLInterfaceType
 } from 'graphql';
 import { GraphJson, type GraphqlContext } from '#lib/server/graphql-schema';
+import { meetingPath } from '#lib/server/meetings';
+import { decodeNodeId, encodeNodeId } from '#lib/server/node-id';
 
 type Args = Record<string, unknown>;
 type Field = GraphQLFieldConfig<unknown, GraphqlContext>;
@@ -86,31 +89,36 @@ function body(args: Args): Args {
 function write(
   method: 'POST' | 'PUT' | 'PATCH', path: string | ((args: Args) => string),
   args: GraphQLFieldConfigArgumentMap,
-  payload: (args: Args, context: GraphqlContext) => unknown = args => body(args.input as Args)
+  payload: (args: Args, context: GraphqlContext) => unknown = args => body(args.input as Args),
+  result?: (value: unknown) => unknown
 ): Field {
   return {
     type: GraphJson, args,
-    resolve: (_root, values, context) => context.request(
-      method, typeof path === 'string' ? path : path(values), payload(values, context)
-    )
+    resolve: (_root, values, context) => {
+      const request = context.request(method, typeof path === 'string' ? path : path(values), payload(values, context));
+      return result ? request.then(result) : request;
+    }
   };
 }
 
 export function domainMutations(nodeType: GraphQLInterfaceType, scoped: boolean): Fields {
   const properties = { type: GraphJson };
-  const nodeIdPattern = scoped ? /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/ : /^[1-9][0-9]{0,18}$/;
   const graphMutations: Fields = {
     createNode: { ...write('POST', '/api/property-graph/nodes', {
       input: input('CreateNodeInput', {
         label: required, name: required, properties, ...(scoped && { circleLabels: strings, writerCircle: text })
       })
     }), type: nodeType },
-    updateNode: { ...write('PATCH', ({ id }) => {
-      if (typeof id !== 'string' || !nodeIdPattern.test(id)) throw new GraphQLError('Invalid node ID');
-      return `/api/property-graph/nodes/${id}`;
-    }, { id, input: input('UpdateNodeInput', { name: text, properties }) }), type: nodeType },
+    updateNode: { ...write('PATCH', ({ id }) => `/api/property-graph/nodes/${decodeNodeId(id, scoped)}`,
+      { id, input: input('UpdateNodeInput', { name: text, properties }) }), type: nodeType },
     linkNodes: write('POST', '/api/property-graph/edges', {
       input: input('LinkNodesInput', { from: id, to: id, label: required, name: text, state: text, properties })
+    }, ({ input }) => {
+      const { from, to, ...fields } = input as Args;
+      return { ...body(fields), from: decodeNodeId(from, scoped), to: decodeNodeId(to, scoped) };
+    }, (value) => {
+      const { from, to, ...fields } = value as Args;
+      return { ...fields, from: encodeNodeId(from), to: encodeNodeId(to) };
     })
   };
   if (scoped) return graphMutations;
@@ -120,6 +128,22 @@ export function domainMutations(nodeType: GraphQLInterfaceType, scoped: boolean)
   const requiredInt = { type: new GraphQLNonNull(GraphQLInt) };
   return {
     ...graphMutations,
+    importMeeting: {
+      ...write('PUT', ({ series, iCalUid }) => {
+        const uid = String(iCalUid);
+        if (!uid.trim() || Buffer.byteLength(uid) > 1024) throw new GraphQLError('Invalid iCalUid');
+        return meetingPath(String(series), createHash('sha256').update(uid).digest('hex'));
+      }, {
+        series: required,
+        iCalUid: { ...required, description: 'The exact calendar iCalUId of this occurrence.' },
+        input: { type: new GraphQLNonNull(GraphJson), description:
+          'A meeting snapshot with series_revision, title, starts_at, captures and ticket_links in snake_case.' }
+      }, ({ input }) => input, (value) => {
+        const { node_id, ...meeting } = value as Args;
+        return { ...meeting, nodeId: encodeNodeId(node_id) };
+      }),
+      description: 'Import a meeting snapshot for a series for which the signed-in user has import permission.'
+    },
     createTicket: write('POST', '/api/tickets', {
       input: input('CreateTicketInput', { ...editable, project: required, summary: required })
     }),

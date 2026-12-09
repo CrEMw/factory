@@ -36,6 +36,14 @@ pub(crate) fn is_series_route(path: &str) -> bool {
     path == SERIES_PATH || path.starts_with("/api/meeting-series/")
 }
 
+pub(crate) fn is_occurrence_route(path: &str) -> bool {
+    path.strip_prefix("/api/meetings/")
+        .and_then(|path| path.split_once('/'))
+        .is_some_and(|(series, occurrence)| {
+            !series.is_empty() && !occurrence.is_empty() && !occurrence.contains('/')
+        })
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Property {
@@ -285,6 +293,7 @@ pub(crate) struct SeriesUpdate {
     readers: Vec<String>,
     binding: Option<SeriesBinding>,
     properties: Option<Value>,
+    importers: Option<Vec<String>>,
 }
 
 pub(crate) async fn put_series(
@@ -302,16 +311,29 @@ pub(crate) async fn put_series(
     check_series_metadata(&input.title, &input.readers)?;
     crate::graph::check_properties(input.properties.as_ref())?;
     input.readers.sort_unstable();
+    if let Some(importers) = &mut input.importers {
+        importers.sort_unstable();
+        if importers.len() > 100
+            || importers.windows(2).any(|pair| pair[0] == pair[1])
+            || importers
+                .iter()
+                .any(|id| input.readers.binary_search(id).is_err())
+        {
+            return Err(bad("importers must be distinct registered readers"));
+        }
+    }
     let mut tx = begin_series_write(&db, &actor).await?;
     ensure_series_node(&mut tx, &series).await?;
     let revision: i64 = sqlx::query_scalar(
-        "insert into graph.meeting_series as s (series, node_id, title, readers, properties, binding, series_revision) \
-         select $1,n.id,$2,$3,'[]'::jsonb,$4,case when $4::jsonb is null then 0 else 1 end from graph.node n \
+        "insert into graph.meeting_series as s (series, node_id, title, readers, properties, binding, series_revision, importers) \
+         select $1,n.id,$2,$3,'[]'::jsonb,$4,case when $4::jsonb is null then 0 else 1 end, \
+           coalesce($5,'{}'::text[]) from graph.node n \
          where n.account = public.instance_account() and n.kind = 'meeting_series' and n.key = $1 \
          on conflict (account, series) do update set title=excluded.title, readers=excluded.readers, \
-         binding=coalesce(excluded.binding,s.binding), \
+         binding=coalesce(excluded.binding,s.binding), importers=coalesce($5,s.importers), \
          series_revision=s.series_revision + case when coalesce(excluded.binding,s.binding) is not null and \
-           (s.title,s.readers,s.binding) is distinct from (excluded.title,excluded.readers,coalesce(excluded.binding,s.binding)) \
+           (s.title,s.readers,s.binding,s.importers) is distinct from \
+           (excluded.title,excluded.readers,coalesce(excluded.binding,s.binding),coalesce($5,s.importers)) \
            then 1 else 0 end \
          where excluded.binding is null or s.binding = excluded.binding or not exists (\
              select 1 from graph.meeting_occurrence o where o.account = s.account and o.series = s.series) \
@@ -321,6 +343,7 @@ pub(crate) async fn put_series(
     .bind(&input.title)
     .bind(&input.readers)
     .bind(input.binding.as_ref().map(DbJson))
+    .bind(input.importers.as_deref())
     .fetch_optional(&mut *tx)
     .await.context("save meeting series configuration")?
     .ok_or(AppError::Client(StatusCode::CONFLICT, "meeting source is fixed after import"))?;
@@ -411,7 +434,7 @@ async fn begin_series_write(
     let mut tx = tx::begin(db, actor).await?;
     // Serialize the desired-state pass with occurrence imports and individual series updates.
     sqlx::query(
-        "select pg_advisory_xact_lock(hashtextextended('graph.meeting_series:' || public.instance_account(), 0)), \
+        "select graph.lock_meeting_series_write(), \
          set_config('factory.graph_owned_meeting_series', 'on', true)",
     )
     .execute(&mut *tx)
@@ -471,15 +494,34 @@ async fn save_imported_series(
     tx: &mut Transaction<'_, Postgres>,
     series: &str,
     input: &Import,
+    importer: Option<&str>,
 ) -> Result<(), AppError> {
-    let current: Option<(i64, bool)> = sqlx::query_as(
-        "select series_revision, cardinality(readers) > 0 from graph.meeting_series \
+    let current: Option<(i64, bool, bool)> = sqlx::query_as(
+        "select series_revision, cardinality(readers) > 0, \
+         coalesce($2 = any(importers) and $2 = any(readers), false) from graph.meeting_series \
          where account = public.instance_account() and series = $1 and binding is not null",
     )
     .bind(series)
+    .bind(importer)
     .fetch_optional(&mut **tx)
     .await
     .context("read meeting series revision")?;
+    if importer.is_some() {
+        if !matches!(current, Some((_, _, true))) {
+            return Err(AppError::Client(
+                StatusCode::FORBIDDEN,
+                "meeting import permission required",
+            ));
+        }
+        if input.series_title.is_some()
+            || input.readers.is_some()
+            || !input.removed_capture_ids.is_empty()
+        {
+            return Err(bad(
+                "meeting import cannot change series registration or remove captures",
+            ));
+        }
+    }
     match (current, input.series_revision) {
         (None, None) => {
             let title = input
@@ -500,7 +542,13 @@ async fn save_imported_series(
             )
             .await?;
         }
-        (Some((revision, true)), Some(observed)) if revision == observed => {
+        (Some((revision, true, _)), Some(observed)) if revision == observed => {
+            if importer.is_some()
+                && input.series_properties.is_empty()
+                && input.embeddings.series.is_none()
+            {
+                return Ok(());
+            }
             sqlx::query(
                 "update graph.meeting_series set properties = $2, embedding = $3 \
                         where account = public.instance_account() and series = $1",
@@ -524,6 +572,7 @@ async fn save_imported_series(
 
 pub(crate) async fn put(
     State(db): State<PgPool>,
+    Extension(caller): Extension<Caller>,
     Path((series, occurrence)): Path<(String, String)>,
     actor: Actor,
     Json(input): Json<Import>,
@@ -531,8 +580,10 @@ pub(crate) async fn put(
     if !key(&series) || !key(&occurrence) {
         return Err(bad("invalid series or occurrence key"));
     }
+    let importer = graph_reader(&caller, &actor)?;
     input.validate()?;
     let mut tx = begin_series_write(&db, &actor).await?;
+    save_imported_series(&mut tx, &series, &input, importer.as_deref()).await?;
     let relations: HashSet<_> = input
         .ticket_links
         .iter()
@@ -549,46 +600,26 @@ pub(crate) async fn put(
     if known as usize != relations.len() {
         return Err(bad("unknown meeting relation"));
     }
-    save_imported_series(&mut tx, &series, &input).await?;
-    let ticket_keys: HashSet<_> = input
-        .ticket_links
-        .iter()
-        .map(|link| link.legacy_id.as_str())
-        .chain(
-            input
-                .ticket_annotations
-                .iter()
-                .map(|annotation| annotation.legacy_id.as_str()),
-        )
-        .collect();
-    let matched_tickets: Vec<String> = sqlx::query_scalar(
-        "select legacy_id from public.tickets where legacy_id = any($1) order by seq for key share",
-    )
-    .bind(ticket_keys.iter().copied().collect::<Vec<_>>())
-    .fetch_all(&mut *tx)
-    .await
-    .context("check meeting ticket references")?;
-    if matched_tickets.len() != ticket_keys.len() {
-        return Err(bad("unknown legacy ticket id"));
-    }
-
     let node_key = format!("import/{series}/{occurrence}");
     sqlx::query("insert into graph.node (kind, key) values ('meeting', $1) on conflict (account, kind, key) do nothing")
         .bind(&node_key).execute(&mut *tx).await.context("ensure meeting node")?;
-    sqlx::query(
+    let node_id: String = sqlx::query_scalar(
         "insert into graph.meeting_occurrence (series, occurrence, node_id, title, starts_at, ends_at, source_url, properties, embedding) \
          select $1,$2,n.id,$3,$4,$5,$6,$7,$8 from graph.node n \
          where n.account = public.instance_account() and n.kind = 'meeting' and n.key = $9 \
          on conflict (account, series, occurrence) do update set title=excluded.title, starts_at=excluded.starts_at, \
-         ends_at=excluded.ends_at, source_url=excluded.source_url, properties=excluded.properties, embedding=excluded.embedding",
+         ends_at=excluded.ends_at, source_url=excluded.source_url, properties=excluded.properties, embedding=excluded.embedding \
+         returning node_id::text",
     )
     .bind(&series).bind(&occurrence).bind(&input.title).bind(input.starts_at).bind(input.ends_at)
     .bind(&input.source_url).bind(DbJson(&input.properties)).bind(&input.embeddings.occurrence)
-    .bind(node_key).execute(&mut *tx).await.context("save meeting occurrence")?;
+    .bind(node_key).fetch_one(&mut *tx).await.context("save meeting occurrence")?;
 
-    replace_evidence(&mut tx, &series, &occurrence, &input).await?;
+    let unmatched_tickets = replace_evidence(&mut tx, &series, &occurrence, &input).await?;
     tx.commit().await.context("commit meeting snapshot")?;
-    Ok(Json(json!({"series":series, "occurrence":occurrence})))
+    Ok(Json(
+        json!({"series":series, "occurrence":occurrence, "node_id":node_id, "unmatched_tickets":unmatched_tickets}),
+    ))
 }
 
 async fn replace_evidence(
@@ -596,7 +627,26 @@ async fn replace_evidence(
     series: &str,
     occurrence: &str,
     input: &Import,
-) -> Result<(), AppError> {
+) -> Result<Vec<UnmatchedTicket>, AppError> {
+    // Keep initially unmatched evidence even when a refresh omits the link after the ticket resolves.
+    let retained: Value = sqlx::query_scalar(
+        "select coalesce(jsonb_agg(jsonb_build_object(\
+            'legacy_id',m.legacy_id,'relation',m.relation,'capture_id',m.capture_id,\
+            'segment_index',m.segment_index,'ticket_seq',m.ticket_seq)), '[]') \
+         from graph.meeting_ticket_mention m join graph.meeting_capture c \
+           on (c.account,c.series,c.occurrence,c.external_id) = (m.account,m.series,m.occurrence,m.capture_id) \
+         join jsonb_to_recordset($3) fresh(external_id text,source text,segments jsonb) \
+           on (fresh.external_id,fresh.source) = (c.external_id,c.source) \
+         where m.account = public.instance_account() and m.series = $1 and m.occurrence = $2 \
+           and (c.segments->m.segment_index) - array['properties','embedding'] \
+             = (fresh.segments->m.segment_index) - array['properties','embedding']",
+    )
+    .bind(series)
+    .bind(occurrence)
+    .bind(DbJson(&input.captures))
+    .fetch_one(&mut **tx)
+    .await
+    .context("keep ticket mentions for unchanged segments")?;
     // A provider can stop returning older captures. Replace evidence only for supplied captures and explicit tombstones.
     let touched: Vec<_> = input
         .captures
@@ -625,12 +675,29 @@ async fn replace_evidence(
         return Err(bad("too many retained captures"));
     }
     sqlx::query(
-        "insert into graph.meeting_ticket (series, occurrence, ticket_seq, relation, capture_id, segment_index) \
-         select $1,$2,t.seq,l.relation,l.capture_id,l.segment_index \
-         from jsonb_to_recordset($3) l(legacy_id text, relation text, capture_id text, segment_index integer) \
-         join public.tickets t on t.legacy_id = l.legacy_id on conflict do nothing",
+        "with links as (\
+             select l.*, t.seq from jsonb_to_recordset($3) l(legacy_id text, relation text, capture_id text, segment_index integer) \
+             left join public.tickets t on t.legacy_id = l.legacy_id\
+         ), carried as (\
+             select r.legacy_id,r.relation,r.capture_id,r.segment_index,coalesce(l.seq,r.ticket_seq) as ticket_seq \
+             from jsonb_to_recordset($4) r(legacy_id text, relation text, capture_id text, segment_index integer, ticket_seq bigint) \
+             left join links l using (legacy_id,relation,capture_id,segment_index)\
+         ), matched as (\
+             insert into graph.meeting_ticket (series, occurrence, ticket_seq, relation, capture_id, segment_index) \
+             select $1,$2,seq,relation,capture_id,segment_index from links where seq is not null \
+             union all \
+             select $1,$2,ticket_seq,relation,capture_id,segment_index from carried where ticket_seq is not null \
+             on conflict do nothing\
+         ) \
+         insert into graph.meeting_ticket_mention (series, occurrence, legacy_id, relation, capture_id, segment_index, ticket_seq) \
+         select $1,$2,l.legacy_id,l.relation,l.capture_id,l.segment_index,null::bigint from links l \
+         where l.seq is null and not exists (select 1 from carried r where \
+             (l.legacy_id,l.relation,l.capture_id,l.segment_index) = (r.legacy_id,r.relation,r.capture_id,r.segment_index)) \
+         union all \
+         select $1,$2,legacy_id,relation,capture_id,segment_index,ticket_seq from carried \
+         on conflict do nothing",
     )
-    .bind(series).bind(occurrence).bind(DbJson(&input.ticket_links))
+    .bind(series).bind(occurrence).bind(DbJson(&input.ticket_links)).bind(DbJson(retained))
     .execute(&mut **tx).await.context("save meeting ticket links")?;
     sqlx::query(
         "insert into graph.meeting_ticket_annotation (series, occurrence, ticket_seq, properties, embedding) \
@@ -651,7 +718,36 @@ async fn replace_evidence(
     .execute(&mut **tx)
     .await
     .context("prune meeting ticket annotations without evidence")?;
-    Ok(())
+    unmatched_tickets(tx, series, occurrence).await
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+struct UnmatchedTicket {
+    legacy_id: String,
+    relation: String,
+    capture_id: String,
+    segment_index: i32,
+    start_ms: i64,
+}
+
+async fn unmatched_tickets(
+    tx: &mut Transaction<'_, Postgres>,
+    series: &str,
+    occurrence: &str,
+) -> Result<Vec<UnmatchedTicket>, AppError> {
+    sqlx::query_as(
+        "select m.legacy_id,m.relation,m.capture_id,m.segment_index,(c.segments->m.segment_index->>'start_ms')::bigint start_ms \
+         from graph.meeting_ticket_mention m join graph.meeting_capture c \
+           on (c.account,c.series,c.occurrence,c.external_id) = (m.account,m.series,m.occurrence,m.capture_id) \
+         where m.account = public.instance_account() and m.series = $1 and m.occurrence = $2 and m.ticket_seq is null \
+         order by m.capture_id,m.segment_index,m.legacy_id,m.relation",
+    )
+    .bind(series)
+    .bind(occurrence)
+    .fetch_all(&mut **tx)
+    .await
+    .context("read unmatched meeting ticket mentions")
+    .map_err(Into::into)
 }
 
 #[derive(Deserialize)]
@@ -746,6 +842,7 @@ struct VisibleSeries {
     key: String,
     title: String,
     properties: Value,
+    series_revision: i64,
 }
 
 pub(crate) async fn visible_series(
@@ -762,7 +859,7 @@ pub(crate) async fn visible_series(
     let scope = "from graph.meeting_series where account = public.instance_account() \
         and ($1::text is null or $1 = any(readers)) and ($2::text is null or series = $2)";
     let items: Vec<VisibleSeries> = sqlx::query_as(&format!(
-        "select series as key,title,properties {scope} order by series limit $3 offset $4"
+        "select series as key,title,properties,series_revision {scope} order by series limit $3 offset $4"
     ))
     .bind(&reader)
     .bind(&filter.series)
@@ -870,6 +967,7 @@ pub(crate) struct MeetingOutput {
     captures: Vec<CaptureOutput>,
     ticket_links: Vec<TicketLinkOutput>,
     ticket_annotations: Vec<TicketAnnotationOutput>,
+    unmatched_tickets: Vec<UnmatchedTicket>,
 }
 
 pub(crate) async fn detail(
@@ -920,12 +1018,14 @@ pub(crate) async fn detail(
          order by t.code",
     )
     .bind(&series).bind(&occurrence).fetch_all(&mut *tx).await.context("read visible meeting annotations")?;
+    let unmatched_tickets = unmatched_tickets(&mut tx, &series, &occurrence).await?;
     tx.commit().await.context("close meeting detail")?;
     Ok(Json(MeetingOutput {
         detail,
         captures,
         ticket_links,
         ticket_annotations,
+        unmatched_tickets,
     }))
 }
 

@@ -3529,7 +3529,10 @@ async fn meeting_import_retries_reconcile_and_respect_readers() {
                     );
                 if caller == "hub-web" {
                     request = request
-                        .header(tx::ACTOR_KIND_HEADER, "human")
+                        .header(
+                            tx::ACTOR_KIND_HEADER,
+                            if method == "PUT" { "agent" } else { "human" },
+                        )
                         .header(tx::ACTOR_HEADER, format!("user:{user}"));
                 }
                 let response = app
@@ -4102,7 +4105,7 @@ async fn meeting_import_retries_reconcile_and_respect_readers() {
         viewer(listing, &reader_id).await,
         (
             StatusCode::OK,
-            json!({"items":[{"key":"bound-fixture","title":"Canonical series","properties":[]}],"total":1})
+            json!({"items":[{"key":"bound-fixture","title":"Canonical series","properties":[],"series_revision":1}],"total":1})
         )
     );
     assert_eq!(
@@ -4228,5 +4231,296 @@ async fn meeting_import_retries_reconcile_and_respect_readers() {
     assert_eq!(
         service("PUT", occurrence, imported).await.0,
         StatusCode::CONFLICT
+    );
+
+    let mcp_series = "/api/meeting-series/mcp-fixture";
+    let mcp_occurrence = "/api/meetings/mcp-fixture/81c94b771a28757e05905e5846af7314cda19cfe4d60edd9d6d461f391182cc1";
+    let reader_only = "fixture-reader-only";
+    let mut desired = json!({
+        "title":"MCP fixture", "readers":[reader_id,reader_only],
+        "binding":{"organizer_id":"organizer-fixture", "online_meeting_id":"meeting-mcp",
+            "calendar_series_id":"calendar-mcp"},
+        "importers":[reader_id]
+    });
+    assert_eq!(
+        service("PUT", mcp_series, desired.clone()).await.1["series_revision"],
+        1
+    );
+    let mcp =
+        |path: &str, user: &str, body| request("PUT", path.into(), "hub-web", user.into(), body);
+    let mut snapshot = json!({
+        "title":"MCP occurrence", "starts_at":"2026-01-05T13:00:00Z", "series_revision":1,
+        "captures":[{"source":"teams", "external_id":"transcript-1", "segments":[
+            {"start_ms":0,"end_ms":200,"text":"First transcript"}
+        ]}],
+        "ticket_links":[]
+    });
+    assert_eq!(
+        mcp(mcp_occurrence, reader_only, snapshot.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        mcp(path, &reader_id, snapshot.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let mut untrusted_registration = snapshot.clone();
+    untrusted_registration["readers"] = json!([reader_only]);
+    assert_eq!(
+        mcp(mcp_occurrence, &reader_id, untrusted_registration)
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    let written = mcp(mcp_occurrence, &reader_id, snapshot.clone()).await;
+    assert_eq!(written.0, StatusCode::OK);
+    assert!(
+        written.1["node_id"]
+            .as_str()
+            .unwrap()
+            .parse::<i64>()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(
+        mcp(mcp_occurrence, &reader_id, snapshot.clone()).await,
+        written
+    );
+    assert_eq!(viewer(mcp_occurrence, reader_only).await.0, StatusCode::OK);
+
+    desired["importers"] = json!([reader_id, reader_only]);
+    assert_eq!(
+        service("PUT", mcp_series, desired.clone()).await.1["series_revision"],
+        2
+    );
+    assert_eq!(
+        mcp(mcp_occurrence, &reader_id, snapshot.clone()).await.0,
+        StatusCode::CONFLICT
+    );
+    snapshot["series_revision"] = json!(2);
+    assert_eq!(
+        mcp(mcp_occurrence, reader_only, snapshot.clone()).await.0,
+        StatusCode::OK
+    );
+    desired["importers"] = json!([]);
+    assert_eq!(
+        service("PUT", mcp_series, desired).await.1["series_revision"],
+        3
+    );
+    snapshot["series_revision"] = json!(3);
+    assert_eq!(
+        mcp(mcp_occurrence, &reader_id, snapshot).await.0,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
+async fn meeting_import_retains_mentions_until_the_ticket_has_a_canonical_key() {
+    let db = db().await;
+    let secret = "meeting-mentions-fixture-secret-synthetic-material";
+    let callers = callers::CallerSet::new([("hub-meetings", secret)]).unwrap();
+    let signed = app(db.clone(), callers::Callers::from_set(callers));
+    let path = "/api/meetings/mention-fixture/synthetic";
+    let request = |method, path, body: Value| {
+        let signed = signed.clone();
+        async move {
+            let result = signed
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header("content-type", "application/json")
+                        .header(callers::CALLER_HEADER, "hub-meetings")
+                        .header("authorization", format!("Bearer {secret}"))
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = result.status();
+            let bytes = axum::body::to_bytes(result.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or_default(),
+            )
+        }
+    };
+    let registration = json!({
+        "title":"Synthetic mention series", "readers":["fixture-reader"],
+        "binding":{"organizer_id":"fixture-organizer","online_meeting_id":"fixture-meeting","calendar_series_id":"fixture-calendar"}
+    });
+    assert_eq!(
+        request("PUT", "/api/meeting-series/mention-fixture", registration)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let input = json!({
+        "series_revision":1, "title":"Synthetic occurrence", "starts_at":"2026-01-05T13:00:00Z",
+        "captures":[{"source":"teams", "external_id":"part-1", "segments":[{
+            "start_ms":100, "end_ms":250, "text":"Synthetic evidence for pending references"
+        }]}],
+        "ticket_links":[
+            {"legacy_id":"MEET-PENDING-2", "relation":"discussed_in", "capture_id":"part-1", "segment_index":0},
+            {"legacy_id":"MEET-PENDING-1", "relation":"discussed_in", "capture_id":"part-1", "segment_index":0}
+        ]
+    });
+    let expected = json!([
+        {"legacy_id":"MEET-PENDING-1", "relation":"discussed_in", "capture_id":"part-1", "segment_index":0, "start_ms":100},
+        {"legacy_id":"MEET-PENDING-2", "relation":"discussed_in", "capture_id":"part-1", "segment_index":0, "start_ms":100}
+    ]);
+    let imported = request("PUT", path, input.clone()).await;
+    assert_eq!(imported.0, StatusCode::OK);
+    assert_eq!(imported.1["unmatched_tickets"], expected);
+    assert_eq!(request("PUT", path, input.clone()).await, imported);
+    let mut refresh = input.clone();
+    refresh["ticket_links"] = json!([]);
+    refresh["captures"][0]["segments"][0]["embedding"] = json!([0.1, 0.2]);
+    assert_eq!(request("PUT", path, refresh.clone()).await, imported);
+    let (_, detail) = request("GET", path, Value::Null).await;
+    assert_eq!(detail["unmatched_tickets"], expected);
+    assert_eq!(detail["ticket_links"], json!([]));
+
+    crate::ticket_seed::seed(
+        &db,
+        &[(
+            "pending-meeting-ticket.jsonl".into(),
+            r#"{"legacy_id":"MEET-PENDING-1","project":"mention-pg-fixture","summary":"Synthetic pending ticket resolved at creation"}"#.into(),
+        )],
+    )
+    .await
+    .unwrap();
+    let (_, detail) = request("GET", path, Value::Null).await;
+    assert_eq!(detail["unmatched_tickets"], json!([expected[1]]));
+    assert_eq!(detail["ticket_links"][0]["legacy_id"], "MEET-PENDING-1");
+    assert_eq!(detail["ticket_links"][0]["capture_id"], "part-1");
+    assert_eq!(detail["ticket_links"][0]["segment_index"], 0);
+
+    let mut ticket = tx::begin(&db, &tx::Actor::seed("seed:pending-meeting-ticket"))
+        .await
+        .unwrap();
+    sqlx::query("insert into public.tickets (project, code, summary) values ('mention-pg-fixture', 'meet-pending-late-bind', 'Synthetic pending ticket bound after creation')")
+        .execute(&mut *ticket).await.unwrap();
+    sqlx::query("update public.tickets set legacy_id = 'MEET-PENDING-2' where code = 'meet-pending-late-bind'")
+        .execute(&mut *ticket).await.unwrap();
+    ticket.commit().await.unwrap();
+    let (_, detail) = request("GET", path, Value::Null).await;
+    assert_eq!(detail["unmatched_tickets"], json!([]));
+    assert_eq!(detail["ticket_links"].as_array().unwrap().len(), 2);
+    assert_eq!(request("PUT", path, refresh).await.0, StatusCode::OK);
+    let (_, detail) = request("GET", path, Value::Null).await;
+    assert_eq!(detail["ticket_links"].as_array().unwrap().len(), 2);
+
+    let mut ticket = tx::begin(&db, &tx::Actor::seed("seed:pending-meeting-ticket"))
+        .await
+        .unwrap();
+    sqlx::query("insert into public.tickets (project, code, summary, legacy_id) values ('mention-pg-fixture', 'meet-canonical-first', 'Synthetic pending ticket in flight', 'MEET-CANONICAL-FIRST')")
+        .execute(&mut *ticket).await.unwrap();
+    let mut concurrent = input;
+    concurrent["ticket_links"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(1);
+    concurrent["ticket_links"][0]["legacy_id"] = json!("MEET-CANONICAL-FIRST");
+    let other_path = "/api/meetings/mention-fixture/synthetic-parallel";
+    let importing = request("PUT", other_path, concurrent.clone());
+    tokio::pin!(importing);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut importing)
+            .await
+            .is_err()
+    );
+    ticket.commit().await.unwrap();
+    let (status, imported) = importing.await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(imported["unmatched_tickets"], json!([]));
+    let (_, detail) = request("GET", other_path, Value::Null).await;
+    assert_eq!(
+        detail["ticket_links"][0]["legacy_id"],
+        "MEET-CANONICAL-FIRST"
+    );
+
+    let mut meeting = tx::begin(&db, &tx::Actor::seed("seed:pending-meeting-ticket"))
+        .await
+        .unwrap();
+    sqlx::query("select graph.lock_meeting_series_write()")
+        .execute(&mut *meeting)
+        .await
+        .unwrap();
+    sqlx::query("insert into graph.meeting_ticket_mention (series,occurrence,capture_id,segment_index,legacy_id,relation) \
+                 values ('mention-fixture','synthetic-parallel','part-1',0,'MEET-MENTION-FIRST','discussed_in')")
+        .execute(&mut *meeting).await.unwrap();
+    let batch = [(
+        "pending-meeting-ticket.jsonl".into(),
+        concat!(r#"{"legacy_id":"MEET-PENDING-1","project":"mention-pg-fixture","summary":"Synthetic existing ticket with same key"}"#, "\n",
+                r#"{"legacy_id":"MEET-MENTION-FIRST","project":"mention-pg-fixture","summary":"Synthetic ticket for concurrent mention"}"#).into(),
+    )];
+    let seeding = crate::ticket_seed::seed(&db, &batch);
+    tokio::pin!(seeding);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut seeding)
+            .await
+            .is_err()
+    );
+    sqlx::query(
+        "select seq from public.tickets where legacy_id = 'MEET-PENDING-1' for update nowait",
+    )
+    .fetch_one(&mut *meeting)
+    .await
+    .unwrap();
+    meeting.commit().await.unwrap();
+    assert_eq!(seeding.await.unwrap().unwrap()["created"], 1);
+    let (_, detail) = request("GET", other_path, Value::Null).await;
+    assert_eq!(detail["unmatched_tickets"], json!([]));
+    assert_eq!(detail["ticket_links"].as_array().unwrap().len(), 2);
+
+    let owner = owner().await;
+    let mut snapshot = concurrent;
+    snapshot["ticket_links"][0]["legacy_id"] = json!("MEET-CUSTOM-SHAPE");
+    snapshot["ticket_links"][0]["relation"] = json!("decided_in");
+    let shape_path = "/api/meetings/mention-fixture/synthetic-shape";
+    let (status, _) = request("PUT", shape_path, snapshot.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    sqlx::query(
+        "insert into graph.property_definition (account,rel,src_kind,dst_kind,key,descriptor) \
+         values (public.instance_account(),'decided_in','ticket','meeting','classification', \
+                 '{\"type\":\"string\",\"required\":true}')",
+    )
+    .execute(&owner)
+    .await
+    .unwrap();
+    let report = crate::ticket_seed::seed(
+        &db,
+        &[(
+            "pending-meeting-ticket.jsonl".into(),
+            r#"{"legacy_id":"MEET-CUSTOM-SHAPE","project":"mention-pg-fixture","summary":"Synthetic pending ticket with a custom relationship shape"}"#.into(),
+        )],
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(report["created"], 1);
+    let (_, detail) = request("GET", shape_path, Value::Null).await;
+    assert_eq!(detail["ticket_links"], json!([]));
+    assert_eq!(
+        detail["unmatched_tickets"][0]["legacy_id"],
+        "MEET-CUSTOM-SHAPE"
+    );
+
+    snapshot["ticket_links"] = json!([]);
+    snapshot["captures"][0]["segments"][0]["text"] = json!("Synthetic corrected transcript");
+    let (status, updated) = request("PUT", shape_path, snapshot).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(updated["unmatched_tickets"], json!([]));
+    sqlx::query("delete from graph.property_definition where account = public.instance_account() and rel = 'decided_in' and key = 'classification'")
+        .execute(&owner).await.unwrap();
+    let unregister = json!({"title":"Synthetic mention series","readers":[]});
+    assert_eq!(
+        request("PUT", "/api/meeting-series/mention-fixture", unregister)
+            .await
+            .0,
+        StatusCode::OK
     );
 }

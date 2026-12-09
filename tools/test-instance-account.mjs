@@ -10,6 +10,7 @@ import { hasChain, migrationFiles, migrationSql } from './hub-migrations.mjs';
 const { PGlite } = await import(new URL('../.tools/node_modules/@electric-sql/pglite/dist/index.js', import.meta.url));
 const migrations = await migrationFiles();
 const hasMeetings = migrations.some((file) => file.endsWith('_meetings.sql'));
+const hasMeetingMentions = migrations.some((file) => file.endsWith('_meeting_import.sql'));
 const hasOntology = migrations.some((file) => file.endsWith('_graph_ontology.sql'));
 const hasGraphEvents = migrations.some((file) => file.endsWith('_graph_events.sql'));
 const hasOntologyValidation = migrations.some((file) => file.endsWith('_ontology_validation.sql'));
@@ -54,7 +55,9 @@ const countBy = async (sql, tables, account) => {
 await test('every account column defaults to public.instance_account()', async (t) => {
   const { sql } = await fresh(t);
   const tables = await accountTables(sql);
-  assert.equal(tables.length, (hasMeetings ? 24 : 19) + Number(hasOntology) + Number(hasGraphEvents) + Number(hasOntologyValidation), tables.map((x) => x.t).join(' '));
+  const expected = (hasMeetings ? 24 : 19) + Number(hasOntology) + Number(hasGraphEvents)
+    + Number(hasOntologyValidation) + Number(hasMeetingMentions);
+  assert.equal(tables.length, expected, tables.map((x) => x.t).join(' '));
   for (const { t: name, d } of tables) assert.match(d ?? '', /^(public\.)?instance_account\(\)$/, name);
   assert.deepEqual(
     await sql(`SELECT column_default AS d FROM information_schema.columns
@@ -158,6 +161,10 @@ await test('a fresh base with account demo writes demo rows in every table and p
       VALUES ('synthetic', 'first', $1, 'discussed_in', 'cap', 0)`, [a]);
     await sql(`INSERT INTO graph.meeting_ticket_annotation(series, occurrence, ticket_seq, properties)
       VALUES ('synthetic', 'first', $1, '[]')`, [a]);
+    if (hasMeetingMentions) {
+      await sql(`INSERT INTO graph.meeting_ticket_mention(series, occurrence, capture_id, segment_index, legacy_id, relation)
+        VALUES ('synthetic', 'first', 'cap', 0, 'DEMO-17', 'discussed_in')`);
+    }
   }
 
   const demo = await countBy(sql, tables, 'demo');
