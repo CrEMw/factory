@@ -116,6 +116,26 @@ CREATE FUNCTION graph.meeting_knowledge_edge_writable(p_account text, p_src bigi
     )
 $$;
 
+CREATE FUNCTION graph.meeting_knowledge_cue_hash(p_cue jsonb) RETURNS text
+    LANGUAGE sql IMMUTABLE STRICT SET search_path TO 'pg_catalog', 'pg_temp' AS $$
+    SELECT encode(sha256(convert_to(jsonb_build_array(
+        p_cue->'start_ms', p_cue->'end_ms', p_cue->'text'
+    )::text, 'UTF8')), 'hex')
+$$;
+
+CREATE FUNCTION graph.meeting_knowledge_evidence_current(p_account text, p_parent bigint, p_properties jsonb)
+    RETURNS boolean LANGUAGE sql STABLE SET search_path TO 'pg_catalog', 'pg_temp' AS $$
+    SELECT EXISTS (
+        SELECT FROM graph.meeting_occurrence o JOIN graph.meeting_capture c USING (account, series, occurrence)
+        JOIN graph.node n ON (n.account, n.id) = (c.account, c.node_id)
+        WHERE (o.account, o.node_id) = (p_account, p_parent)
+          AND c.external_id = p_properties->>'source_capture_id' AND c.private_owner IS NULL AND n.retired_at IS NULL
+          AND graph.meeting_knowledge_cue_hash(c.segments -> CASE
+              WHEN p_properties->>'source_segment_index' ~ '^[0-9]{1,5}$'
+              THEN (p_properties->>'source_segment_index')::integer END) = p_properties->>'source_cue_sha256'
+    )
+$$;
+
 CREATE FUNCTION graph.guard_meeting_parent() RETURNS trigger
     LANGUAGE plpgsql SET search_path TO 'pg_catalog', 'pg_temp' AS $$
 BEGIN
@@ -132,10 +152,12 @@ FOR EACH ROW EXECUTE FUNCTION graph.guard_meeting_parent();
 REVOKE ALL ON FUNCTION graph.replace_meeting_knowledge_grants(jsonb), graph.meeting_knowledge_readable(text, bigint),
     graph.meeting_knowledge_authorized(text, bigint),
     graph.meeting_knowledge_writable(text, bigint), graph.meeting_knowledge_edge_writable(text, bigint, bigint),
+    graph.meeting_knowledge_cue_hash(jsonb), graph.meeting_knowledge_evidence_current(text, bigint, jsonb),
     graph.guard_meeting_parent() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION graph.replace_meeting_knowledge_grants(jsonb), graph.meeting_knowledge_readable(text, bigint),
     graph.meeting_knowledge_authorized(text, bigint),
-    graph.meeting_knowledge_writable(text, bigint), graph.meeting_knowledge_edge_writable(text, bigint, bigint) TO hub;
+    graph.meeting_knowledge_writable(text, bigint), graph.meeting_knowledge_edge_writable(text, bigint, bigint),
+    graph.meeting_knowledge_cue_hash(jsonb), graph.meeting_knowledge_evidence_current(text, bigint, jsonb) TO hub;
 
 CREATE POLICY meeting_child_read ON graph.node AS RESTRICTIVE FOR SELECT TO hub
 USING (meeting_parent_id IS NULL OR graph.meeting_knowledge_readable(account, meeting_parent_id));

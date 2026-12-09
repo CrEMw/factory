@@ -225,6 +225,8 @@ Supply the current `series_revision` and any of `attendees` (person IDs), `proje
 A ticket link takes a `legacy_id`, a meeting `relation`, and `evidence` with the original part `capture_id` and
 zero-based `segment_index`. An item takes `kind`, a stable `key`, `title`, `description` and the same evidence.
 An action can include `owner_ids`, and a proposal can include `status`. The declared ontology controls the relations.
+Each item retains its original cue fingerprint. Its graph properties report `source_evidence_current: false`
+when a later import changes or removes that cue.
 
 Meeting items and URL references inherit the current series reader access. Replaying a request reuses the same
 records and evidence. Reusing an item key with different content fails the batch. The operation reads the shared

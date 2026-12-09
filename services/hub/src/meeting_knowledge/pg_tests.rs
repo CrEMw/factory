@@ -301,6 +301,7 @@ async fn meeting_knowledge_retries_preserve_source_and_access() {
         assert_eq!(properties["start_ms"], 450);
         assert_eq!(properties["source_capture_id"], "knowledge-shared");
         assert_eq!(properties["source_segment_index"], 1);
+        assert_eq!(properties["source_evidence_current"], true);
         if label == "meeting_proposal" {
             assert_eq!(properties["status"], "Proposed");
         }
@@ -343,7 +344,7 @@ async fn meeting_knowledge_retries_preserve_source_and_access() {
     assert_eq!(stored_snapshot(&owner).await, source_before);
 
     snapshot["series_revision"] = json!(2);
-    let scheduled = request(&app, "PUT", OCCURRENCE, None, snapshot).await;
+    let scheduled = request(&app, "PUT", OCCURRENCE, None, snapshot.clone()).await;
     assert_eq!(scheduled.0, StatusCode::OK, "{}", scheduled.1);
     assert_eq!(read(edge_path, READER).await, after);
 
@@ -377,6 +378,15 @@ async fn meeting_knowledge_retries_preserve_source_and_access() {
         Some("42501")
     );
     generic.rollback().await.unwrap();
+
+    snapshot["captures"][0]["segments"][1]["text"] = json!("A different cue");
+    let edited = request(&app, "PUT", OCCURRENCE, None, snapshot).await;
+    assert_eq!(edited.0, StatusCode::OK, "{}", edited.1);
+    let historical = read(format!("/api/property-graph?id={}", item_ids[0]), READER).await;
+    assert_eq!(
+        historical["items"][0]["properties"]["source_evidence_current"],
+        false
+    );
 
     let cleared = request(
         &app,

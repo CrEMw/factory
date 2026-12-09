@@ -276,11 +276,13 @@ pub(crate) async fn add(
 
     let mut items = Vec::new();
     for item in &input.items {
-        let start_ms = shared_cue(&mut tx, &series, &occurrence, &item.evidence).await?;
+        let (start_ms, source_cue_sha256) =
+            shared_cue(&mut tx, &series, &occurrence, &item.evidence).await?;
         let mut properties = json!({
             "description":item.description,
             "source_capture_id":item.evidence.capture_id,
             "source_segment_index":item.evidence.segment_index,
+            "source_cue_sha256":source_cue_sha256,
             "start_ms":start_ms,
         });
         if let Some(status) = &item.status {
@@ -314,9 +316,10 @@ async fn shared_cue(
     series: &str,
     occurrence: &str,
     cue: &Cue,
-) -> Result<i64, AppError> {
-    sqlx::query_scalar(
-        "select (c.segments->$4->>'start_ms')::bigint from graph.meeting_capture c
+) -> Result<(i64, String), AppError> {
+    sqlx::query_as(
+        "select (c.segments->$4->>'start_ms')::bigint, graph.meeting_knowledge_cue_hash(c.segments->$4)
+         from graph.meeting_capture c
          join graph.node n on (n.account,n.id) = (c.account,c.node_id)
          where c.account = public.instance_account() and c.series = $1 and c.occurrence = $2
            and c.external_id = $3 and c.private_owner is null and n.retired_at is null
