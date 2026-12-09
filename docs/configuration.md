@@ -152,6 +152,26 @@ evidence includes `legacy_id`, `relation`, `capture_id`, `segment_index` and `st
 the Hub attaches the evidence to that ticket if the relation can satisfy the installed ontology. In circle mode this
 mutation is unavailable.
 
+#### Private transcripts
+
+A signed-in reader can attach their own transcript to an existing meeting. Use MCP `mutate` with a write
+claim, the existing `series` and `occurrence` keys, and the transcript's stable `external_id`.
+
+```graphql
+mutation ImportPrivate($series: String!, $occurrence: String!, $input: JSON!) {
+  importPrivateTranscript(series: $series, occurrence: $occurrence, input: $input)
+}
+```
+
+Send `segments` in the same format as a Teams capture. Optional `properties`, `embedding` and `ticket_links` belong
+to the private transcript. Each ticket link takes `legacy_id`, `relation` and `segment_index`. Hub takes ownership
+from the signed-in account. Repeating the import returns the same Base32 transcript `nodeId`.
+
+PostgreSQL row-level security protects the transcript, its graph node and edges, ticket evidence, and transcript
+content including its properties and embeddings. The owner must remain a reader of the series. Other readers
+continue to see the same meeting and its shared transcripts. The scheduled importer sees shared transcripts and
+cannot read private evidence or include it in shared summaries. In circle mode the meeting import APIs are unavailable.
+
 ### Scheduled delivery import
 
 Enable `deliverySync` with a signed `factory-tools` image digest. Its CronJob runs hourly at minute 17 UTC by default.

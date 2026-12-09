@@ -180,6 +180,28 @@ test('a scoped schema exposes only graph operations and discoverable circles', a
   assert.deepEqual(JSON.parse(JSON.stringify(result.data)), { ontology: { scoped: true, circles: ['reviewers'] } });
 });
 
+test('importPrivateTranscript uses the authenticated context for an existing meeting', async () => {
+  const input = {
+    external_id: 'personal-example',
+    segments: [{ start_ms: 0, end_ms: 100, text: 'Example private note' }]
+  };
+  const context = { ...fixture(), async request(method, path, body) {
+    assert.equal(method, 'POST');
+    assert.equal(path, '/api/meetings/planning/first/private-transcripts');
+    assert.deepEqual(body, input);
+    return { series: 'planning', occurrence: 'first', capture_id: 'personal:example',
+      node_id: '2', unmatched_tickets: [] };
+  } } satisfies GraphqlContext;
+  const result = await graphql({ schema: createGraphqlSchema(ontology), contextValue: context,
+    variableValues: { input }, source: `
+      mutation($input: JSON!) {
+        importPrivateTranscript(series: "planning", occurrence: "first", input: $input)
+      }` });
+  assert.equal(result.errors, undefined);
+  assert.deepEqual(result.data?.importPrivateTranscript, { series: 'planning', occurrence: 'first',
+    capture_id: 'personal:example', nodeId: 'AAAAAAAAAAAAE', unmatched_tickets: [] });
+});
+
 test('importMeeting forwards the existing meeting payload with a stable occurrence key', async () => {
   const series = 'planning:review';
   const iCalUid = ' calendar+id ';

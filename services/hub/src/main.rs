@@ -22,6 +22,8 @@ mod people;
 mod pg_tests;
 mod plan;
 mod plan_seed;
+#[cfg(test)]
+mod private_transcript_rls_pg_tests;
 mod property_graph;
 mod query;
 mod seed;
@@ -626,6 +628,11 @@ fn build_app(db: PgPool, callers: callers::Callers, monitor: bool) -> Router {
             "/api/meetings/{series}/{occurrence}",
             get(meetings::detail)
                 .merge(put(meetings::put).layer(DefaultBodyLimit::max(meetings::BODY_LIMIT))),
+        )
+        .route(
+            "/api/meetings/{series}/{occurrence}/private-transcripts",
+            post(meetings::import_private_transcript)
+                .layer(DefaultBodyLimit::max(meetings::BODY_LIMIT)),
         )
         .route("/api/graph", get(graph_view::get_graph))
         .route("/api/delivery-graph", get(delivery_graph::get))

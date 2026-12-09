@@ -399,14 +399,15 @@ mod pg_tests {
         assert_eq!(resumed["items"].as_array().unwrap().len(), 1);
         assert_eq!(resumed["items"][0]["nodeId"], fast_id);
 
-        let mut writer = tx::begin(&db, &Actor::seed("seed:graph-events"))
+        let fixture = PgPool::connect(&scoped_uri).await.unwrap();
+        let mut writer = tx::begin(&fixture, &Actor::seed("seed:graph-events"))
             .await
             .unwrap();
         sqlx::raw_sql(
             "insert into public.tickets (project, code, summary) values ('sample', 'edge-source', 'Task'); \
              with n as (insert into graph.node (kind, key) values ('meeting_series','private') returning id) \
              insert into graph.meeting_series (series, node_id, title, readers, properties) \
-             select 'private', id, 'Private', array['reader'], '[]' from n; \
+             select 'private', id, 'Private', array['reader','colleague'], '[]' from n; \
              with n as (insert into graph.node (kind, key) values ('meeting','private:first') returning id) \
              insert into graph.meeting_occurrence (series, occurrence, node_id, title, starts_at, properties) \
              select 'private', 'first', id, 'Private', now(), '[]' from n; \
@@ -434,6 +435,67 @@ mod pg_tests {
         );
         // The ticket also creates its project node. The series, meeting and edge stay hidden.
         assert_eq!(denied["items"].as_array().unwrap().len(), 4);
+        fixture.close().await;
+
+        let colleague = poll(&db, "colleague", None, 100).await;
+        let mut reader = tx::begin(
+            &db,
+            &Actor {
+                id: "user:reader".into(),
+                kind: "human".into(),
+                meta: None,
+            },
+        )
+        .await
+        .unwrap();
+        let transcript_id: String = sqlx::query_scalar(
+            "insert into graph.meeting_capture (series, occurrence, external_id, source, segments, private_owner)
+             values ('private', 'first', 'personal', 'personal',
+               '[{\"start_ms\":0,\"end_ms\":1,\"text\":\"personal\"}]', 'user:reader')
+             returning node_id::text",
+        )
+        .fetch_one(&mut *reader)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into graph.meeting_ticket (series, occurrence, ticket_seq, relation, capture_id, segment_index)
+             select 'private', 'first', seq, 'discussed_in', 'personal', 0
+             from public.tickets where code = 'edge-source'",
+        )
+        .execute(&mut *reader)
+        .await
+        .unwrap();
+        reader.commit().await.unwrap();
+        let personal = poll(&db, "reader", Some(&allowed["cursor"]), 100).await;
+        let personal = personal["items"].as_array().unwrap();
+        for kind in ["transcript", "edge"] {
+            assert!(
+                personal
+                    .iter()
+                    .any(|e| e["kind"] == kind && e["nodeId"] == transcript_id)
+            );
+        }
+        let teammate = poll(&db, "colleague", Some(&colleague["cursor"]), 100).await;
+        assert_eq!(teammate["items"], json!([]));
+        let (mut teammate, _) = meetings::read_scope(
+            &db,
+            &Caller("hub-web".into()),
+            &Actor {
+                id: "user:colleague".into(),
+                kind: "human".into(),
+                meta: None,
+            },
+        )
+        .await
+        .unwrap();
+        let private_event_count: i64 =
+            sqlx::query_scalar("select count(*) from graph.event where node_id::text = $1")
+                .bind(&transcript_id)
+                .fetch_one(&mut *teammate)
+                .await
+                .unwrap();
+        assert_eq!(private_event_count, 0);
+        teammate.commit().await.unwrap();
 
         sqlx::raw_sql(
             "select public.import_document_repositories('[{\"repo\":\"acme/widget\",\"project\":\"sample\",\"caller\":\"docs-widget\"}]'); \
