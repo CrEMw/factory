@@ -30,7 +30,7 @@ pub(crate) async fn get(
             "a verified sign-in is required",
         ));
     }
-    let catalog = sqlx::query_scalar(
+    let catalog = sqlx::query_scalar(&format!(
         r#"
         select jsonb_build_object(
             'scoped', graph.scoped(),
@@ -52,7 +52,7 @@ pub(crate) async fn get(
                         select jsonb_object_agg(p.key, p.descriptor)
                         from graph.property_definition p
                         where p.account = n.account and p.node_kind = n.kind and graph.visible(p.circle_labels)
-                    ), '{}'::jsonb)
+                    ), '{{}}'::jsonb)
                 ) order by n.kind), '[]'::jsonb)
                 from graph.node_kind n
                 where n.account = (select public.instance_account()) and graph.visible(n.circle_labels)
@@ -66,12 +66,13 @@ pub(crate) async fn get(
                     'single', r.single,
                     'acyclic', r.acyclic,
                     'needs_confirm', r.needs_confirm,
+                    'linkable', ({linkable}),
                     'properties', coalesce((
                         select jsonb_object_agg(p.key, p.descriptor)
                         from graph.property_definition p
                         where p.account = r.account and p.rel = r.rel
                           and p.src_kind = r.src_kind and p.dst_kind = r.dst_kind and graph.visible(p.circle_labels)
-                    ), '{}'::jsonb)
+                    ), '{{}}'::jsonb)
                 ) order by r.rel, r.src_kind, r.dst_kind), '[]'::jsonb)
                 from graph.rel_shape r
                 join graph.node_kind src on (src.account,src.kind) = (r.account,r.src_kind)
@@ -81,7 +82,8 @@ pub(crate) async fn get(
             )
         )
         "#,
-    )
+        linkable = crate::graph::GENERIC_EDGE_LINKABLE,
+    ))
     .fetch_one(&mut *tx)
     .instrument(telemetry::db_span("select ontology catalog"))
     .await
@@ -203,6 +205,17 @@ mod pg_tests {
         assert_eq!(blocks["from"], "ticket");
         assert_eq!(blocks["to"], "ticket");
         assert_eq!(blocks["acyclic"], true);
+        assert_eq!(blocks["linkable"], true);
         assert!(blocks["properties"].is_object());
+        for label in [
+            "contains",
+            "has_transcript",
+            "in_repository",
+            "tracks",
+            "discussed_in",
+        ] {
+            let shape = edges.iter().find(|row| row["label"] == label).unwrap();
+            assert_eq!(shape["linkable"], false, "{label}");
+        }
     }
 }

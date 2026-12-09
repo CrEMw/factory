@@ -80,7 +80,8 @@ async fn meeting_knowledge_retries_preserve_source_and_access() {
          insert into graph.rel_shape (rel,src_kind,dst_kind) values
            ('attended','person','meeting'), ('about','meeting','project'), ('has_material','meeting','document'),
            ('recorded_in','meeting_action','meeting'), ('recorded_in','meeting_decision','meeting'),
-           ('recorded_in','meeting_proposal','meeting'), ('owned_by','meeting_action','person') on conflict do nothing;",
+           ('recorded_in','meeting_proposal','meeting'), ('owned_by','meeting_action','person'),
+           ('knowledge_material_ref','document','document') on conflict do nothing;",
     )
     .execute(&mut *setup)
     .await
@@ -313,6 +314,39 @@ async fn meeting_knowledge_retries_preserve_source_and_access() {
         "https://example.com/knowledge-deck"
     );
     assert_eq!(read(material_path, OUTSIDER).await["total"], 0);
+    let material_link = json!({"from":material,"to":existing_doc,"label":"knowledge_material_ref"});
+    let legacy = request(
+        &app,
+        "POST",
+        "/api/property-graph/edges",
+        Some(IMPORTER),
+        material_link.clone(),
+    )
+    .await;
+    assert_eq!(legacy.0, StatusCode::INTERNAL_SERVER_ERROR);
+    let canonical = request(
+        &app,
+        "POST",
+        "/api/property-graph/edges?representation=graph",
+        Some(IMPORTER),
+        material_link,
+    )
+    .await;
+    assert_eq!(
+        canonical,
+        (
+            StatusCode::FORBIDDEN,
+            json!({"error":"graph_write_not_authorized"})
+        )
+    );
+    assert_eq!(
+        read(
+            "/api/property-graph?kind=edge&label=knowledge_material_ref".into(),
+            IMPORTER
+        )
+        .await["total"],
+        0
+    );
     for owner in [person, co_owner] {
         let owned_by = format!("/api/property-graph?kind=edge&label=owned_by&node={owner}");
         let owned = read(owned_by.clone(), READER).await;

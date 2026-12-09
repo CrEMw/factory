@@ -1,6 +1,5 @@
 import { error } from '@sveltejs/kit';
 import { t } from '#lib/i18n/index';
-import { actorHeaders, hubFetch, missingRoute, type Actor } from '#lib/server/hub';
 import { encodeNodeId } from '#lib/server/node-id';
 
 export type MeetingSummary = {
@@ -81,14 +80,6 @@ function query(params: Record<string, string | number | undefined>): string {
   return search.size ? `?${search}` : '';
 }
 
-export function meetingListPath(params: { series?: string; ticket?: string; offset?: number; limit?: number }): string {
-  return `/api/meetings${query(params)}`;
-}
-
-export function meetingSeriesPath(params: { series?: string; offset?: number; limit?: number }): string {
-  return `/api/meetings/series${query(params)}`;
-}
-
 export function meetingPath(
   series: string,
   occurrence: string,
@@ -97,24 +88,6 @@ export function meetingPath(
   if ([series, occurrence].some((id) => !id || id === '.' || id === '..')) throw new TypeError('Invalid meeting identifier');
   const path = `/api/meetings/${encodeURIComponent(series)}/${encodeURIComponent(occurrence)}`;
   return transcript ? `${path}${query({ include_transcript: 'true', ...transcript })}` : path;
-}
-
-export async function getMeetingJson<T>(
-  fetch: typeof globalThis.fetch, path: string, actor: Actor | undefined, fallbackForOldHub?: T
-): Promise<T> {
-  if (!actor) error(401, t('meetings.signIn'));
-  const response = await hubFetch(fetch, path, { headers: actorHeaders(actor) });
-  if (!response.ok) {
-    if (await missingRoute(response)) {
-      if (fallbackForOldHub !== undefined) return fallbackForOldHub;
-      error(503, t('tickets.error.rollingOut'));
-    }
-    if (response.status === 401 || response.status === 403) error(response.status, t('meetings.accessDenied'));
-    if (response.status === 404) error(404, t('meetings.notFound'));
-    if (response.status === 400) error(400, t('meetings.invalidRequest'));
-    error(502, t('meetings.unavailable'));
-  }
-  return (await response.json()) as T;
 }
 
 export function meetingPageOffset(value: string | null): number {

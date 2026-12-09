@@ -19,6 +19,11 @@ use crate::{AppError, bad, callers::Caller, graph, meetings, transcripts::clean,
 mod pg_tests;
 
 pub(crate) const PATH: &str = "/api/meetings/{series}/{occurrence}/knowledge";
+pub(crate) const GRAPH_EVIDENCE_PROPERTIES: &str =
+    "case when n.meeting_parent_id is not null and n.properties ? 'source_cue_sha256' then
+        jsonb_build_object('source_evidence_current',
+            graph.meeting_knowledge_evidence_current(n.account,n.meeting_parent_id,n.properties))
+        else '{}'::jsonb end";
 
 pub(crate) fn is_route(path: &str) -> bool {
     path.strip_suffix("/knowledge")

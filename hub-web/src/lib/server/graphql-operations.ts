@@ -2,11 +2,11 @@ import { createHash } from 'node:crypto';
 import {
   GraphQLBoolean, GraphQLError, GraphQLInputObjectType, GraphQLInt, GraphQLList, GraphQLNonNull, GraphQLString,
   type GraphQLFieldConfig, type GraphQLFieldConfigArgumentMap, type GraphQLFieldConfigMap,
-  type GraphQLInputFieldConfigMap, type GraphQLInterfaceType
+  type GraphQLInputFieldConfigMap
 } from 'graphql';
 import { GraphJson, type GraphqlContext } from '#lib/server/graphql-schema';
 import { encodeMeetingNodes, meetingPath, type Meeting } from '#lib/server/meetings';
-import { decodeEdgeId, decodeNodeId, encodeEdgeId, encodeNodeId, GraphId } from '#lib/server/node-id';
+import { decodeEdgeId, decodeNodeId, encodeNodeId, GraphId } from '#lib/server/node-id';
 
 type Args = Record<string, unknown>;
 type Field = GraphQLFieldConfig<unknown, GraphqlContext>;
@@ -55,7 +55,7 @@ function encodeMeetingDetail(value: unknown): unknown {
   return Array.isArray(meeting?.captures) ? encodeMeetingNodes(meeting) : value;
 }
 
-export function domainQueries(): Fields {
+export function compatibilityQueries(): Fields {
   return {
     tickets: read(args => withQuery('/api/ticket-page', { status: 'open,doing', ...args }), {
       ...page, project: text, status: text, priority: text, tag: text, q: text, assignee: text, component: text, sort: text
@@ -141,45 +141,12 @@ function write(
   };
 }
 
-export function domainMutations(nodeType: GraphQLInterfaceType, scoped: boolean, canEditOntology: boolean): Fields {
+export function compatibilityMutations(): Fields {
   const properties = { type: GraphJson };
   const requiredInt = { type: new GraphQLNonNull(GraphQLInt) };
-  const graphMutations: Fields = {
-    createNode: { ...write('POST', '/api/property-graph/nodes', {
-      input: input('CreateNodeInput', {
-        label: required, name: required, properties, ...(scoped && { circleLabels: strings, writerCircle: text })
-      })
-    }), type: nodeType },
-    updateNode: { ...write('PATCH', ({ id }) => `/api/property-graph/nodes/${decodeNodeId(id, scoped)}`,
-      { id, input: input('UpdateNodeInput', { name: text, properties }) }), type: nodeType },
-    linkNodes: write('POST', '/api/property-graph/edges', {
-      input: input('LinkNodesInput', { from: id, to: id, label: required, name: text, state: text, properties })
-    }, ({ input }) => {
-      const { from, to, ...fields } = input as Args;
-      return { ...body(fields), from: decodeNodeId(from, scoped), to: decodeNodeId(to, scoped) };
-    }, (value) => {
-      const { id, from, to, ...fields } = value as Args;
-      return { ...fields, id: encodeEdgeId(id), from: encodeNodeId(from), to: encodeNodeId(to) };
-    })
-  };
-  if (canEditOntology) {
-    graphMutations.applyOntology = {
-      ...write('POST', '/api/ontology', {
-        circle: { ...text, description: 'Editable circle, omitted for the installation scope.' },
-        expectedRevision: requiredInt,
-        definitions: { type: new GraphQLNonNull(GraphJson) }
-      }, ({ circle, expectedRevision, definitions }) => ({
-        scope: circle ?? null, expected_revision: expectedRevision, definitions
-      })),
-      description: 'Add ontology definitions in an authorized scope and return its current revision.'
-    };
-  }
-  if (scoped) return graphMutations;
-
   const editable = { project: text, summary: text, body: text, priority: text, tags: strings, assignee: text, components: strings, properties };
   const nodeRef = input('GraphNodeRefInput', { kind: required, key: required });
   return {
-    ...graphMutations,
     importMeeting: {
       ...write('PUT', ({ series, iCalUid }) => {
         const uid = String(iCalUid);

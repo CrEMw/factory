@@ -1,7 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { GraphQLError } from 'graphql';
 import { actorHeaders, hubFetch, parseHubJson, type Actor, type Claim } from '#lib/server/hub';
-import type { GraphChange, GraphqlContext, Ontology } from '#lib/server/graphql-schema';
+import { readGraphNode, type GraphChange, type GraphqlContext, type Ontology } from '#lib/server/graphql-schema';
 
 export type { GraphqlContext } from '#lib/server/graphql-schema';
 
@@ -11,19 +11,23 @@ type ContextOptions = {
   signal?: AbortSignal;
   claim?: Claim;
   actorKind?: 'human' | 'agent';
+  fetchImpl?: typeof fetch;
+  fresh?: boolean;
 };
 
-type ChangePage = { cursor: string; items: GraphChange[] };
+type ChangePage = { cursor: string; items: Omit<GraphChange, 'readNode'>[] };
 
-export function createGraphqlContext({ userId, clientId, signal, claim, actorKind = 'agent' }: ContextOptions): GraphqlContext {
+export function createGraphqlContext({
+  userId, clientId, signal, claim, actorKind = 'agent', fetchImpl = fetch, fresh
+}: ContextOptions): GraphqlContext {
   if (!userId) throw new GraphQLError('Hub sign-in is required', { extensions: { code: 'UNAUTHENTICATED' } });
   const actor: Actor = actorKind === 'agent'
     ? { kind: 'agent', id: `user:${userId}`, meta: { client: clientId || undefined, claim } }
-    : { kind: 'human', id: `user:${userId}` };
+    : { kind: 'human', id: `user:${userId}`, fresh };
   let requests = 0;
 
   const send: GraphqlContext['request'] = async (method, path, body) => {
-    const response = await hubFetch(fetch, path, {
+    const response = await hubFetch(fetchImpl, path, {
       method,
       signal,
       headers: { ...actorHeaders(actor), ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
@@ -62,7 +66,9 @@ export function createGraphqlContext({ userId, clientId, signal, claim, actorKin
       cursor = page.cursor;
       for (const event of page.items) {
         if (signal?.aborted) return;
-        yield event;
+        // Resolve aliases within one event with a single fresh, actor-scoped read.
+        let current: ReturnType<typeof readGraphNode> | undefined;
+        yield { ...event, readNode: () => current ??= readGraphNode(send, event.nodeId) };
       }
       if (page.items.length === 0) {
         try {

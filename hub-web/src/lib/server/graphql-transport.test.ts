@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { mock, test } from 'node:test';
 import { getIntrospectionQuery } from 'graphql';
-import { executeGraphql, handleGraphqlHttp, MAX_GRAPHQL_BODY_BYTES } from '#lib/server/graphql-transport';
+import { executeGraphql, handleGraphqlHttp, isEventStream, MAX_GRAPHQL_BODY_BYTES } from '#lib/server/graphql-transport';
 import { createGraphqlContext, type GraphqlContext } from '#lib/server/graphql-hub';
 
 const origin = 'https://hub.example.com';
@@ -51,6 +51,42 @@ test('standard GraphQL introspection fits the selected field and depth bounds', 
   assert.ok('data' in result, JSON.stringify(result));
   assert.equal(result.errors, undefined);
   assert.ok(result.data?.__schema);
+});
+
+test('typed subscription shares one authorized node read per event across a busy stream', async () => {
+  process.env.HUB_HTTP = 'http://hub.test';
+  delete process.env.HUB_CALLER_SECRET_FILE;
+  const warn = mock.method(console, 'warn', () => {});
+  let delivered = 0;
+  let nodeReads = 0;
+  try {
+    const context = createGraphqlContext({ userId: 'reader', async fetchImpl(input, init) {
+      assert.equal(new Headers(init?.headers).get('x-hub-actor'), 'user:reader');
+      const { pathname, searchParams } = new URL(String(input));
+      if (pathname === '/api/ontology') return Response.json(ontology);
+      if (pathname === '/api/graph-events') {
+        const cursor = String(++delivered);
+        return Response.json({ cursor, items: [{ cursor, kind: 'ticket', nodeId: '1' }] });
+      }
+      assert.equal(pathname, '/api/property-graph');
+      assert.equal(searchParams.get('id'), '1');
+      nodeReads++;
+      return Response.json({ total: 1, items: [{ id: '1', name: 'Visible ticket', label: 'ticket', properties: {} }] });
+    } });
+    const result = await executeGraphql({ query: 'subscription { changes { node { id } same: node { name } } }' }, context);
+    assert.ok(isEventStream(result));
+    for await (const event of result) {
+      assert.equal(event.errors, undefined);
+      assert.deepEqual(JSON.parse(JSON.stringify(event.data)), { changes: {
+        node: { id: '1' }, same: { name: 'Visible ticket' }
+      } });
+      if (delivered === 260) break;
+    }
+    assert.equal(delivered, 260);
+    assert.equal(nodeReads, delivered);
+  } finally {
+    warn.mock.restore();
+  }
 });
 
 test('legacy graph queries and writes preserve exact edge IDs across the HTTP boundary', async () => {

@@ -46,15 +46,16 @@ plus optional `variables` and `operationName`. Agent mutations require `claim.wh
 The authenticated web endpoint also accepts same-origin JSON POST requests at `/api/graphql` and serves subscriptions as SSE.
 
 Use standard `__schema` and `__type` to inspect types generated from the installed ontology. The `ontology` field gives
-the graph labels, directed shapes, confirmation rules and declared property descriptors. In a separate request, use
-`nodes` and `edges` for records. Their `items` have `id`, `name`, `label`, and a JSON `properties` object. An edge has
-`from` and `to` node IDs and can resolve its `source` and `target`. The Hub applies access checks before returning rows
-or counts. Ask `meeting` for authorized transcript content.
+the graph labels, directed shapes, confirmation rules, generic write capabilities and property descriptors. Use `node`,
+`nodes`, and `edges` for typed graph records. An edge has `from` and `to` node IDs and can resolve its `source` and `target`.
+The shared Hub boundary checks access before returning rows or counts.
 
 For `subscribe`, get `changeCursor` with `query` and pass that cursor to `subscription { changes(after: ...) { cursor
 kind nodeId } }`. Keep the cursor of the last event applied and use it to resume. The MCP call waits up to 20 seconds
-for one event. An SSE request can keep receiving events. Events carry visible graph identities so clients can refetch
-current data. Hidden objects and their edges stay out of the stream.
+for one event. An SSE request can keep receiving events. Events carry visible graph identities. Optionally select
+`changes { node { id ... on Ticket { wsjf } } }` for typed current values from the same graph read path. A node that
+has become unavailable resolves to null. Edge events invalidate an endpoint, and clients can refetch its edges.
+Hidden objects and their edges stay out of the stream.
 The Hub checks current access for each event before handing it to the transport. A committed access change takes effect
 at the next check. A frame already handed to the transport may still arrive at the client.
 Events are delivered in publication order. A committed change can be delivered while an earlier transaction is still open.
@@ -63,7 +64,7 @@ a request routed to an older replica may reject a new cursor. Reuse the last cur
 
 GraphQL and MCP use uppercase positional Crockford Base32 (`0123456789ABCDEFGHJKMNPQRSTVWXYZ`) for node and edge IDs.
 For example, the integer key `5998` is published as `5VE`. Treat IDs as opaque strings, including `Node.id`,
-`Edge.id`, edge endpoints and `GraphChange.nodeId`. Reuse them in `node`, `edges`, `updateNode`, `linkNodes`
+`Edge.id`, edge endpoints and `GraphChange.nodeId`. Reuse them in `node`, `edges`, `updateNode`, `connectNodes`
 and, for writable edges in unscoped installations, `unlink`.
 
 Previously issued RFC 4648 IDs, decimal integer keys and raw UUIDs still work as inputs. An all-digit Crockford
@@ -83,16 +84,30 @@ catalog. PostgreSQL enforces declared types and rejects missing or null required
 to a populated type in the same transaction as its backfill.
 
 To enable generic writes for a custom node label, the installation owner adds its `(account, kind)` to
-`graph.node_write_policy`. Call `createNode(input: { label, name, properties })` and
-`updateNode(id: ..., input: { name, properties })` through GraphQL. Both return a typed `Node`. `updateNode`
-merges supplied property keys and keeps values that were omitted. Built-in labels retain their domain operations.
-Use the optional `properties` object on `createTicket` and `updateTicket` for additional ticket properties.
+`graph.node_write_policy`. Use `createNode` and `updateNode` for writable types, and `connectNodes` for linkable shapes.
+The same property declarations generate typed output fields and the corresponding `typedProperties` inputs. Use the
+node label as the input branch for nodes and the lower-camel-case GraphQL edge type for edges. `updateNode` merges
+supplied properties and keeps omitted values. The Hub checks the target shape, record permissions, and required fields
+when writing. The `writable` and `linkable` catalog fields help clients choose an operation. The result uses the same
+typed `Node` or `Edge` as a graph read.
 
-Hub modules supply native fields in the graph read model. The ontology declares their types and marks them
-`readOnly` for generic property writes. GraphQL uses the same generator for native and custom fields.
+Domain modules and source adapters own canonical values, relationships, and business rules. The ontology declares
+public types, relationship shapes, field types, and access rules. Property metadata distinguishes `NATIVE` values
+supplied by a module from `PROPERTIES` stored on graph records. The generator publishes both using the same read path.
+Native properties are `readOnly` for generic writes. A new calculation belongs in its module, which supplies the
+result in the authorized graph view. A normal type or field uses declarations and the existing GraphQL operations.
+
 The planning module supplies `Ticket.wsjf` as a nullable `Int` in hundredths. It uses the current scoring
 inputs and effort estimate and returns null until both exist. Read it with `node`, `nodes`, or a typed edge endpoint.
-`setWsjf` and `setEstimate` edit the planning inputs.
+`setWsjf` and `setEstimate` edit the planning inputs. Both publish a ticket invalidation after commit.
+
+#### Compatibility operations
+
+The JSON `properties` inputs and `linkNodes` receipt stay available for existing clients. Ticket, planning, delivery,
+document, mailbox, and meeting JSON operations retain their established arguments and response shapes. The browser
+meeting pages call those operations through the same authenticated GraphQL executor as MCP. Use the generic typed
+graph operations for new graph clients. Migrate each caller to a typed equivalent before removing its compatibility
+operation. Scheduled source adapters keep their signed ingestion contracts and write through the Hub domain modules.
 
 #### Circles in one home
 
