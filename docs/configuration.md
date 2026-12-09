@@ -205,6 +205,10 @@ The browser and MCP read one shared Teams transcript and one `has_transcript` ed
 The oldest visible source part supplies the graph node ID. Other active part IDs still resolve to that transcript
 and can filter its edges. Imports continue to address the original source parts by their `external_id`.
 
+The Hub transcript module owns source parts, logical IDs, timeline paging, and visibility. The Teams adapter
+defines grouping and retry equivalence, and the worker's Teams adapter reads Microsoft Graph and VTT. Scheduled
+imports and `importMeeting` use the same Hub part import contract and existing graph operations.
+
 The meeting response paginates the shared Teams cues together in part order, then by the original cue index.
 Parts use the recording start, artifact creation time, or stable node order as available. Each part keeps its graph node ID, source ID,
 properties and starting position in the combined timeline (`segment_offset`). Each cue keeps its source

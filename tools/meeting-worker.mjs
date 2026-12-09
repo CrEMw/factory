@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
-import { collectMeetingTranscripts, getGraphAccessToken, loadMeetingManifest, parseHubMeetingSeries } from './meeting-sync.mjs';
+import {
+  collectTeamsTranscripts, getGraphAccessToken, loadMeetingManifest, parseHubMeetingSeries, teamsCaptureForRevision,
+} from './meeting-sync.mjs';
 import { createEmbeddingClient, enrichMeeting, meetingRevision } from './meeting-enrich.mjs';
 
 const hubOrigin = 'http://hub-service:8000';
@@ -39,12 +41,15 @@ async function ticketCatalog(hub, project) {
   return tickets.sort((a, b) => a.legacy_id.localeCompare(b.legacy_id));
 }
 
-export async function publishMeetings({ meetings, ticketProject, model, dimensions, embed, secret, fetchImpl = fetch }) {
+export async function publishMeetings({
+  meetings, ticketProject, model, dimensions, embed, secret, fetchImpl = fetch,
+  captureForRevision = teamsCaptureForRevision,
+}) {
   if (!meetings.length) return { published: 0, unchanged: 0, failed: 0 };
   const hub = client(secret, fetchImpl);
   const catalog = await ticketCatalog(hub, ticketProject);
   const catalogRevision = createHash('sha256').update(JSON.stringify(catalog)).digest('hex');
-  const options = { model, dimensions, ticketProject, embed };
+  const options = { model, dimensions, ticketProject, embed, captureForRevision };
   let published = 0;
   let unchanged = 0;
   let failed = 0;
@@ -59,7 +64,7 @@ export async function publishMeetings({ meetings, ticketProject, model, dimensio
         unchanged += 1;
         continue;
       }
-      const document = await enrichMeeting(payload, catalog, options);
+      const document = await enrichMeeting(payload, catalog, { ...options, sourceRevision: revision });
       document.properties.push({ key: 'ticket_catalog_revision', value: catalogRevision });
       await hub(path, document);
       published += 1;
@@ -87,7 +92,7 @@ export async function runMeetingSync({ manifest, secret, fetchImpl = fetch, getA
   if (!active.length) return { published: 0, unchanged: 0, failed: 0, unavailable: 0 };
 
   const graphToken = await getAccessToken({ fetchImpl });
-  const { meetings, skipped } = await collectMeetingTranscripts({ ...manifest, series: active },
+  const { meetings, skipped } = await collectTeamsTranscripts({ ...manifest, series: active },
     { token: graphToken, fetchImpl, now });
   if (graphOwned) {
     const revisions = new Map(active.map(({ key, series_revision }) => [key, series_revision]));

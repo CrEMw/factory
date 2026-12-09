@@ -32,6 +32,7 @@ mod seed;
 mod telemetry;
 mod ticket_seed;
 mod tracker;
+mod transcripts;
 mod tx;
 
 use std::net::SocketAddr;
@@ -633,7 +634,7 @@ fn build_app(db: PgPool, callers: callers::Callers, monitor: bool) -> Router {
         )
         .route(
             "/api/meetings/{series}/{occurrence}/private-transcripts",
-            post(meetings::import_private_transcript)
+            post(transcripts::import_private_transcript)
                 .layer(DefaultBodyLimit::max(meetings::BODY_LIMIT)),
         )
         .route("/api/graph", get(graph_view::get_graph))

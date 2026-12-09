@@ -4532,6 +4532,32 @@ async fn meeting_import_retries_reconcile_and_respect_readers() {
     assert_eq!(updated["segments"][3]["end_ms"], 400);
     assert_eq!(linked_coordinates(&changed), [("transcript-1".into(), 0)]);
 
+    let mut other_capture = snapshot.clone();
+    other_capture["captures"] = json!([{
+        "source":"fixture-recorder", "external_id":"standalone-capture",
+        "properties":[{"key":"capture_started_at","value":"2026-01-05T13:00:00Z"}],
+        "segments":[{"start_ms":100,"end_ms":250,"text":"Standalone cue"}]
+    }]);
+    other_capture["ticket_links"] = json!([]);
+    assert_eq!(service("PUT", mcp_occurrence, other_capture).await, written);
+    let (status, combined) = viewer(&detail_path, reader_only).await;
+    assert_eq!(status, StatusCode::OK, "{combined}");
+    let captures = combined["captures"].as_array().unwrap();
+    assert_eq!(captures.len(), 2);
+    assert!(captures.contains(updated));
+    let standalone = captures
+        .iter()
+        .find(|capture| capture["source"] == "fixture-recorder")
+        .unwrap();
+    assert_ne!(standalone["node_id"], canonical_id);
+    assert!(standalone.get("parts").is_none());
+    assert_eq!(
+        standalone["segments"],
+        json!([
+            {"start_ms":100,"end_ms":250,"speaker":null,"text":"Standalone cue","properties":[]}
+        ])
+    );
+
     desired["importers"] = json!([reader_id, reader_only]);
     assert_eq!(
         service("PUT", mcp_series, desired.clone()).await.1["series_revision"],

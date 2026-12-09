@@ -1,3 +1,4 @@
+// Scheduled Teams source adapter. Produces the Hub's meeting import payload from Microsoft Graph.
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 
@@ -146,6 +147,16 @@ function graphTime(value) {
 const pathId = (value) => encodeURIComponent(value);
 const occurrenceKey = (uid) => createHash('sha256').update(uid).digest('hex');
 
+export function teamsCaptureForRevision(capture) {
+  // Learning when an already imported Teams artifact was created does not invalidate its embeddings.
+  if (capture.source !== 'teams') return capture;
+  const properties = capture.properties?.filter(({ key }) => key !== 'capture_created_at');
+  if (!properties || properties.length === capture.properties.length) return capture;
+  if (properties.length) return { ...capture, properties };
+  const { properties: _createdAt, ...content } = capture;
+  return content;
+}
+
 function safeSourceUrl(value) {
   if (typeof value !== 'string') return undefined;
   try {
@@ -205,7 +216,7 @@ function matchCaptures(events, rows) {
   return byOccurrence;
 }
 
-export async function collectMeetingTranscripts(manifest, { token, fetchImpl = fetch, now = new Date() } = {}) {
+export async function collectTeamsTranscripts(manifest, { token, fetchImpl = fetch, now = new Date() } = {}) {
   validateManifest(manifest);
   validateSeries(manifest.series);
   if (!isText(token)) throw new Error('A Microsoft Graph access token is required');
@@ -306,3 +317,5 @@ export async function collectMeetingTranscripts(manifest, { token, fetchImpl = f
   }
   return { meetings, skipped };
 }
+
+export { collectTeamsTranscripts as collectMeetingTranscripts };

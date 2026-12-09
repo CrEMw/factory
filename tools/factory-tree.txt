@@ -291,7 +291,6 @@ services/hub/src/logins.rs
 services/hub/src/mailbox.rs
 services/hub/src/main.rs
 services/hub/src/meetings.rs
-services/hub/src/meetings/private.rs
 services/hub/src/migrations.rs
 services/hub/src/ontology.rs
 services/hub/src/ontology_edits_pg_tests.rs
@@ -306,6 +305,11 @@ services/hub/src/seed.rs
 services/hub/src/telemetry.rs
 services/hub/src/ticket_seed.rs
 services/hub/src/tracker.rs
+services/hub/src/transcripts.rs
+services/hub/src/transcripts/graph.rs
+services/hub/src/transcripts/import.rs
+services/hub/src/transcripts/private.rs
+services/hub/src/transcripts/teams.rs
 services/hub/src/tx.rs
 services/rust-toolchain.toml
 tools/Dockerfile
