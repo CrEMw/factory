@@ -586,6 +586,11 @@ mod handoff_pg_tests {
                 "acknowledged",
             ),
             (
+                json!({"transition":"attach_evidence","event_key":"attach-1",
+                    "evidence":[{"kind":"pull_request","source_ref":evidence,"revision":source_revision}]}),
+                "acknowledged",
+            ),
+            (
                 json!({"transition":"completed","event_key":"done-1",
                 "evidence":[{"kind":"pull_request","source_ref":evidence,"revision":source_revision},
                     {"kind":"verification","source_ref":"https://example.com/check/1","revision":source_revision}]}),
@@ -608,7 +613,7 @@ mod handoff_pg_tests {
                 .fetch_one(&mut *reader)
                 .await
                 .unwrap();
-        assert_eq!(count, 7);
+        assert_eq!(count, 8);
         let relations: Vec<String> =
             sqlx::query_scalar("select rel from graph.edge where src=$1 order by rel")
                 .bind(queued.id.parse::<i64>().unwrap())

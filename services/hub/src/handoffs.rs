@@ -1,6 +1,7 @@
 //! Owns the graph handoff, its delivery outbox, and the transition journal.
 
 use anyhow::Context;
+use aws_lc_rs::digest::{SHA256, digest};
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -27,7 +28,8 @@ struct Request {
     message_ref: String,
     message_author: Option<String>,
     message_at: DateTime<Utc>,
-    message_text: String,
+    message_text: Option<String>,
+    message_sha256: Option<String>,
     decision: Option<String>,
     decision_ref: Option<String>,
     reason: Option<String>,
@@ -40,6 +42,7 @@ enum Transition {
     Accepted,
     Delivered,
     Acknowledged,
+    AttachEvidence,
     Completed,
     Released,
     RetryProvenUnsent,
@@ -52,6 +55,7 @@ impl Transition {
             Self::Accepted => ("accepted", "dispatching", "accepted"),
             Self::Delivered => ("delivered", "accepted", "delivered"),
             Self::Acknowledged => ("acknowledged", "delivered", "acknowledged"),
+            Self::AttachEvidence => ("attach_evidence", "", ""),
             Self::Completed => ("completed", "acknowledged", "completed"),
             Self::Released => ("released", "completed", "released"),
             Self::RetryProvenUnsent => ("retry_proven_unsent", "dispatching", "queued"),
@@ -178,6 +182,13 @@ pub(crate) async fn queue(
     let value = Value::Object(properties);
     let req: Request =
         serde_json::from_value(value.clone()).map_err(|_| bad("invalid handoff request"))?;
+    let message_digest = req.message_text.as_ref().map(|message| {
+        digest(&SHA256, message.as_bytes())
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    });
     if !bounded(&req.request_key, 128)
         || !has_reason(actor, req.reason.as_deref())
         || !bounded(&req.ticket_code, 20)
@@ -189,8 +200,20 @@ pub(crate) async fn queue(
             .message_author
             .as_deref()
             .is_some_and(|author| !bounded(author, 512))
-        || req.message_text.trim().is_empty()
-        || req.message_text.len() > 24_000
+        || req
+            .message_text
+            .as_deref()
+            .is_some_and(|text| text.trim().is_empty() || text.len() > 24_000)
+        || req.message_sha256.as_deref().is_some_and(|hash| {
+            hash.len() != 64
+                || !hash
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                || message_digest
+                    .as_deref()
+                    .is_some_and(|computed| computed != hash)
+        })
+        || (req.message_text.is_none() && req.message_sha256.is_none())
         || !match (&req.decision, &req.decision_ref) {
             (None, None) => true,
             (Some(decision), Some(reference)) => bounded(decision, 512) && bounded(reference, 512),
@@ -251,9 +274,18 @@ pub(crate) async fn queue(
         json!({"source_ref": req.destination_session}),
     )
     .await?;
-    let msg = node(&mut tx, &actor.id, &anchor, "work_message", &req.message_ref, "Requesting message",
-        json!({"source_ref":req.message_ref, "message_text":req.message_text, "message_at":req.message_at,
-            "source_author":req.message_author, "submitted_by":actor.id})).await?;
+    let msg = node(
+        &mut tx,
+        &actor.id,
+        &anchor,
+        "work_message",
+        &req.message_ref,
+        "Requesting message",
+        json!({"source_ref":req.message_ref, "message_text":req.message_text,
+            "message_sha256":message_digest.or(req.message_sha256), "message_at":req.message_at,
+            "source_author":req.message_author, "submitted_by":actor.id}),
+    )
+    .await?;
     for (from, to, rel) in [
         (h, anchor.id, "handoff_ticket"),
         (h, msg, "handoff_request"),
@@ -333,7 +365,7 @@ pub(crate) async fn advance(
         })
         || (matches!(
             change.transition,
-            Transition::Completed | Transition::Released
+            Transition::AttachEvidence | Transition::Completed | Transition::Released
         ) && change.evidence.is_empty())
         || (matches!(
             change.transition,
@@ -371,10 +403,15 @@ pub(crate) async fn advance(
         tx.commit().await.map_err(db_error)?;
         return Ok(record);
     }
-    if current != from && !(change.transition == Transition::Delivered && current == "dispatching")
+    let to = if change.transition == Transition::AttachEvidence {
+        current.as_str()
+    } else if current == from
+        || (change.transition == Transition::Delivered && current == "dispatching")
     {
+        to
+    } else {
         return Err(conflict("handoff is not in the required delivery state"));
-    }
+    };
     let anchor = Anchor {
         id: work_ticket,
         project: String::new(),
