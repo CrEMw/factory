@@ -223,6 +223,9 @@ fn push_where(b: &mut QueryBuilder<'_, Postgres>, f: &Filters, skip_status: bool
     }
     if f.ready {
         b.push(READY);
+        if crate::migrations::uses_baseline() {
+            b.push(" and plan.ticket_readiness(public.instance_account(), tickets.seq)->'start_missing' = '[]'::jsonb");
+        }
     }
     match &f.assignee {
         None => {}
@@ -701,6 +704,11 @@ mod tests {
             "{sql}"
         );
         assert!(sql.contains("gt.ticket_seq = tickets.seq and o.status in ('open', 'doing'))"));
+        if crate::migrations::uses_baseline() {
+            assert!(sql.contains(
+                "plan.ticket_readiness(public.instance_account(), tickets.seq)->'start_missing'"
+            ));
+        }
     }
 
     #[test]

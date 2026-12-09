@@ -158,6 +158,8 @@ pub fn build(input: &PlanInput, today: HalfDay, cfg: &PlanConfig) -> Net {
             info.umbrella = true;
             flag(&mut info.flags, "umbrella");
             net.umbrellas.insert(seq, leaves(seq));
+        } else if input.unadmitted.contains(&seq) {
+            flag(&mut info.flags, "readiness_missing");
         } else {
             let (a, s, fl) = durations(t, cfg);
             info.a = Some(a);
@@ -259,6 +261,36 @@ pub fn build(input: &PlanInput, today: HalfDay, cfg: &PlanConfig) -> Net {
         }
     }
 
+    // Keep an unadmitted predecessor in the real dependency topology. Its unfinished
+    // successors need its date before they can be given a date of their own.
+    let mut withheld = input.unadmitted.clone();
+    if !withheld.is_empty() {
+        let mut successors = BTreeMap::<Seq, Vec<Seq>>::new();
+        for (&seq, predecessors) in &blockers {
+            if active(seq) {
+                for &predecessor in predecessors {
+                    successors.entry(predecessor).or_default().push(seq);
+                }
+            }
+        }
+        let mut pending: Vec<_> = withheld.iter().copied().collect();
+        while let Some(seq) = pending.pop() {
+            for &successor in successors.get(&seq).into_iter().flatten() {
+                if withheld.insert(successor) {
+                    pending.push(successor);
+                }
+            }
+        }
+        for seq in withheld.difference(&input.unadmitted) {
+            let info = net.info.get_mut(seq).expect("info");
+            info.a = None;
+            info.a_full = None;
+            info.s = None;
+            flag(&mut info.flags, "blocked_by_readiness");
+        }
+    }
+    let schedulable = |s: Seq| active(s) && !withheld.contains(&s);
+
     // Readiness by all blockers (inside the scope and outside it).
     let status_of = |s: Seq| {
         tasks
@@ -273,7 +305,7 @@ pub fn build(input: &PlanInput, today: HalfDay, cfg: &PlanConfig) -> Net {
             bs.iter()
                 .any(|&b| !status_of(b).is_some_and(Status::finished))
         });
-        info.ready = is_leaf(seq)
+        info.ready = schedulable(seq)
             && t.status == Status::Open
             && !open_blockers
             && snb.is_none_or(|d| d <= today);
@@ -282,6 +314,9 @@ pub fn build(input: &PlanInput, today: HalfDay, cfg: &PlanConfig) -> Net {
     // An edge into doing from an unfinished blocker is excluded from the schedule.
     let mut sched: BTreeSet<(Seq, Seq)> = BTreeSet::new();
     for &(x, y) in &edges {
+        if !schedulable(x) || !schedulable(y) {
+            continue;
+        }
         if tasks[&y].status == Status::Doing {
             net.ignored.push(IgnoredEdge {
                 src: x,
@@ -299,7 +334,7 @@ pub fn build(input: &PlanInput, today: HalfDay, cfg: &PlanConfig) -> Net {
     let mut release: BTreeMap<Seq, HalfDay> = BTreeMap::new();
     for &(e, y) in &ext_edges {
         let ext = external[&e];
-        if ext.status.finished() || !active(y) {
+        if ext.status.finished() || !schedulable(y) {
             continue;
         }
         let info = net.info.get_mut(&y).expect("info");
@@ -322,7 +357,7 @@ pub fn build(input: &PlanInput, today: HalfDay, cfg: &PlanConfig) -> Net {
     }
 
     // Cycles: tasks of non-trivial components are excluded, the rest of the network is planned.
-    let act: BTreeSet<Seq> = tasks.keys().copied().filter(|&s| active(s)).collect();
+    let act: BTreeSet<Seq> = tasks.keys().copied().filter(|&s| schedulable(s)).collect();
     let mut succ: BTreeMap<Seq, BTreeSet<Seq>> =
         act.iter().map(|&s| (s, BTreeSet::new())).collect();
     for &(x, y) in &sched {

@@ -62,6 +62,8 @@ export const ru = {
   'plan.flag.late': 'опаздывает',
   'plan.flag.multitasking': 'несколько задач в работе',
   'plan.flag.placement_unconverged': 'размещение не сошлось',
+  'plan.flag.readiness_missing': 'не заполнены обязательные данные для планирования',
+  'plan.flag.blocked_by_readiness': 'у предшественника не заполнены обязательные данные для планирования',
   'plan.flag.scope_change': 'добавлена после базы',
   'plan.flag.started_while_blocked': 'начата при открытом блокере',
   'plan.flag.umbrella': 'зонтик',

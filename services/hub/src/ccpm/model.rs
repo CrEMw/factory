@@ -130,6 +130,9 @@ pub struct PlanInput {
     pub blocks: Vec<BlockEdge>,
     #[serde(default)]
     pub external: Vec<ExternalIn>,
+    /// Leaves with an enabled policy and unmet planning inputs. Keep their edges for readiness.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub unadmitted: BTreeSet<Seq>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

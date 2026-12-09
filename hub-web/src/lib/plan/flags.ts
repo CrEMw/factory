@@ -17,6 +17,8 @@ const FLAGS = [
   'late',
   'multitasking',
   'placement_unconverged',
+  'readiness_missing',
+  'blocked_by_readiness',
   'scope_change',
   'started_while_blocked',
   'umbrella',

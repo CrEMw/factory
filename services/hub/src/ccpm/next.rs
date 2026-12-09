@@ -1,6 +1,6 @@
 //! An assignee's next task across all scopes (rule 13) and the resource buffer (rule 12).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -61,12 +61,21 @@ impl Cand<'_> {
 }
 
 /// Next task: doing (several = `multitasking`, by seq), otherwise the best ready open task.
-pub fn next_task(assignee: &str, plans: &[Plan], outside: &[OutsideTask]) -> NextTask {
+pub fn next_task(
+    assignee: &str,
+    plans: &[Plan],
+    outside: &[OutsideTask],
+    unavailable: &BTreeSet<Seq>,
+) -> NextTask {
     let mut cands: Vec<Cand> = Vec::new();
     let mut doing: BTreeMap<Seq, (&str, Option<Seq>)> = BTreeMap::new();
     for p in plans {
         for t in &p.tasks {
-            if t.assignee.as_deref() != Some(assignee) {
+            if t.assignee.as_deref() != Some(assignee)
+                || unavailable.contains(&t.seq)
+                || t.flags.contains("readiness_missing")
+                || t.flags.contains("blocked_by_readiness")
+            {
                 continue;
             }
             if t.status == Status::Doing {
@@ -90,7 +99,10 @@ pub fn next_task(assignee: &str, plans: &[Plan], outside: &[OutsideTask]) -> Nex
             }
         }
     }
-    for t in outside.iter().filter(|t| t.assignee == assignee) {
+    for t in outside
+        .iter()
+        .filter(|t| t.assignee == assignee && !unavailable.contains(&t.seq))
+    {
         if t.status == Status::Doing {
             doing.entry(t.seq).or_insert((&t.code, None));
         } else if t.ready && t.status == Status::Open {

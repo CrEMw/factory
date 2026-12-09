@@ -17,6 +17,8 @@ export default {
   'plan.flag.late': 'late',
   'plan.flag.multitasking': 'several tasks in progress',
   'plan.flag.placement_unconverged': 'placement did not converge',
+  'plan.flag.readiness_missing': 'missing required planning inputs',
+  'plan.flag.blocked_by_readiness': 'a predecessor is missing required planning inputs',
   'plan.flag.scope_change': 'added after the baseline',
   'plan.flag.started_while_blocked': 'started while a blocker was open',
   'plan.flag.umbrella': 'umbrella',

@@ -1147,6 +1147,337 @@ async fn ok(app: &Router, method: &str, uri: &str, kind: &str, body: Value) -> V
     out
 }
 
+#[tokio::test]
+#[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
+async fn project_readiness_gates_execution_without_hiding_intake() {
+    if migrations::Source::from_env().unwrap() != migrations::Source::Baseline {
+        return;
+    }
+
+    let db = db().await;
+    let app = app(db.clone(), callers::Callers::default());
+    let admin = owner().await;
+    sqlx::query("insert into plan.readiness_policy (project) values ('readiness-fixture')")
+        .execute(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
+    new_person(&app, "readiness-fixture-user").await;
+    let code = new_ticket(
+        &app,
+        "Readiness intake",
+        json!({
+            "project":"readiness-fixture", "assignee":"readiness-fixture-user"
+        }),
+    )
+    .await;
+    let ticket_path = format!("/api/tickets/{code}");
+    let intake = || {
+        ok(
+            &app,
+            "GET",
+            "/api/ticket-page?project=readiness-fixture",
+            "agent",
+            Value::Null,
+        )
+    };
+    let ready = || {
+        ok(
+            &app,
+            "GET",
+            "/api/ticket-page?project=readiness-fixture&ready=true",
+            "agent",
+            Value::Null,
+        )
+    };
+    let next = || {
+        ok(
+            &app,
+            "GET",
+            "/api/next?person=readiness-fixture-user",
+            "agent",
+            Value::Null,
+        )
+    };
+    let detail = || ok(&app, "GET", &ticket_path, "agent", Value::Null);
+    let patch = |body| call(&app, "PATCH", &ticket_path, "agent", body);
+    let transition = |status| patch(json!({"status":status}));
+    let contains = |page: Value, ticket: &str| {
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["code"] == ticket)
+    };
+    let conflict = |(status, error): (StatusCode, Value), missing: &[&str]| {
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["missing"], json!(missing), "{error}");
+    };
+    let transitioned = |(status, ticket): (StatusCode, Value), expected| {
+        assert!(status.is_success(), "{status} {ticket}");
+        assert_eq!(ticket["status"], expected);
+    };
+
+    let backlog = ok(
+        &app,
+        "GET",
+        "/api/backlog?project=readiness-fixture",
+        "agent",
+        Value::Null,
+    )
+    .await;
+    assert!(contains(backlog, &code));
+    assert!(contains(intake().await, &code));
+    assert!(!contains(ready().await, &code));
+    assert_eq!(next().await["code"], Value::Null);
+    conflict(
+        transition("doing").await,
+        &[
+            "intent",
+            "definition_of_done",
+            "dependencies_declared",
+            "cost_of_delay",
+            "story_points",
+        ],
+    );
+
+    let signed = crate::app(
+        db.clone(),
+        callers::Callers::from_set(
+            callers::CallerSet::new([("hub-web", "readiness-fixture-auth-test-material")]).unwrap(),
+        ),
+    );
+    let graph_id: String = sqlx::query_scalar(
+        "select g.node_id::text from graph.ticket g join tickets t on t.seq=g.ticket_seq \
+         where g.account=public.instance_account() and t.code=$1",
+    )
+    .bind(&code)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    let projection = || async {
+        let response = signed
+            .clone()
+            .oneshot(
+                Request::get(format!(
+                    "/api/property-graph?kind=node&label=ticket&id={graph_id}"
+                ))
+                .header(callers::CALLER_HEADER, "hub-web")
+                .header(
+                    "authorization",
+                    "Bearer readiness-fixture-auth-test-material",
+                )
+                .header(tx::ACTOR_KIND_HEADER, "human")
+                .header(tx::ACTOR_HEADER, "user:readiness-fixture-user")
+                .body(Body::empty())
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let page: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(page["total"], 1);
+        page["items"][0]["properties"]["readiness"].clone()
+    };
+    let readiness = projection().await;
+    assert_eq!(readiness["enforced"], true);
+    assert!(
+        readiness["planning_missing"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("intent")),
+        "{readiness}"
+    );
+    assert!(
+        readiness["start_missing"]
+            .as_array()
+            .is_some_and(|missing| !missing.is_empty()),
+        "{readiness}"
+    );
+
+    transitioned(
+        patch(json!({"properties":{
+            "intent":"Make the status endpoint publish the verified state.",
+            "definition_of_done":["Endpoint returns the proper state","Regression test passes"],
+        }}))
+        .await,
+        "open",
+    );
+    let wsjf = format!("{ticket_path}/wsjf");
+    ok(
+        &app,
+        "PUT",
+        &wsjf,
+        "agent",
+        json!({"business_value":5,"time_criticality":3,"risk_opportunity":2}),
+    )
+    .await;
+    conflict(
+        transition("doing").await,
+        &["dependencies_declared", "story_points"],
+    );
+    let estimate = format!("{ticket_path}/estimate");
+    ok(&app, "PUT", &estimate, "agent", json!({"effort_sp":5})).await;
+    conflict(transition("doing").await, &["dependencies_declared"]);
+    transitioned(
+        patch(json!({"properties":{"dependencies_declared":true}})).await,
+        "open",
+    );
+    assert!(contains(ready().await, &code));
+    assert_eq!(next().await["code"], code);
+    let readiness = projection().await;
+    assert_eq!(readiness["planning_missing"], json!([]));
+    assert_eq!(readiness["start_missing"], json!([]));
+    assert_eq!(
+        readiness["ccpm_missing"],
+        json!(["aggressive_hd"]),
+        "{readiness}"
+    );
+    let (status, plan_error) =
+        call(&app, "POST", "/api/scopes", "agent", json!({"root":code})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{plan_error}");
+    assert_eq!(
+        plan_error,
+        json!({"error":"scope_not_ready","tickets":[{"code":code,"missing":["aggressive_hd"]}]})
+    );
+    transitioned(transition("doing").await, "doing");
+    transitioned(transition("open").await, "open");
+
+    let blocker = new_ticket(
+        &app,
+        "Unfinished predecessor",
+        json!({"project":"readiness-default"}),
+    )
+    .await;
+    let predecessor = ok(
+        &app,
+        "POST",
+        "/api/edges",
+        "human",
+        json!({
+            "src":{"kind":"ticket","key":blocker},"rel":"blocks","dst":{"kind":"ticket","key":code}
+        }),
+    )
+    .await;
+    assert_eq!(predecessor["state"], "confirmed");
+    conflict(transition("doing").await, &["unfinished_predecessor"]);
+    assert!(!contains(ready().await, &code));
+    assert_eq!(next().await["code"], Value::Null);
+    let blocker_path = format!("/api/tickets/{blocker}");
+    ok(
+        &app,
+        "PATCH",
+        &blocker_path,
+        "agent",
+        json!({"status":"done"}),
+    )
+    .await;
+    transitioned(transition("doing").await, "doing");
+    conflict(transition("done").await, &["definition_of_done_evidence"]);
+    conflict(
+        patch(
+            json!({"status":"done","properties":{"definition_of_done_evidence":{
+                "Endpoint returns the proper state":"https://example.com/verification/endpoint"
+            }}}),
+        )
+        .await,
+        &["definition_of_done_evidence"],
+    );
+    assert_eq!(detail().await["status"], "doing");
+    transitioned(
+        patch(
+            json!({"status":"done","properties":{"definition_of_done_evidence":{
+                "Endpoint returns the proper state":"https://example.com/verification/endpoint",
+                "Regression test passes":"https://example.com/verification/regression"
+            }}}),
+        )
+        .await,
+        "done",
+    );
+
+    let imported: Value = sqlx::query_scalar("select graph.import_tickets($1::jsonb)")
+        .bind(
+            json!([{"legacy_id":"RDY-1","project":"readiness-fixture","summary":"Imported work"}]),
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(imported["created"], 1);
+    let source_code: String =
+        sqlx::query_scalar("select code from public.tickets where legacy_id='RDY-1'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    let (status, fields) = fields(
+        &app,
+        &source_code,
+        "agent",
+        json!({"assignee":"readiness-fixture-user"}),
+    )
+    .await;
+    assert!(status.is_success(), "{fields}");
+    let actor = tx::Actor {
+        id: "jira".into(),
+        kind: "service:jira".into(),
+        meta: None,
+    };
+    let mut source = tx::begin(&db, &actor).await.unwrap();
+    sqlx::query(
+        "update public.tickets set status='doing', imported_updated_at=now() where code=$1",
+    )
+    .bind(&source_code)
+    .execute(&mut *source)
+    .await
+    .unwrap();
+    source.commit().await.unwrap();
+    let source_path = format!("/api/tickets/{source_code}");
+    assert_eq!(
+        ok(&app, "GET", &source_path, "agent", Value::Null).await["status"],
+        "doing"
+    );
+    assert!(contains(intake().await, &source_code));
+    assert!(!contains(ready().await, &source_code));
+    assert_eq!(next().await["code"], Value::Null);
+
+    let default = new_ticket(
+        &app,
+        "Default project readiness",
+        json!({
+            "project":"readiness-default","assignee":"readiness-fixture-user"
+        }),
+    )
+    .await;
+    let default_ready = "/api/ticket-page?project=readiness-default&ready=true";
+    assert!(contains(
+        ok(&app, "GET", default_ready, "agent", Value::Null).await,
+        &default
+    ));
+    assert_eq!(next().await["code"], default);
+    let default_path = format!("/api/tickets/{default}");
+    ok(
+        &app,
+        "PATCH",
+        &default_path,
+        "agent",
+        json!({"status":"doing"}),
+    )
+    .await;
+    assert_eq!(
+        ok(
+            &app,
+            "PATCH",
+            &default_path,
+            "agent",
+            json!({"status":"done"})
+        )
+        .await["status"],
+        "done"
+    );
+}
+
 /// Plan task codes by flag.
 fn plan_codes(plan: &Value, pred: impl Fn(&Value) -> bool) -> Vec<String> {
     plan["plan"]["tasks"]
