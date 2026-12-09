@@ -342,6 +342,8 @@ cloud_id = "00000000-0000-4000-8000-000000000001"
 app_id = "ari:cloud:ecosystem::app/00000000-0000-4000-8000-0000000000aa"
 # Optional Jira Software sprint boards this installation is authorized to mirror.
 sprint_boards = []
+# Verified Hub login IDs with access to every board and issue covered by this mirror.
+sprint_readers = []
 
 # A hub project and its Jira project; a hub ticket of the project without legacy_id becomes an issue of issue_type.
 [[project]]
@@ -456,8 +458,12 @@ Changing scopes or `remotes` later needs the site admin to consent again; declar
 
 #### Jira Software sprint mirror
 
-Set `sprint_boards` to the authorized Jira board IDs, for example `[11, 12]`. The mirror reads Jira
-with the same Forge app system token. It needs `read:board-scope:jira-software`, `read:sprint:jira-software`,
+Set `sprint_boards` to the authorized Jira board IDs, for example `[11, 12]`, and `sprint_readers` to
+the Hub login IDs of their authorized readers. Before enabling the mirror, independently verify each
+reader's Jira access to all mirrored boards and issues, including Jira issue security. Remove readers
+when their Jira access changes. Hub applies this installation-owned allowlist to the site, configured
+boards and mapped projects. Removing the configuration revokes access to the retained history.
+The mirror reads Jira with the same Forge app system token. It needs `read:board-scope:jira-software`, `read:sprint:jira-software`,
 `read:issue-details:jira`, and `read:jql:jira`. To trigger reconciliation when a sprint changes, add a
 separate Forge trigger pointing to the existing `hub-events` endpoint without the issue project filter,
 and subscribe it to the sprint events:
@@ -482,7 +488,7 @@ connects matched Hub tickets from mapped Jira projects and keeps each separately
 `first_observed_at` records when this installation first saw the assignment. `last_observed_at` records when
 a later complete read first found it absent. It is null while the source still reports the assignment.
 The initial import includes historical sprints and memberships still available through Jira. These observation
-timestamps do not estimate historical Jira change times. `participates_in_sprint` connects the mapped projects
+timestamps describe observations by this installation. `participates_in_sprint` connects the mapped projects
 whose issues were observed.
 
 A meeting source can declare planning or review references in the occurrence's import metadata:

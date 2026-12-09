@@ -43,6 +43,20 @@ CROSS JOIN (VALUES
 ) properties(key, type, description)
 WHERE (r.rel, r.src_kind, r.dst_kind) = ('in_sprint', 'ticket', 'jira_sprint');
 
+CREATE TABLE sync.jira_sprint_access (
+    account text PRIMARY KEY DEFAULT public.instance_account(),
+    site text NOT NULL CHECK (site ~ '^[0-9a-f-]{1,64}$'),
+    boards bigint[] NOT NULL CHECK (cardinality(boards) BETWEEN 1 AND 50),
+    projects text[] NOT NULL CHECK (cardinality(projects) > 0),
+    readers text[] NOT NULL CHECK (cardinality(readers) BETWEEN 1 AND 500)
+);
+ALTER TABLE sync.jira_sprint_access ENABLE ROW LEVEL SECURITY;
+GRANT SELECT, INSERT, UPDATE, DELETE ON sync.jira_sprint_access TO hub;
+CREATE POLICY jira_sprint_access_seed ON sync.jira_sprint_access TO hub
+USING (account = public.instance_account()
+    AND current_setting('hub.actor', true) IS NOT DISTINCT FROM 'jira-sprint-readers'
+    AND current_setting('hub.actor_kind', true) IS NOT DISTINCT FROM 'seed');
+
 CREATE TABLE sync.jira_sprint_scope (
     account text NOT NULL DEFAULT public.instance_account(),
     site text NOT NULL,
@@ -85,6 +99,7 @@ CREATE TABLE sync.jira_sprint_member (
 
 CREATE UNIQUE INDEX jira_sprint_member_open
 ON sync.jira_sprint_member (account, site, sprint_id, issue_id) WHERE last_observed_at IS NULL;
+CREATE INDEX jira_sprint_member_issue ON sync.jira_sprint_member (account, site, issue_id);
 
 CREATE FUNCTION graph.jira_sprint_ingest() RETURNS boolean
 LANGUAGE sql STABLE SET search_path TO 'pg_catalog', 'pg_temp' AS $$
@@ -95,6 +110,27 @@ $$;
 
 REVOKE ALL ON FUNCTION graph.jira_sprint_ingest() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION graph.jira_sprint_ingest() TO hub;
+
+CREATE FUNCTION graph.jira_sprint_reader(
+    p_account text, p_site text, p_board_id bigint, p_sprint_id bigint, p_project text
+) RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO 'pg_catalog', 'pg_temp' AS $$
+    SELECT p_account = public.instance_account() AND NOT graph.scoped() AND EXISTS (
+        SELECT FROM sync.jira_sprint_access a
+        WHERE (a.account, a.site) = (p_account, p_site)
+          AND graph.meeting_reader() = ANY(a.readers)
+          AND (p_board_id IS NULL OR p_board_id = ANY(a.boards))
+          AND (p_project IS NULL OR p_project = ANY(a.projects))
+          AND (p_sprint_id IS NULL OR EXISTS (
+              SELECT FROM sync.jira_board_sprint b
+              WHERE (b.account, b.site, b.sprint_id) = (p_account, p_site, p_sprint_id)
+                AND b.board_id = ANY(a.boards)
+          ))
+    )
+$$;
+
+REVOKE ALL ON FUNCTION graph.jira_sprint_reader(text, text, bigint, bigint, text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION graph.jira_sprint_reader(text, text, bigint, bigint, text) TO hub;
 
 ALTER TABLE sync.jira_sprint_scope ENABLE ROW LEVEL SECURITY;
 ALTER TABLE sync.jira_board_sprint ENABLE ROW LEVEL SECURITY;
@@ -107,21 +143,32 @@ GRANT SELECT, INSERT ON sync.jira_sprint_issue TO hub;
 CREATE POLICY jira_sprint_scope_ingest ON sync.jira_sprint_scope TO hub
 USING (account = public.instance_account() AND graph.jira_sprint_ingest());
 CREATE POLICY jira_board_sprint_read ON sync.jira_board_sprint FOR SELECT TO hub
-USING (account = public.instance_account() AND NOT graph.scoped());
+USING (graph.jira_sprint_reader(account, site, board_id, NULL, NULL));
 CREATE POLICY jira_board_sprint_ingest ON sync.jira_board_sprint TO hub
 USING (account = public.instance_account() AND graph.jira_sprint_ingest());
 CREATE POLICY jira_sprint_issue_read ON sync.jira_sprint_issue FOR SELECT TO hub
-USING (account = public.instance_account() AND NOT graph.scoped());
+USING (account = public.instance_account() AND (
+    graph.jira_sprint_ingest() OR EXISTS (
+        SELECT FROM sync.jira_sprint_member m
+        WHERE (m.account, m.site, m.issue_id) = (jira_sprint_issue.account, jira_sprint_issue.site, jira_sprint_issue.issue_id)
+    )
+));
 CREATE POLICY jira_sprint_issue_ingest ON sync.jira_sprint_issue FOR INSERT TO hub
 WITH CHECK (account = public.instance_account() AND graph.jira_sprint_ingest());
 CREATE POLICY jira_sprint_member_read ON sync.jira_sprint_member FOR SELECT TO hub
-USING (account = public.instance_account() AND NOT graph.scoped());
+USING (graph.jira_sprint_reader(account, site, NULL, sprint_id, project || '/' || split_part(issue_key, '-', 1)));
 CREATE POLICY jira_sprint_member_ingest ON sync.jira_sprint_member TO hub
 USING (account = public.instance_account() AND graph.jira_sprint_ingest());
 
 -- These facts are read from Jira or trusted meeting source records, including on legacy graph write paths.
 CREATE POLICY jira_node_read ON graph.node AS RESTRICTIVE FOR SELECT TO hub
-USING (kind NOT IN ('jira_board', 'jira_sprint') OR NOT graph.scoped());
+USING (CASE kind
+    WHEN 'jira_board' THEN graph.jira_sprint_ingest() OR
+        graph.jira_sprint_reader(account, split_part(key, '/', 1), split_part(key, '/', 2)::bigint, NULL, NULL)
+    WHEN 'jira_sprint' THEN graph.jira_sprint_ingest() OR
+        graph.jira_sprint_reader(account, split_part(key, '/', 1), NULL, split_part(key, '/', 2)::bigint, NULL)
+    ELSE true
+END);
 CREATE POLICY jira_node_create ON graph.node AS RESTRICTIVE FOR INSERT TO hub
 WITH CHECK (kind NOT IN ('jira_board', 'jira_sprint') OR graph.jira_sprint_ingest());
 CREATE POLICY jira_node_update ON graph.node AS RESTRICTIVE FOR UPDATE TO hub

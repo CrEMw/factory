@@ -123,6 +123,26 @@ async fn graph(hub: &Router, query: &str) -> Vec<Value> {
     result["items"].as_array().unwrap().clone()
 }
 
+async fn direct_counts(db: &PgPool, reader: &str) -> (i64, i64, i64, i64) {
+    let actor = Actor {
+        id: format!("user:{reader}"),
+        kind: "human".into(),
+        meta: None,
+    };
+    let mut tx = tx::begin(db, &actor).await.unwrap();
+    let counts = sqlx::query_as(
+        "select (select count(*) from graph.node where kind in ('jira_sprint','jira_board')),
+            (select count(*) from sync.jira_board_sprint),
+            (select count(*) from sync.jira_sprint_member),
+            (select count(*) from sync.jira_sprint_issue)",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    counts
+}
+
 #[tokio::test]
 #[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
 async fn jira_sprint_graph_reconciles_source_membership() {
@@ -162,9 +182,16 @@ async fn jira_sprint_graph_reconciles_source_membership() {
     let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
     let config = crate::tracker::tests::TOML.replace(
         "[[project]]\nhub = \"widgets\"\njira = \"WID\"",
-        "sprint_boards = [11, 12]\n\n[[project]]\nhub = \"sprint-fixture\"\njira = \"SYN\"",
+        "sprint_boards = [11, 12]\nsprint_readers = [\"sprint-reader\", \"meeting-unlisted\"]\n\n[[project]]\nhub = \"sprint-fixture\"\njira = \"SYN\"",
     );
-    let mut config = crate::tracker::Config::parse(&config).unwrap();
+    assert!(
+        Config::parse(&config.replace(
+            "sprint_readers = [\"sprint-reader\", \"meeting-unlisted\"]",
+            ""
+        ))
+        .is_err()
+    );
+    let mut config = Config::parse(&config).unwrap();
     config.api_base = format!("http://{address}");
     let tracker = Tracker::new(config, "demo").unwrap();
     *tracker.token.lock().unwrap() = Some("fixture".into());
@@ -172,6 +199,28 @@ async fn jira_sprint_graph_reconciles_source_membership() {
     let first = "2026-01-03T00:00:00Z".parse().unwrap();
     assert!(apply(&db, SITE, first, &snapshot).await.unwrap());
     assert!(!apply(&db, SITE, first, &snapshot).await.unwrap());
+    assert_eq!(direct_counts(&db, "sprint-reader").await, (0, 0, 0, 0));
+    assert!(graph(&hub, "label=jira_sprint").await.is_empty());
+    sync_readers(&db, Some(&tracker.cfg)).await.unwrap();
+    assert_eq!(direct_counts(&db, "sprint-reader").await, (5, 4, 2, 2));
+    assert_eq!(direct_counts(&db, "outsider").await, (0, 0, 0, 0));
+    for label in [
+        "label=jira_board",
+        "label=jira_sprint",
+        "kind=edge&label=in_sprint",
+        "kind=edge&label=visible_on_board",
+        "kind=edge&label=participates_in_sprint",
+    ] {
+        let (status, hidden) = request(
+            &hub,
+            &format!("/api/property-graph?{label}"),
+            "outsider",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(hidden["total"], 0);
+    }
 
     let nodes = graph(&hub, "label=jira_sprint").await;
     assert_eq!(nodes.len(), 3);
@@ -204,7 +253,7 @@ async fn jira_sprint_graph_reconciles_source_membership() {
 
     let meeting = json!({
         "series_title":"Sprint sessions","title":"Review and planning","starts_at":"2026-01-03T00:00:00Z",
-        "readers":["sprint-reader"],"captures":[],"ticket_links":[],
+        "readers":["sprint-reader","outsider"],"captures":[],"ticket_links":[],
         "properties":[{"key":"jira_sprints","value":[
             {"site":SITE,"id":22,"role":"review"},{"site":SITE,"id":23,"role":"planning"},
             {"site":"00000000-0000-4000-8000-000000000002","id":22,"role":"review"},
@@ -226,7 +275,7 @@ async fn jira_sprint_graph_reconciles_source_membership() {
         request(
             &hub,
             "/api/property-graph?kind=edge&label=reviews_sprint",
-            "other-reader",
+            "outsider",
             None
         )
         .await
@@ -285,10 +334,33 @@ async fn jira_sprint_graph_reconciles_source_membership() {
 
     let other_site = "00000000-0000-4000-8000-000000000002";
     assert!(apply(&db, other_site, third, &snapshot).await.unwrap());
-    assert_eq!(graph(&hub, "label=jira_sprint").await.len(), 6);
+    assert_eq!(graph(&hub, "label=jira_sprint").await.len(), 3);
     assert_eq!(graph(&hub, "kind=edge&label=in_sprint").await, history);
-    // Exact site identity now resolves the source-provided second site link independently.
-    assert_eq!(graph(&hub, "kind=edge&label=reviews_sprint").await.len(), 2);
+    assert_eq!(graph(&hub, "kind=edge&label=reviews_sprint").await.len(), 1);
+    let mut scope = tracker.cfg.clone();
+    scope.sprint_boards = vec![12];
+    sync_readers(&db, Some(&scope)).await.unwrap();
+    assert_eq!(direct_counts(&db, "sprint-reader").await, (3, 2, 3, 1));
+    assert!(
+        graph(&hub, "kind=edge&label=reviews_sprint")
+            .await
+            .is_empty()
+    );
+    scope.projects[0].jira = "OTHER".into();
+    sync_readers(&db, Some(&scope)).await.unwrap();
+    assert_eq!(direct_counts(&db, "sprint-reader").await, (3, 2, 0, 0));
+    scope = tracker.cfg.clone();
+    scope.cloud_id = other_site.into();
+    sync_readers(&db, Some(&scope)).await.unwrap();
+    let switched = graph(&hub, "label=jira_sprint").await;
+    assert_eq!(switched.len(), 3);
+    assert!(
+        switched
+            .iter()
+            .all(|row| row["properties"]["site"] == other_site)
+    );
+    assert!(graph(&hub, "kind=edge&label=in_sprint").await.is_empty());
+    assert_eq!(graph(&hub, "kind=edge&label=reviews_sprint").await.len(), 1);
 
     let actor = Actor {
         id: "user:sprint-reader".into(),
@@ -297,7 +369,7 @@ async fn jira_sprint_graph_reconciles_source_membership() {
     };
     let mut unauthorized = tx::begin(&db, &actor).await.unwrap();
     let result =
-        sqlx::query("insert into graph.node (kind, key) values ('jira_sprint', 'synthetic-write')")
+        sqlx::query("insert into graph.node (kind, key) values ('jira_sprint', 'abc/989')")
             .execute(&mut *unauthorized)
             .await
             .unwrap_err();
@@ -306,6 +378,19 @@ async fn jira_sprint_graph_reconciles_source_membership() {
         Some("42501")
     );
     unauthorized.rollback().await.unwrap();
+
+    // Disable the whole tracker as well as a changed reader list.
+    scope.sprint_readers = vec!["outsider".into()];
+    sync_readers(&db, Some(&scope)).await.unwrap();
+    assert_eq!(direct_counts(&db, "sprint-reader").await, (0, 0, 0, 0));
+    assert_eq!(direct_counts(&db, "outsider").await, (5, 4, 2, 0));
+    assert!(
+        crate::tracker::start(&db, None, "demo")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(direct_counts(&db, "outsider").await, (0, 0, 0, 0));
 
     server.abort();
 }

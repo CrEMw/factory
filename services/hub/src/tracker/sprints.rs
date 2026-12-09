@@ -11,7 +11,7 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
-use super::{Tracker, valid_issue_key};
+use super::{Config, Tracker, valid_issue_key};
 use crate::tx::{self, Actor};
 
 const PAGE_LIMIT: usize = 1_000;
@@ -261,6 +261,55 @@ fn valid_issue_id(id: &str) -> bool {
     (1..=30).contains(&id.len()) && !id.starts_with('0') && id.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// The installation's allowlist is authoritative and can revoke access without deleting source history.
+pub(super) async fn sync_readers(db: &PgPool, config: Option<&Config>) -> anyhow::Result<()> {
+    let source = config.filter(|c| !c.sprint_boards.is_empty());
+    let available: bool =
+        sqlx::query_scalar("select to_regclass('sync.jira_sprint_access') is not null")
+            .fetch_one(db)
+            .await
+            .context("look for Jira sprint ingestion tables")?;
+    if !available {
+        ensure!(
+            source.is_none(),
+            "tracker.toml sprint_boards needs baseline migration 1023"
+        );
+        return Ok(());
+    }
+    let mut tx = tx::begin(db, &Actor::seed("jira-sprint-readers"))
+        .await
+        .map_err(|error| anyhow::anyhow!("begin Jira sprint access installation: {error:?}"))?;
+    if let Some(config) = source {
+        sqlx::query(
+            "insert into sync.jira_sprint_access as a (site, boards, projects, readers) values ($1,$2,$3,$4)
+             on conflict (account) do update set site = excluded.site, boards = excluded.boards,
+                projects = excluded.projects, readers = excluded.readers
+             where (a.site,a.boards,a.projects,a.readers)
+                is distinct from (excluded.site,excluded.boards,excluded.projects,excluded.readers)",
+        )
+        .bind(config.cloud_id.to_ascii_lowercase())
+        .bind(&config.sprint_boards)
+        .bind(
+            config.projects.iter()
+                .map(|project| format!("{}/{}", project.hub, project.jira))
+                .collect::<Vec<_>>(),
+        )
+        .bind(&config.sprint_readers)
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        sqlx::query(
+            "delete from sync.jira_sprint_access where account = public.instance_account()",
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit()
+        .await
+        .context("commit Jira sprint access installation")?;
+    Ok(())
+}
+
 pub(super) async fn reconcile(tracker: &Tracker, db: &PgPool) -> anyhow::Result<()> {
     // Order overlapping snapshots by when their reads began, using the database clock.
     let observed_at = sqlx::query_scalar("select clock_timestamp()")
@@ -331,7 +380,7 @@ async fn apply(
                          where (x.board_id,x.sprint_id) = (b.board_id,b.sprint_id))",
     )
     .bind(site)
-    .bind(&visibility)
+    .bind(visibility)
     .execute(&mut *tx)
     .await?;
     sqlx::query(
@@ -340,7 +389,7 @@ async fn apply(
          on conflict do nothing",
     )
     .bind(site)
-    .bind(&visibility)
+    .bind(visibility)
     .execute(&mut *tx)
     .await?;
     let members = sqlx::types::Json(&snapshot.members);
@@ -352,7 +401,7 @@ async fn apply(
                            where (x.sprint_id,x.issue_id) = (m.sprint_id,m.issue_id))",
     )
     .bind(site)
-    .bind(&members)
+    .bind(members)
     .bind(observed_at)
     .bind(snapshot.sprints.keys().copied().collect::<Vec<_>>())
     .execute(&mut *tx)
@@ -365,7 +414,7 @@ async fn apply(
          on conflict do nothing",
     )
     .bind(site)
-    .bind(&members)
+    .bind(members)
     .execute(&mut *tx)
     .await?;
     sqlx::query(
@@ -375,7 +424,7 @@ async fn apply(
          on conflict (account, site, sprint_id, issue_id) where last_observed_at is null do nothing",
     )
     .bind(site)
-    .bind(&members)
+    .bind(members)
     .bind(observed_at)
     .execute(&mut *tx)
     .await?;

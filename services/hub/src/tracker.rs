@@ -95,6 +95,9 @@ pub struct Config {
     /// Opt-in Jira Software boards whose sprint data this install is authorized to read.
     #[serde(default)]
     sprint_boards: Vec<i64>,
+    /// Hub login IDs whose access to the mirrored Jira data has been verified by the installation owner.
+    #[serde(default)]
+    sprint_readers: Vec<String>,
     #[serde(skip)]
     api_base: String,
     #[serde(skip)]
@@ -159,6 +162,18 @@ impl Config {
                 && c.sprint_boards.iter().all(|id| *id > 0)
                 && c.sprint_boards.iter().collect::<BTreeSet<_>>().len() == c.sprint_boards.len(),
             "tracker.toml: sprint_boards must contain at most 50 distinct positive board IDs"
+        );
+        ensure!(
+            c.sprint_boards.is_empty() == c.sprint_readers.is_empty()
+                && c.sprint_readers.len() <= 500
+                && c.sprint_readers.iter().all(|id| {
+                    (1..=128).contains(&id.len())
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                })
+                && c.sprint_readers.iter().collect::<BTreeSet<_>>().len() == c.sprint_readers.len(),
+            "tracker.toml: sprint_boards requires 1–500 distinct verified sprint_readers (Hub login IDs)"
         );
         c.api_base = format!("https://api.atlassian.com/ex/jira/{}", c.cloud_id);
         c.jwks_url = JWKS_URL.to_owned();
@@ -273,10 +288,12 @@ pub async fn start(
     text: Option<&str>,
     account: &str,
 ) -> anyhow::Result<Option<Arc<Tracker>>> {
-    let Some(text) = text else {
+    let config = text.map(Config::parse).transpose()?;
+    sprints::sync_readers(db, config.as_ref()).await?;
+    let Some(config) = config else {
         return Ok(None);
     };
-    let t = Arc::new(Tracker::new(Config::parse(text)?, account)?);
+    let t = Arc::new(Tracker::new(config, account)?);
     let outbox: Option<String> = sqlx::query_scalar("select to_regclass('sync.dirty')::text")
         .fetch_one(db)
         .await
@@ -285,17 +302,6 @@ pub async fn start(
         outbox.is_some(),
         "tracker.toml needs the table sync.dirty (baseline migration 1003); HUB_MIGRATIONS=chain does not have it"
     );
-    if !t.cfg.sprint_boards.is_empty() {
-        let installed: bool =
-            sqlx::query_scalar("select to_regclass('sync.jira_sprint_scope') is not null")
-                .fetch_one(db)
-                .await
-                .context("look for Jira sprint ingestion tables")?;
-        ensure!(
-            installed,
-            "tracker.toml sprint_boards needs baseline migration 1023"
-        );
-    }
     tracing::info!(mode = ?t.cfg.mode, projects = ?t.cfg.hub_projects(), "tracker sync on");
     let (worker, db) = (t.clone(), db.clone());
     tokio::spawn(async move { worker.run(db).await });
@@ -1394,11 +1400,10 @@ duplicates = "Duplicate"
     }
 
     #[tokio::test]
-    async fn no_config_no_worker() {
+    async fn invalid_config_is_rejected_without_database() {
         let db = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://x@127.0.0.1:1/x")
             .unwrap();
-        assert!(start(&db, None, "acme").await.unwrap().is_none());
         assert!(start(&db, Some("kind = \"jira\""), "acme").await.is_err());
     }
 
