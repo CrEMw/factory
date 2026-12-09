@@ -44,6 +44,10 @@ The chain migrator never sees these files: an installation on `HUB_MIGRATIONS=ch
 them, and a hub of a tree with the chain that reads a new column needs the baseline too (the Rust Postgres tests that
 need one skip themselves on the chain).
 
+Migration `1020_ticket_wsjf_property.sql` reserves the generated `Ticket.wsjf` field. It stops before
+changing the catalog if an installation already has a stored `wsjf` ticket property or a colliding
+field definition. Move that custom property and its values to a distinct name before upgrading.
+
 ## `hub migrate --adopt`
 
 Only with `HUB_MIGRATIONS=baseline`; otherwise `hub migrate --adopt` answers with an error. It runs where `hub migrate` runs (the Job

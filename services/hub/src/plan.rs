@@ -357,6 +357,25 @@ pub fn nightly_due(now: NaiveDateTime, last: Option<NaiveDate>) -> bool {
 // ---------------------------------------------------------------------------------------------------------------
 // Reading from the database
 
+const WSJF_SCORE: &str =
+    "((pw.business_value + pw.time_criticality + pw.risk_opportunity) * 100 / pe.effort_sp)::int8";
+
+/// Planning fields for an already visible graph ticket. The native descriptor keeps legacy properties intact.
+pub(crate) fn ticket_graph_join() -> String {
+    format!(
+        "\nleft join lateral (\
+           select jsonb_build_object('wsjf', {WSJF_SCORE}) as fields \
+           from plan.ticket_wsjf pw \
+           left join plan.ticket_estimate pe on (pe.account, pe.ticket_seq) = (pw.account, pw.ticket_seq) \
+             and pe.valid_to is null \
+           where (pw.account, pw.ticket_seq) = (gt.account, gt.ticket_seq) and pw.valid_to is null \
+             and exists (select 1 from graph.property_definition d \
+               where (d.account, d.node_kind, d.key) = (gt.account, 'ticket', 'wsjf') \
+                 and d.descriptor->>'storage' = 'native')\
+         ) planning on true"
+    )
+}
+
 pub(crate) const TASKS_SQL: &str = concat!(
     "with recursive down(seq) as ( \
       select $1::bigint \
@@ -993,19 +1012,18 @@ pub async fn put_wsjf(
     w.check().map_err(bad)?;
     let mut tx = tx::begin(&db, &actor).await?;
     let seq = seq_of(&mut tx, &code).await?;
-    let out: WsjfOut = sqlx::query_as(
-        "with w as (insert into plan.ticket_wsjf (ticket_seq, business_value, time_criticality, risk_opportunity) \
+    let out: WsjfOut = sqlx::query_as(&format!(
+        "with pw as (insert into plan.ticket_wsjf (ticket_seq, business_value, time_criticality, risk_opportunity) \
          values ($1, $2::int, $3::int, $4::int) returning *) \
-         select t.code, w.business_value::int8 as business_value, w.time_criticality::int8 as time_criticality, \
-         w.risk_opportunity::int8 as risk_opportunity, \
-         (w.business_value + w.time_criticality + w.risk_opportunity)::int8 as cost_of_delay, \
-         pe.effort_sp::int8 as effort_sp, \
-         ((w.business_value + w.time_criticality + w.risk_opportunity) * 100 / pe.effort_sp)::int8 as wsjf, \
-         w.valid_from, w.actor, w.actor_kind \
-         from w join tickets t on t.seq = w.ticket_seq \
-         left join plan.ticket_estimate pe on pe.account = (select public.instance_account()) and pe.ticket_seq = w.ticket_seq \
+         select t.code, pw.business_value::int8 as business_value, pw.time_criticality::int8 as time_criticality, \
+         pw.risk_opportunity::int8 as risk_opportunity, \
+         (pw.business_value + pw.time_criticality + pw.risk_opportunity)::int8 as cost_of_delay, \
+         pe.effort_sp::int8 as effort_sp, {WSJF_SCORE} as wsjf, \
+         pw.valid_from, pw.actor, pw.actor_kind \
+         from pw join tickets t on t.seq = pw.ticket_seq \
+         left join plan.ticket_estimate pe on (pe.account, pe.ticket_seq) = (pw.account, pw.ticket_seq) \
           and pe.valid_to is null",
-    )
+    ))
     .bind(seq)
     .bind(w.business_value)
     .bind(w.time_criticality)
@@ -1036,18 +1054,17 @@ pub async fn get_ticket_plan(
     .instrument(telemetry::db_span("select estimate"))
     .await
     .context("select estimate")?;
-    let wsjf: Option<WsjfOut> = sqlx::query_as(
-        "select t.code, w.business_value::int8 as business_value, w.time_criticality::int8 as time_criticality, \
-         w.risk_opportunity::int8 as risk_opportunity, \
-         (w.business_value + w.time_criticality + w.risk_opportunity)::int8 as cost_of_delay, \
-         pe.effort_sp::int8 as effort_sp, \
-         ((w.business_value + w.time_criticality + w.risk_opportunity) * 100 / pe.effort_sp)::int8 as wsjf, \
-         w.valid_from, w.actor, w.actor_kind \
-         from plan.ticket_wsjf w join tickets t on t.seq = w.ticket_seq \
-         left join plan.ticket_estimate pe on pe.account = (select public.instance_account()) and pe.ticket_seq = w.ticket_seq \
+    let wsjf: Option<WsjfOut> = sqlx::query_as(&format!(
+        "select t.code, pw.business_value::int8 as business_value, pw.time_criticality::int8 as time_criticality, \
+         pw.risk_opportunity::int8 as risk_opportunity, \
+         (pw.business_value + pw.time_criticality + pw.risk_opportunity)::int8 as cost_of_delay, \
+         pe.effort_sp::int8 as effort_sp, {WSJF_SCORE} as wsjf, \
+         pw.valid_from, pw.actor, pw.actor_kind \
+         from plan.ticket_wsjf pw join tickets t on t.seq = pw.ticket_seq \
+         left join plan.ticket_estimate pe on (pe.account, pe.ticket_seq) = (pw.account, pw.ticket_seq) \
           and pe.valid_to is null \
-         where w.account = (select public.instance_account()) and w.ticket_seq = $1 and w.valid_to is null",
-    )
+         where pw.account = (select public.instance_account()) and pw.ticket_seq = $1 and pw.valid_to is null",
+    ))
     .bind(seq)
     .fetch_optional(&mut *conn)
     .instrument(telemetry::db_span("select wsjf"))
@@ -1613,17 +1630,16 @@ pub async fn next(
     }
     let plans = current_plans(&mut conn).await?;
     let rows: Vec<OutsideRow> = sqlx::query_as(&format!(
-        "select tickets.seq, tickets.code, tickets.status, (true{ready}) as ready, \
-         ((xw.business_value + xw.time_criticality + xw.risk_opportunity) * 100 / xe.effort_sp)::int8 as wsjf \
+        "select tickets.seq, tickets.code, tickets.status, (true{ready}) as ready, {WSJF_SCORE} as wsjf \
          from tickets \
          join graph.ticket xt on xt.ticket_seq = tickets.seq \
          join graph.edge xa on xa.src = xt.node_id and xa.rel = 'assigned_to' and xa.state = 'confirmed' \
           and xa.valid_to is null \
          join graph.person xp on xp.node_id = xa.dst and xp.handle = $1 \
-         left join plan.ticket_estimate xe on xe.account = (select public.instance_account()) and xe.ticket_seq = tickets.seq \
-          and xe.valid_to is null \
-         left join plan.ticket_wsjf xw on xw.account = (select public.instance_account()) and xw.ticket_seq = tickets.seq \
-          and xw.valid_to is null \
+         left join plan.ticket_estimate pe on pe.account = (select public.instance_account()) and pe.ticket_seq = tickets.seq \
+          and pe.valid_to is null \
+         left join plan.ticket_wsjf pw on pw.account = (select public.instance_account()) and pw.ticket_seq = tickets.seq \
+          and pw.valid_to is null \
          where tickets.status in ('open', 'doing') order by tickets.seq",
         ready = query::READY,
     ))
@@ -1684,11 +1700,11 @@ pub async fn backlog(
     if !(1..=500).contains(&limit) {
         return Err(bad("limit: 1 to 500"));
     }
-    let items: Vec<BacklogItem> = sqlx::query_as(
+    let items: Vec<BacklogItem> = sqlx::query_as(&format!(
         "select tickets.code, tickets.project, tickets.summary, tickets.status, tickets.priority, \
          pe.effort_sp::int8 as effort_sp, \
          (pw.business_value + pw.time_criticality + pw.risk_opportunity)::int8 as cost_of_delay, \
-         ((pw.business_value + pw.time_criticality + pw.risk_opportunity) * 100 / pe.effort_sp)::int8 as wsjf, \
+         {WSJF_SCORE} as wsjf, \
          count(*) over () as total \
          from tickets \
          left join plan.ticket_estimate pe on pe.account = (select public.instance_account()) and pe.ticket_seq = tickets.seq \
@@ -1700,7 +1716,7 @@ pub async fn backlog(
            and ce.rel = 'part_of' and ce.state = 'confirmed' and ce.valid_to is null \
            where ct.ticket_seq = tickets.seq) \
          order by wsjf desc nulls last, tickets.seq limit $2",
-    )
+    ))
     .bind(project)
     .bind(limit)
     .fetch_all(&db)
