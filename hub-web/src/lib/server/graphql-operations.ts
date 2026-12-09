@@ -86,6 +86,11 @@ function body(args: Args): Args {
   return Object.fromEntries(Object.entries(args).map(([key, value]) => [key.replace(/[A-Z]/g, c => `_${c.toLowerCase()}`), value]));
 }
 
+function encodeMeetingResult(value: unknown): Args {
+  const { node_id, ...meeting } = value as Args;
+  return { ...meeting, nodeId: encodeNodeId(node_id) };
+}
+
 function write(
   method: 'POST' | 'PUT' | 'PATCH', path: string | ((args: Args) => string),
   args: GraphQLFieldConfigArgumentMap,
@@ -138,11 +143,18 @@ export function domainMutations(nodeType: GraphQLInterfaceType, scoped: boolean)
         iCalUid: { ...required, description: 'The exact calendar iCalUId of this occurrence.' },
         input: { type: new GraphQLNonNull(GraphJson), description:
           'A meeting snapshot with series_revision, title, starts_at, captures and ticket_links in snake_case.' }
-      }, ({ input }) => input, (value) => {
-        const { node_id, ...meeting } = value as Args;
-        return { ...meeting, nodeId: encodeNodeId(node_id) };
-      }),
+      }, ({ input }) => input, encodeMeetingResult),
       description: 'Import a meeting snapshot for a series for which the signed-in user has import permission.'
+    },
+    importPrivateTranscript: {
+      ...write('POST', ({ series, occurrence }) =>
+        `${meetingPath(String(series), String(occurrence))}/private-transcripts`, {
+        series: required,
+        occurrence: required,
+        input: { type: new GraphQLNonNull(GraphJson), description:
+          'A private transcript with its external_id, segments and optional capture-level metadata and ticket links.' }
+      }, ({ input }) => input, encodeMeetingResult),
+      description: 'Import a private transcript into an existing meeting for the signed-in reader only.'
     },
     createTicket: write('POST', '/api/tickets', {
       input: input('CreateTicketInput', { ...editable, project: required, summary: required })

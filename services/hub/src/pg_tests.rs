@@ -1837,7 +1837,9 @@ async fn ontology_sql_preserves_graph_identity_and_seeds_type_definitions() {
     if migrations::Source::from_env().unwrap() != migrations::Source::Baseline {
         return;
     }
-    let db = db().await;
+    db().await.close().await;
+    // This migration fixture deliberately seeds unattached meeting nodes before their projections.
+    let db = owner().await;
     let mut tx = tx::begin(&db, &tx::Actor::seed("seed:ontology_test"))
         .await
         .unwrap();
@@ -3618,11 +3620,13 @@ async fn meeting_import_retries_reconcile_and_respect_readers() {
         .await;
         assert_eq!(r.0, StatusCode::OK, "{}", r.1);
     }
+    let worker_actor = tx::resolve("hub-meetings", None, None).unwrap();
+    let mut worker = tx::begin(&db, &worker_actor).await.unwrap();
     let (capture_properties, capture_embedding): (Value, Vec<f32>) = sqlx::query_as(
         "select properties, embedding from graph.meeting_capture \
          where series = 'synthetic' and occurrence = 'first' and external_id = 'cap-1'",
     )
-    .fetch_one(&db)
+    .fetch_one(&mut *worker)
     .await
     .unwrap();
     assert_eq!(capture_properties, input["captures"][0]["properties"]);
@@ -3630,10 +3634,11 @@ async fn meeting_import_retries_reconcile_and_respect_readers() {
     let graph_nodes: i64 = sqlx::query_scalar(
         "select count(*) from graph.node where (kind, key) in (('meeting_series', 'synthetic'), ('meeting', 'import/synthetic/first'))",
     )
-    .fetch_one(&db)
+    .fetch_one(&mut *worker)
     .await
     .unwrap();
     assert_eq!(graph_nodes, 2, "retries reuse the graph nodes");
+    worker.rollback().await.unwrap();
     for (kind, label) in [
         ("node", "meeting"),
         ("node", "transcript"),
@@ -4442,9 +4447,8 @@ async fn meeting_import_retains_mentions_until_the_ticket_has_a_canonical_key() 
         "MEET-CANONICAL-FIRST"
     );
 
-    let mut meeting = tx::begin(&db, &tx::Actor::seed("seed:pending-meeting-ticket"))
-        .await
-        .unwrap();
+    let worker_actor = tx::resolve("hub-meetings", None, None).unwrap();
+    let mut meeting = tx::begin(&db, &worker_actor).await.unwrap();
     sqlx::query("select graph.lock_meeting_series_write()")
         .execute(&mut *meeting)
         .await

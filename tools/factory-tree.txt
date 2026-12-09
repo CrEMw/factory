@@ -246,6 +246,8 @@ services/hub/baseline/1011_graph_scope_projection.sql
 services/hub/baseline/1012_graph_event_delivery.sql
 services/hub/baseline/1013_graph_runtime_privileges.sql
 services/hub/baseline/1014_meeting_import.sql
+services/hub/baseline/1015_private_transcript_rls.sql
+services/hub/baseline/1016_private_transcript_events.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/pg-schema.sql
@@ -286,12 +288,14 @@ services/hub/src/logins.rs
 services/hub/src/mailbox.rs
 services/hub/src/main.rs
 services/hub/src/meetings.rs
+services/hub/src/meetings/private.rs
 services/hub/src/migrations.rs
 services/hub/src/ontology.rs
 services/hub/src/people.rs
 services/hub/src/pg_tests.rs
 services/hub/src/plan.rs
 services/hub/src/plan_seed.rs
+services/hub/src/private_transcript_rls_pg_tests.rs
 services/hub/src/property_graph.rs
 services/hub/src/query.rs
 services/hub/src/seed.rs

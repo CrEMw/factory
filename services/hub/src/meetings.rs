@@ -21,12 +21,17 @@ use crate::{
     valid_project,
 };
 
+mod private;
+pub(crate) use private::{import_private_transcript, is_private_transcript_route};
+
 pub(crate) const CALLER: &str = "hub-meetings";
 pub(crate) const SERIES_PATH: &str = "/api/meeting-series";
 pub(crate) const VISIBLE_SERIES_PATH: &str = "/api/meetings/series";
 pub(crate) const TICKETS_PATH: &str = "/api/meetings/tickets";
 pub(crate) const BODY_LIMIT: usize = 16 * 1024 * 1024;
 const MAX_CAPTURES: i64 = 8;
+const PERSONAL_SOURCE: &str = "personal";
+const PRIVATE_CAPTURE_PREFIX: &str = "personal:";
 
 pub(crate) fn is_route(path: &str) -> bool {
     path == "/api/meetings" || path.starts_with("/api/meetings/") || is_series_route(path)
@@ -167,6 +172,34 @@ fn check_embedding(embedding: Option<&[f32]>) -> Result<(), AppError> {
     Ok(())
 }
 
+impl Capture {
+    fn validate(&self) -> Result<(), AppError> {
+        if !clean(&self.source, 120)
+            || !clean(&self.external_id, 512)
+            || self.segments.len() > 20_000
+        {
+            return Err(bad("invalid capture"));
+        }
+        check_properties(&self.properties)?;
+        check_embedding(self.embedding.as_deref())?;
+        for segment in &self.segments {
+            if segment.start_ms < 0
+                || segment.end_ms < segment.start_ms
+                || !clean(&segment.text, 16_384)
+                || segment
+                    .speaker
+                    .as_ref()
+                    .is_some_and(|speaker| !clean(speaker, 512))
+            {
+                return Err(bad("invalid segment"));
+            }
+            check_properties(&segment.properties)?;
+            check_embedding(segment.embedding.as_deref())?;
+        }
+        Ok(())
+    }
+}
+
 impl Import {
     fn validate(&self) -> Result<(), AppError> {
         if !clean(&self.title, 512) {
@@ -201,38 +234,23 @@ impl Import {
         }
         let mut captures = HashMap::new();
         for capture in &self.captures {
-            if !clean(&capture.source, 120)
-                || !clean(&capture.external_id, 512)
-                || capture.segments.len() > 20_000
+            capture.validate()?;
+            if capture.source.eq_ignore_ascii_case(PERSONAL_SOURCE)
+                || capture.external_id.starts_with(PRIVATE_CAPTURE_PREFIX)
                 || captures
                     .insert(capture.external_id.as_str(), capture.segments.len())
                     .is_some()
             {
                 return Err(bad("invalid or duplicate capture"));
             }
-            check_properties(&capture.properties)?;
-            check_embedding(capture.embedding.as_deref())?;
-            for segment in &capture.segments {
-                if segment.start_ms < 0
-                    || segment.end_ms < segment.start_ms
-                    || !clean(&segment.text, 16_384)
-                    || segment
-                        .speaker
-                        .as_ref()
-                        .is_some_and(|speaker| !clean(speaker, 512))
-                {
-                    return Err(bad("invalid segment"));
-                }
-                check_properties(&segment.properties)?;
-                check_embedding(segment.embedding.as_deref())?;
-            }
         }
         let mut removals = HashSet::new();
-        if self
-            .removed_capture_ids
-            .iter()
-            .any(|id| !clean(id, 512) || captures.contains_key(id.as_str()) || !removals.insert(id))
-        {
+        if self.removed_capture_ids.iter().any(|id| {
+            !clean(id, 512)
+                || id.starts_with(PRIVATE_CAPTURE_PREFIX)
+                || captures.contains_key(id.as_str())
+                || !removals.insert(id)
+        }) {
             return Err(bad("invalid or duplicate removed capture"));
         }
         for link in &self.ticket_links {
@@ -322,7 +340,7 @@ pub(crate) async fn put_series(
             return Err(bad("importers must be distinct registered readers"));
         }
     }
-    let mut tx = begin_series_write(&db, &actor).await?;
+    let mut tx = begin_series_write(&db, &actor, true).await?;
     ensure_series_node(&mut tx, &series).await?;
     let revision: i64 = sqlx::query_scalar(
         "insert into graph.meeting_series as s (series, node_id, title, readers, properties, binding, series_revision, importers) \
@@ -406,7 +424,7 @@ pub(crate) async fn put_series_manifest(
     if keys.len() != input.items.len() || keys.iter().any(|series| !key(series)) {
         return Err(bad("invalid or duplicate series key"));
     }
-    let mut tx = begin_series_write(&db, &actor).await?;
+    let mut tx = begin_series_write(&db, &actor, true).await?;
     let mut upserted = 0;
     for item in &input.items {
         upserted +=
@@ -430,13 +448,15 @@ pub(crate) async fn put_series_manifest(
 async fn begin_series_write(
     db: &PgPool,
     actor: &Actor,
+    shared: bool,
 ) -> Result<Transaction<'static, Postgres>, AppError> {
     let mut tx = tx::begin(db, actor).await?;
     // Serialize the desired-state pass with occurrence imports and individual series updates.
     sqlx::query(
         "select graph.lock_meeting_series_write(), \
-         set_config('factory.graph_owned_meeting_series', 'on', true)",
+         set_config('factory.graph_owned_meeting_series', $1, true)",
     )
+    .bind(if shared { "on" } else { "off" })
     .execute(&mut *tx)
     .await
     .context("authorize and lock meeting series writes")?;
@@ -582,24 +602,13 @@ pub(crate) async fn put(
     }
     let importer = graph_reader(&caller, &actor)?;
     input.validate()?;
-    let mut tx = begin_series_write(&db, &actor).await?;
+    let mut tx = begin_series_write(&db, &actor, true).await?;
     save_imported_series(&mut tx, &series, &input, importer.as_deref()).await?;
-    let relations: HashSet<_> = input
-        .ticket_links
-        .iter()
-        .map(|link| link.relation.as_str())
-        .collect();
-    let known: i64 = sqlx::query_scalar(
-        "select count(*) from graph.rel_shape where account = public.instance_account() \
-         and src_kind = 'ticket' and dst_kind = 'meeting' and rel = any($1)",
+    check_relations(
+        &mut tx,
+        input.ticket_links.iter().map(|link| link.relation.as_str()),
     )
-    .bind(relations.iter().copied().collect::<Vec<_>>())
-    .fetch_one(&mut *tx)
-    .await
-    .context("check meeting relations against ontology")?;
-    if known as usize != relations.len() {
-        return Err(bad("unknown meeting relation"));
-    }
+    .await?;
     let node_key = format!("import/{series}/{occurrence}");
     sqlx::query("insert into graph.node (kind, key) values ('meeting', $1) on conflict (account, kind, key) do nothing")
         .bind(&node_key).execute(&mut *tx).await.context("ensure meeting node")?;
@@ -622,6 +631,25 @@ pub(crate) async fn put(
     ))
 }
 
+async fn check_relations<'a>(
+    tx: &mut Transaction<'_, Postgres>,
+    relations: impl Iterator<Item = &'a str>,
+) -> Result<(), AppError> {
+    let distinct: HashSet<_> = relations.collect();
+    let known: i64 = sqlx::query_scalar(
+        "select count(*) from graph.rel_shape where account = public.instance_account() \
+         and src_kind = 'ticket' and dst_kind = 'meeting' and rel = any($1)",
+    )
+    .bind(distinct.iter().copied().collect::<Vec<_>>())
+    .fetch_one(&mut **tx)
+    .await
+    .context("check meeting relations against ontology")?;
+    if known as usize != distinct.len() {
+        return Err(bad("unknown meeting relation"));
+    }
+    Ok(())
+}
+
 async fn replace_evidence(
     tx: &mut Transaction<'_, Postgres>,
     series: &str,
@@ -637,7 +665,7 @@ async fn replace_evidence(
            on (c.account,c.series,c.occurrence,c.external_id) = (m.account,m.series,m.occurrence,m.capture_id) \
          join jsonb_to_recordset($3) fresh(external_id text,source text,segments jsonb) \
            on (fresh.external_id,fresh.source) = (c.external_id,c.source) \
-         where m.account = public.instance_account() and m.series = $1 and m.occurrence = $2 \
+         where m.account = public.instance_account() and m.series = $1 and m.occurrence = $2 and c.private_owner is null \
            and (c.segments->m.segment_index) - array['properties','embedding'] \
              = (fresh.segments->m.segment_index) - array['properties','embedding']",
     )
@@ -654,7 +682,7 @@ async fn replace_evidence(
         .map(|capture| capture.external_id.as_str())
         .chain(input.removed_capture_ids.iter().map(String::as_str))
         .collect();
-    sqlx::query("delete from graph.meeting_capture where account = public.instance_account() and series = $1 and occurrence = $2 and external_id = any($3)")
+    sqlx::query("delete from graph.meeting_capture where account = public.instance_account() and series = $1 and occurrence = $2 and private_owner is null and external_id = any($3)")
         .bind(series).bind(occurrence).bind(&touched).execute(&mut **tx).await.context("reconcile meeting captures")?;
     sqlx::query(
         "insert into graph.meeting_capture (series, occurrence, external_id, source, segments, properties, embedding) \
@@ -664,7 +692,7 @@ async fn replace_evidence(
     .bind(series).bind(occurrence).bind(DbJson(&input.captures))
     .execute(&mut **tx).await.context("save meeting captures")?;
     let captures: i64 = sqlx::query_scalar(
-        "select count(*) from graph.meeting_capture where account = public.instance_account() and series = $1 and occurrence = $2",
+        "select count(*) from graph.meeting_capture where account = public.instance_account() and series = $1 and occurrence = $2 and private_owner is null",
     )
     .bind(series)
     .bind(occurrence)
@@ -710,15 +738,17 @@ async fn replace_evidence(
     sqlx::query(
         "delete from graph.meeting_ticket_annotation a where a.account = public.instance_account() \
          and a.series = $1 and a.occurrence = $2 and not exists (\
-             select 1 from graph.meeting_ticket t where (t.account,t.series,t.occurrence,t.ticket_seq) \
-             = (a.account,a.series,a.occurrence,a.ticket_seq))",
+             select 1 from graph.meeting_ticket t join graph.meeting_capture c \
+             on (c.account,c.series,c.occurrence,c.external_id) = (t.account,t.series,t.occurrence,t.capture_id) \
+             where (t.account,t.series,t.occurrence,t.ticket_seq) = (a.account,a.series,a.occurrence,a.ticket_seq) \
+             and c.private_owner is null)",
     )
     .bind(series)
     .bind(occurrence)
     .execute(&mut **tx)
     .await
     .context("prune meeting ticket annotations without evidence")?;
-    unmatched_tickets(tx, series, occurrence).await
+    unmatched_tickets(tx, series, occurrence, None, false).await
 }
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -734,16 +764,21 @@ async fn unmatched_tickets(
     tx: &mut Transaction<'_, Postgres>,
     series: &str,
     occurrence: &str,
+    capture_id: Option<&str>,
+    include_private: bool,
 ) -> Result<Vec<UnmatchedTicket>, AppError> {
     sqlx::query_as(
         "select m.legacy_id,m.relation,m.capture_id,m.segment_index,(c.segments->m.segment_index->>'start_ms')::bigint start_ms \
          from graph.meeting_ticket_mention m join graph.meeting_capture c \
            on (c.account,c.series,c.occurrence,c.external_id) = (m.account,m.series,m.occurrence,m.capture_id) \
          where m.account = public.instance_account() and m.series = $1 and m.occurrence = $2 and m.ticket_seq is null \
+           and ($3::text is null or m.capture_id = $3) and ($4 or c.private_owner is null) \
          order by m.capture_id,m.segment_index,m.legacy_id,m.relation",
     )
     .bind(series)
     .bind(occurrence)
+    .bind(capture_id)
+    .bind(include_private)
     .fetch_all(&mut **tx)
     .await
     .context("read unmatched meeting ticket mentions")
@@ -817,16 +852,12 @@ pub(crate) async fn read_scope(
         .execute(&mut *tx)
         .await
         .context("set meeting read snapshot")?;
-    if reader.is_some() {
-        sqlx::query(
-            "select set_config('hub.actor', $1, true), set_config('hub.actor_kind', $2, true)",
-        )
+    sqlx::query("select set_config('hub.actor', $1, true), set_config('hub.actor_kind', $2, true)")
         .bind(&actor.id)
         .bind(&actor.kind)
         .execute(&mut *tx)
         .await
         .context("set graph reader")?;
-    }
     Ok((tx, reader))
 }
 
@@ -1018,7 +1049,7 @@ pub(crate) async fn detail(
          order by t.code",
     )
     .bind(&series).bind(&occurrence).fetch_all(&mut *tx).await.context("read visible meeting annotations")?;
-    let unmatched_tickets = unmatched_tickets(&mut tx, &series, &occurrence).await?;
+    let unmatched_tickets = unmatched_tickets(&mut tx, &series, &occurrence, None, true).await?;
     tx.commit().await.context("close meeting detail")?;
     Ok(Json(MeetingOutput {
         detail,

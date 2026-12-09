@@ -299,6 +299,9 @@ pub fn route_allowed(caller: &str, method: &Method, path: &str) -> bool {
             && (method == Method::PUT
                 || (path == crate::meetings::SERIES_PATH && method == Method::GET));
     }
+    if crate::meetings::is_private_transcript_route(path) {
+        return caller == "hub-web" && method == Method::POST;
+    }
     if caller == crate::meetings::CALLER {
         return crate::meetings::is_route(path) && matches!(*method, Method::GET | Method::PUT);
     }
@@ -406,6 +409,17 @@ mod tests {
             &Method::PUT,
             "/api/meetings/tickets"
         ));
+    }
+
+    #[test]
+    fn only_web_can_submit_private_transcripts() {
+        let path = "/api/meetings/planning%3Areview/occurrence/private-transcripts";
+        assert!(route_allowed("hub-web", &Method::POST, path));
+        assert!(!route_allowed("hub-web", &Method::GET, path));
+        assert!(!route_allowed("hub-web", &Method::PUT, path));
+        assert!(!route_allowed(crate::meetings::CALLER, &Method::POST, path));
+        assert!(!route_allowed(crate::meetings::CALLER, &Method::GET, path));
+        assert!(!route_allowed("hub-ingest", &Method::POST, path));
     }
 
     fn set(list: &[(&str, &str)]) -> CallerSet {
