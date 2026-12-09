@@ -53,6 +53,70 @@ test('standard GraphQL introspection fits the selected field and depth bounds', 
   assert.ok(result.data?.__schema);
 });
 
+test('legacy graph queries and writes preserve exact edge IDs across the HTTP boundary', async () => {
+  process.env.HUB_HTTP = 'http://hub.test';
+  delete process.env.HUB_CALLER_SECRET_FILE;
+  const warn = mock.method(console, 'warn', () => {});
+  const exact = '9223372036854775807';
+  const publicId = '7ZZZZZZZZZZZZ';
+  const closed: string[] = [];
+  const json = (text: string) => new Response(text, { headers: { 'content-type': 'application/json' } });
+  const edge = (id: string) => `{"id":${id},"src":"one","dst":"two","properties":{"id":123}}`;
+  const fetchMock = mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    const path = new URL(url).pathname;
+    if (path === '/api/ontology') return Response.json(ontology);
+    if (path === '/api/graph') return json(`{"edges":[${edge(exact)}],"nodes":[{"code":"one"}]}`);
+    if (path === '/api/tickets/one/links') return json(`{"links":[${edge(exact)}],"documents":[]}`);
+    if (path === '/api/documents/docs/index.md') {
+      return json(`{"documents":[{"edge_id":${exact},"repo":"examples/hub","path":"docs/related.md"}],"tickets":[]}`);
+    }
+    assert.equal(init.method, 'POST');
+    if (path === '/api/edges') return json(edge(exact));
+    const id = /^\/api\/edges\/([0-9]+)\/close$/.exec(path)?.[1];
+    assert.ok(id);
+    closed.push(id);
+    return json(edge(id));
+  });
+  const request = async (query: string) => (await handleGraphqlHttp(post(query), { origin, userId: 'reader' })).json();
+  const publicEdge = { id: publicId, src: 'one', dst: 'two', properties: { id: 123 } };
+  try {
+    assert.deepEqual(await request(`{
+      planningGraph(project: "example")
+      ticketLinks(code: "one")
+      document(path: "docs/index.md", repo: "examples/hub")
+    }`), { data: {
+      planningGraph: { edges: [publicEdge], nodes: [{ code: 'one' }] },
+      ticketLinks: { links: [publicEdge], documents: [] },
+      document: { documents: [{ edge_id: publicId, repo: 'examples/hub', path: 'docs/related.md' }], tickets: [] }
+    } });
+    assert.deepEqual(await request(`mutation {
+      link(input: { src: { kind: "ticket", key: "one" }, dst: { kind: "ticket", key: "two" }, rel: "blocks" })
+      compact: unlink(edgeId: "${publicId}", reason: "removed")
+      fixed: unlink(edgeId: "P777777777776", reason: "removed")
+      thirtyTwo: unlink(edgeId: "010", reason: "removed")
+      ten: unlink(edgeId: "10", reason: "removed")
+    }`), { data: {
+      link: publicEdge, compact: publicEdge, fixed: publicEdge,
+      thirtyTwo: { ...publicEdge, id: '010' }, ten: { ...publicEdge, id: 'A' }
+    } });
+    const withId = async (jsonId: string) => {
+      const query = 'mutation Close($id: ID!) { unlink(edgeId: $id, reason: "removed") }';
+      const request = new Request(`${origin}/api/graphql`, {
+        method: 'POST', headers: { origin, 'content-type': 'application/json' },
+        body: `{"query":${JSON.stringify(query)},"variables":{"id":${jsonId}}}`
+      });
+      return (await handleGraphqlHttp(request, { origin, userId: 'reader' })).json();
+    };
+    const rejected = await withId(exact);
+    assert.match(rejected.errors?.[0]?.message ?? '', /Send large IDs as strings/);
+    assert.deepEqual(await withId(JSON.stringify(exact)), { data: { unlink: publicEdge } });
+    assert.deepEqual(closed, [exact, exact, '32', '10', exact]);
+  } finally {
+    fetchMock.mock.restore();
+    warn.mock.restore();
+  }
+});
+
 test('a subscription skips events revoked between deliveries', async () => {
   process.env.HUB_HTTP = 'http://hub.test';
   delete process.env.HUB_CALLER_SECRET_FILE;
@@ -116,7 +180,7 @@ test('GraphQL SSE sends selected fields as the signed-in actor and aborts its so
       data += decoder.decode(value, { stream: true });
     }
     assert.match(data, /event: next/);
-    assert.match(data, /"data":\{"changes":\{"cursor":"2","nodeId":"AAAAAAAAAAAAG"\}\}/);
+    assert.match(data, /"data":\{"changes":\{"cursor":"2","nodeId":"3"\}\}/);
     assert.ok(!data.includes('"kind"'));
     await reader.cancel();
     assert.equal(sourceSignal?.aborted, true);

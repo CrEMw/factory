@@ -61,9 +61,17 @@ Events are delivered in publication order. A committed change can be delivered w
 Upgraded servers accept cursors from the previous release and preserve their history cutoff. While replicas are upgrading,
 a request routed to an older replica may reject a new cursor. Reuse the last cursor after the rollout completes.
 
-GraphQL and MCP use uppercase unpadded RFC 4648 Base32 node IDs. Read and write node IDs as opaque strings, including
-`Node.id`, edge endpoints and `GraphChange.nodeId`. IDs encoded from legacy bigint keys contain 13 characters and IDs
-encoded from scoped UUIDs contain 26. Pass the returned ID back to `node`, `edges`, `updateNode` or `linkNodes`.
+GraphQL and MCP use uppercase positional Crockford Base32 (`0123456789ABCDEFGHJKMNPQRSTVWXYZ`) for node and edge IDs.
+For example, the integer key `5998` is published as `5VE`. Treat IDs as opaque strings, including `Node.id`,
+`Edge.id`, edge endpoints and `GraphChange.nodeId`. Reuse them in `node`, `edges`, `updateNode`, `linkNodes`
+and, for writable edges in unscoped installations, `unlink`.
+
+Previously issued RFC 4648 IDs, decimal integer keys and raw UUIDs still work as inputs. An all-digit Crockford
+integer with two or more digits has a leading `0`, so `010` identifies decimal 32 and `10` still identifies
+decimal 10. A scoped ID whose Crockford spelling would also be a valid old UUID encoding has the same leading
+`0` discriminator. Crockford input also accepts lowercase, groups separated by hyphens and the lookalikes
+`O` for `0` and `I` or `L` for `1` when the spelling is unambiguous. Derived read-only edges have stable IDs
+that start with `0` and contain 21 characters.
 
 #### Extending the ontology
 

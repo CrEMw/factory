@@ -1,45 +1,128 @@
-import { GraphQLError } from 'graphql';
+import { createHash } from 'node:crypto';
+import { GraphQLError, GraphQLID, GraphQLScalarType } from 'graphql';
 
-const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+export const GraphId = new GraphQLScalarType({
+  ...GraphQLID.toConfig(),
+  coerceInputValue(value) {
+    if (typeof value === 'number' && Number.isInteger(value) && !Number.isSafeInteger(value)) {
+      throw new GraphQLError('Send large IDs as strings');
+    }
+    return GraphQLID.coerceInputValue(value);
+  }
+});
+
+const crockford = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+const rfc4648 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+const crockfordId = /^[0-9A-HJKMNP-TV-Z]+$/;
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const maxBigintId = (1n << 63n) - 1n;
+const maxUuidId = (1n << 128n) - 1n;
+const readOnlyEdgeId = /^0[0-9A-HJKMNP-TV-Z]{20}$/;
 
-function legacyId(id: string): bigint | undefined {
+function decimalId(id: string): bigint | undefined {
   if (!/^[1-9][0-9]{0,18}$/.test(id)) return undefined;
   const number = BigInt(id);
   if (number <= maxBigintId) return number;
 }
 
-export function encodeNodeId(id: unknown): string {
-  if (typeof id !== 'string') throw new GraphQLError('Hub returned an invalid node ID');
-  const scoped = uuid.test(id);
-  const number = scoped ? BigInt(`0x${id.replaceAll('-', '')}`) : legacyId(id);
-  if (number === undefined) throw new GraphQLError('Hub returned an invalid node ID');
-
-  // RFC 4648 supplies zero bits on the right of a partial final group.
-  let groups = number << (scoped ? 2n : 1n);
+function encodeCrockford(number: bigint): string {
   let encoded = '';
-  for (let i = 0; i < (scoped ? 26 : 13); i += 1) {
-    encoded = alphabet[Number(groups & 31n)] + encoded;
-    groups >>= 5n;
-  }
+  do {
+    encoded = crockford[Number(number & 31n)] + encoded;
+    number >>= 5n;
+  } while (number);
   return encoded;
+}
+
+function readBase32(id: string, alphabet: string): bigint {
+  let number = 0n;
+  for (const digit of id) number = (number << 5n) | BigInt(alphabet.indexOf(digit));
+  return number;
+}
+
+function isRfcId(id: string, width: number, padding: number): boolean {
+  return id.length === width && /^[A-Z2-7]+$/.test(id) &&
+    (rfc4648.indexOf(id[id.length - 1]) & ((1 << padding) - 1)) === 0;
+}
+
+function rfcBigintId(id: string): bigint | undefined {
+  if (!isRfcId(id, 13, 1)) return undefined;
+  const number = readBase32(id, rfc4648) >> 1n;
+  if (number > 0n && number <= maxBigintId) return number;
+}
+
+function normalizeCrockford(id: string, scoped: boolean): string | undefined {
+  if (!/^[0-9A-Za-z]+(?:-[0-9A-Za-z]+)*$/.test(id)) return undefined;
+  const spelling = id.replaceAll('-', '').toUpperCase();
+  // Case, grouping and lookalike aliases must not reinterpret a legacy spelling.
+  if (scoped ? isRfcId(spelling, 26, 2) : rfcBigintId(spelling) !== undefined) return undefined;
+  const normalized = spelling.replaceAll('O', '0').replace(/[IL]/g, '1');
+  if (crockfordId.test(normalized)) return normalized;
+}
+
+function encodeBigint(number: bigint): string {
+  const encoded = encodeCrockford(number);
+  return /^[0-9]{2,}$/.test(encoded) ? `0${encoded}` : encoded;
+}
+
+function encodeUuid(number: bigint): string {
+  const encoded = encodeCrockford(number);
+  return isRfcId(encoded, 26, 2) ? `0${encoded}` : encoded;
+}
+
+export function encodeNodeId(id: unknown): string {
+  if (typeof id === 'string') {
+    if (uuid.test(id)) return encodeUuid(BigInt(`0x${id.replaceAll('-', '')}`));
+    const number = decimalId(id);
+    if (number !== undefined) return encodeBigint(number);
+  }
+  throw new GraphQLError('Hub returned an invalid node ID');
+}
+
+function decodeBigint(id: string): bigint | undefined {
+  const legacy = decimalId(id) ?? rfcBigintId(id);
+  if (legacy !== undefined) return legacy;
+  const normalized = normalizeCrockford(id, false);
+  if (normalized && normalized.length <= 14) {
+    const number = readBase32(normalized, crockford);
+    if (number > 0n && number <= maxBigintId && encodeBigint(number) === normalized) return number;
+  }
 }
 
 export function decodeNodeId(id: unknown, scoped: boolean): string {
   if (typeof id !== 'string') throw new GraphQLError('Invalid node ID');
-  if (scoped ? uuid.test(id) : legacyId(id) !== undefined) return id.toLowerCase();
-  if (id.length !== (scoped ? 26 : 13) || !/^[A-Z2-7]+$/.test(id)) throw new GraphQLError('Invalid node ID');
-
-  let groups = 0n;
-  for (const digit of id) groups = (groups << 5n) | BigInt(alphabet.indexOf(digit));
-  const padding = scoped ? 2n : 1n;
-  if (groups & ((1n << padding) - 1n)) throw new GraphQLError('Invalid node ID');
-  const number = groups >> padding;
   if (!scoped) {
-    if (number === 0n || number > maxBigintId) throw new GraphQLError('Invalid node ID');
+    const number = decodeBigint(id);
+    if (number === undefined) throw new GraphQLError('Invalid node ID');
     return number.toString();
+  }
+  if (uuid.test(id)) return id.toLowerCase();
+
+  let number: bigint;
+  if (isRfcId(id, 26, 2)) {
+    number = readBase32(id, rfc4648) >> 2n;
+  } else {
+    const normalized = normalizeCrockford(id, true);
+    if (!normalized || normalized.length > 27) throw new GraphQLError('Invalid node ID');
+    number = readBase32(normalized, crockford);
+    if (number > maxUuidId || encodeUuid(number) !== normalized) throw new GraphQLError('Invalid node ID');
   }
   const hex = number.toString(16).padStart(32, '0');
   return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-');
+}
+
+export function encodeEdgeId(id: unknown): string {
+  if (typeof id === 'string' && id.startsWith('[') && id.endsWith(']')) {
+    const digest = createHash('sha256').update(id).digest('hex').slice(0, 24);
+    return `0${encodeCrockford(BigInt(`0x${digest}`)).padStart(20, '0')}`;
+  }
+  return encodeNodeId(id);
+}
+
+export function decodeEdgeId(id: unknown): string {
+  if (typeof id !== 'string') throw new GraphQLError('Invalid edge ID');
+  if (readOnlyEdgeId.test(id)) throw new GraphQLError('Read-only edge IDs cannot be unlinked');
+  const number = decodeBigint(id);
+  if (number === undefined) throw new GraphQLError('Invalid edge ID');
+  return number.toString();
 }
