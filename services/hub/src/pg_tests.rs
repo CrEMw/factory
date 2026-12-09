@@ -3620,17 +3620,53 @@ async fn meeting_import_retries_reconcile_and_respect_readers() {
         .await;
         assert_eq!(r.0, StatusCode::OK, "{}", r.1);
     }
+    let mut omitted_embeddings = input.clone();
+    omitted_embeddings
+        .as_object_mut()
+        .unwrap()
+        .remove("embeddings");
+    omitted_embeddings["captures"][0]["segments"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("embedding");
+    omitted_embeddings["captures"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("embedding");
+    omitted_embeddings["ticket_annotations"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("embedding");
+    assert_eq!(
+        request(
+            "PUT",
+            path.into(),
+            "hub-meetings",
+            String::new(),
+            omitted_embeddings
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
     let worker_actor = tx::resolve("hub-meetings", None, None).unwrap();
     let mut worker = tx::begin(&db, &worker_actor).await.unwrap();
-    let (capture_properties, capture_embedding): (Value, Vec<f32>) = sqlx::query_as(
-        "select properties, embedding from graph.meeting_capture \
-         where series = 'synthetic' and occurrence = 'first' and external_id = 'cap-1'",
+    let (capture_properties, vectors): (Value, Value) = sqlx::query_as(
+        "select c.properties,jsonb_build_array(s.embedding,o.embedding,c.embedding, \
+             c.segments->0->'embedding',a.embedding) from graph.meeting_capture c \
+         join graph.meeting_occurrence o using (account,series,occurrence) \
+         join graph.meeting_series s using (account,series) \
+         join graph.meeting_ticket_annotation a using (account,series,occurrence) \
+         where c.series = 'synthetic' and c.occurrence = 'first' and c.external_id = 'cap-1'",
     )
     .fetch_one(&mut *worker)
     .await
     .unwrap();
     assert_eq!(capture_properties, input["captures"][0]["properties"]);
-    assert_eq!(capture_embedding, vec![0.25, 0.75]);
+    assert_eq!(
+        vectors,
+        json!([[0.1, 0.2], [0.3, 0.4], [0.25, 0.75], [0.5, 0.6], [0.1, 0.2]])
+    );
     let graph_nodes: i64 = sqlx::query_scalar(
         "select count(*) from graph.node where (kind, key) in (('meeting_series', 'synthetic'), ('meeting', 'import/synthetic/first'))",
     )
@@ -4078,7 +4114,8 @@ async fn meeting_import_retries_reconcile_and_respect_readers() {
         "organizer_id":"organizer-fixture", "online_meeting_id":"meeting/opaque==",
         "calendar_series_id":"calendar-fixture", "calendar_user_id":null,
     });
-    let config = json!({"title":"Canonical series","readers":[reader_id],"binding":binding});
+    let installed = json!({"recurring":false,"calendar_policy":"installation preference"});
+    let config = json!({"title":"Canonical series","readers":[reader_id],"binding":binding,"properties":installed});
     let mut invalid_config = config.clone();
     invalid_config["binding"]["calendar_series_id"] = json!("..");
     assert_eq!(
@@ -4135,7 +4172,10 @@ async fn meeting_import_retries_reconcile_and_respect_readers() {
     );
 
     let mut imported = json!({"title":"Synthetic occurrence","starts_at":"2026-01-05T13:00:00Z",
-        "captures":[],"ticket_links":[],"series_properties":[{"key":"origin","value":"fixture"}]});
+        "captures":[],"ticket_links":[],"series_properties":[
+            {"key":"origin","value":"fixture"}, {"key":"embedding_model","value":"fixture-v1"}
+        ],
+        "embeddings":{"series":[0.1,0.2]}});
     assert_eq!(
         service("PUT", occurrence, imported.clone()).await.0,
         StatusCode::CONFLICT
@@ -4152,6 +4192,12 @@ async fn meeting_import_retries_reconcile_and_respect_readers() {
     );
     imported["series_title"] = json!("Untrusted worker title");
     imported["readers"] = json!(["fixture-denied"]);
+    imported["series_properties"] = json!([
+        {"key":"recurring","value":true},
+        {"key":"calendar_policy","value":"untrusted worker preference"},
+        {"key":"embedding_model","value":"fixture-v2"}
+    ]);
+    imported.as_object_mut().unwrap().remove("embeddings");
     assert_eq!(
         service("PUT", occurrence, imported.clone()).await.0,
         StatusCode::OK
@@ -4159,6 +4205,39 @@ async fn meeting_import_retries_reconcile_and_respect_readers() {
     let r = viewer(occurrence, &reader_id).await;
     assert_eq!(r.0, StatusCode::OK);
     assert_eq!(r.1["series_title"], "Canonical series");
+    assert_eq!(
+        r.1["series_properties"],
+        json!([
+            {"key":"origin","value":"fixture"}, {"key":"embedding_model","value":"fixture-v2"}
+        ])
+    );
+    let (status, series_nodes) = viewer(
+        "/api/property-graph?kind=node&label=meeting_series",
+        &reader_id,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let registered = series_nodes["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["properties"]["series"] == "bound-fixture")
+        .unwrap();
+    assert_eq!(
+        registered["properties"]["recurring"],
+        installed["recurring"]
+    );
+    assert_eq!(
+        registered["properties"]["calendar_policy"],
+        installed["calendar_policy"]
+    );
+    let series_vector: Vec<f32> = sqlx::query_scalar(
+        "select embedding from graph.meeting_series where series = 'bound-fixture'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(series_vector, vec![0.1, 0.2]);
     assert_eq!(
         viewer(occurrence, "fixture-denied").await.0,
         StatusCode::NOT_FOUND
@@ -4256,13 +4335,13 @@ async fn meeting_import_retries_reconcile_and_respect_readers() {
     let mut snapshot = json!({
         "title":"MCP occurrence", "starts_at":"2026-01-05T13:00:00Z", "series_revision":1,
         "captures":[
-            {"source":"Teams", "external_id":"transcript-2", "properties":[
+            {"source":"Teams", "external_id":"transcript-2", "embedding":[0.5,0.6],"properties":[
                 {"key":"capture_started_at","value":"2026-01-05T12:02:00-01:00"},
                 {"key":"capture_created_at","value":"2026-01-05T13:03:00Z"},
                 {"key":"source_vtt_sha256","value":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
             ], "segments":[
-                {"start_ms":50,"end_ms":150,"text":"Restarted recording"},
-                {"start_ms":200,"end_ms":350,"speaker":null,"text":"Ticket evidence"},
+                {"start_ms":50,"end_ms":150,"text":"Restarted recording","embedding":[0.3,0.4]},
+                {"start_ms":200,"end_ms":350,"speaker":null,"text":"Ticket evidence","embedding":[0.7,0.8]},
                 {"start_ms":600,"end_ms":800,"text":"Last cue"}
             ]},
             {"source":"teams", "external_id":"transcript-1", "properties":[
@@ -4272,6 +4351,7 @@ async fn meeting_import_retries_reconcile_and_respect_readers() {
                 {"start_ms":1300,"end_ms":1500,"text":"Before the restart"}
             ]}
         ],
+        "embeddings":{"occurrence":[0.1,0.2]},
         "ticket_links":[
             {"legacy_id":"MEET-1","relation":"discussed_in","capture_id":"transcript-1","segment_index":0},
             {"legacy_id":"MEET-1","relation":"discussed_in","capture_id":"transcript-2","segment_index":1}
@@ -4293,6 +4373,20 @@ async fn meeting_import_retries_reconcile_and_respect_readers() {
             .0,
         StatusCode::BAD_REQUEST
     );
+    for (field, value) in [
+        (
+            "series_properties",
+            json!([{"key":"recurrence","value":"untrusted"}]),
+        ),
+        ("embeddings", json!({"series":[0.8,0.9]})),
+    ] {
+        let mut untrusted = snapshot.clone();
+        untrusted[field] = value;
+        assert_eq!(
+            mcp(mcp_occurrence, &reader_id, untrusted).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
     let written = mcp(mcp_occurrence, &reader_id, snapshot.clone()).await;
     assert_eq!(written.0, StatusCode::OK);
     assert!(
@@ -4312,8 +4406,9 @@ async fn meeting_import_retries_reconcile_and_respect_readers() {
     let mcp_key = mcp_occurrence.rsplit('/').next().unwrap();
     let stored_parts = || async {
         let mut tx = tx::begin(&db, &worker_actor).await.unwrap();
-        let parts: Vec<(i64, String, String, Value, Value)> = sqlx::query_as(
-            "select node_id, external_id, source, properties, segments from graph.meeting_capture \
+        type StoredCapture = (i64, String, String, Value, Value, Option<Vec<f32>>);
+        let parts: Vec<StoredCapture> = sqlx::query_as(
+            "select node_id, external_id, source, properties, segments, embedding from graph.meeting_capture \
              where series='mcp-fixture' and occurrence=$1 and lower(source)='teams' order by node_id",
         )
         .bind(mcp_key)
@@ -4473,8 +4568,13 @@ async fn meeting_import_retries_reconcile_and_respect_readers() {
 
     let mut refresh = snapshot.clone();
     refresh["ticket_links"] = json!([]);
+    refresh.as_object_mut().unwrap().remove("embeddings");
     for capture in refresh["captures"].as_array_mut().unwrap() {
         capture.as_object_mut().unwrap().remove("properties");
+        capture.as_object_mut().unwrap().remove("embedding");
+        for cue in capture["segments"].as_array_mut().unwrap() {
+            cue.as_object_mut().unwrap().remove("embedding");
+        }
     }
     for (caller, input) in [
         ("hub-meetings", refresh.clone()),
@@ -4509,13 +4609,37 @@ async fn meeting_import_retries_reconcile_and_respect_readers() {
     assert_eq!(retried_parts[0].2, "teams");
     assert_eq!(retried_parts[0].3, physical[0].3);
     assert_eq!(retried_parts[0].4[1]["speaker"], "Unknown");
+    assert_eq!(
+        retried_parts[0].4[1]["embedding"],
+        physical[0].4[1]["embedding"]
+    );
+    assert_eq!(retried_parts[0].5, Some(vec![0.5, 0.6]));
+    let occurrence_vector = || async {
+        sqlx::query_scalar::<_, Option<Vec<f32>>>(
+            "select embedding from graph.meeting_occurrence where series='mcp-fixture' and occurrence=$1",
+        )
+        .bind(mcp_key)
+        .fetch_one(&db)
+        .await
+        .unwrap()
+    };
+    assert_eq!(occurrence_vector().await, Some(vec![0.1, 0.2]));
     let (status, equivalent) = viewer(&detail_path, reader_only).await;
     assert_eq!(status, StatusCode::OK, "{equivalent}");
     assert_eq!(equivalent["ticket_links"], before["ticket_links"]);
     assert_eq!(coordinates(&equivalent["captures"][0]), timeline);
 
     refresh["captures"][0]["segments"][1]["end_ms"] = json!(400);
+    refresh["captures"][0]["segments"][1]["text"] = json!("Corrected ticket evidence");
     assert_eq!(service("PUT", mcp_occurrence, refresh).await, written);
+    let corrected_parts = stored_parts().await;
+    assert_eq!(
+        corrected_parts[0].4[0]["embedding"],
+        physical[0].4[0]["embedding"]
+    );
+    assert!(corrected_parts[0].4[1].get("embedding").is_none());
+    assert_eq!(corrected_parts[0].5, None);
+    assert_eq!(occurrence_vector().await, None);
     let (status, changed) = viewer(&detail_path, reader_only).await;
     assert_eq!(status, StatusCode::OK, "{changed}");
     let updated = &changed["captures"][0];

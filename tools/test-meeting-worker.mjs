@@ -56,6 +56,7 @@ test('reads Graph-owned bindings with the worker caller and sends the revision o
   assert.equal(document.series_revision, 7);
   assert.deepEqual(document.readers, ['alice']);
   assert.equal(document.binding, undefined);
+  assert.deepEqual(document.series_properties.map(({ key }) => key), ['analyzer_version', 'embedding_model', 'input_sha256']);
   assert.equal(document.captures[0].segments[0].text, 'Example caption.');
   assert.deepEqual(document.captures[0].properties.find(({ key }) => key === 'capture_created_at'),
     { key: 'capture_created_at', value: '2026-07-06T15:00:00Z' });

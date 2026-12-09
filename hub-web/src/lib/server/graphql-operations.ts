@@ -103,6 +103,29 @@ function encodeMeetingResult(value: unknown): Args {
   return { ...meeting, nodeId: encodeNodeId(node_id) };
 }
 
+function meetingKnowledgeInput(value: unknown): Args {
+  const draft = { ...(value as Args) };
+  for (const field of ['attendees', 'projects', 'document_ids']) {
+    const ids = draft[field];
+    if (Array.isArray(ids)) draft[field] = ids.map(id => decodeNodeId(id, false));
+  }
+  if (Array.isArray(draft.items)) {
+    draft.items = draft.items.map((item: Args) => !Array.isArray(item?.owner_ids) ? item : {
+      ...item, owner_ids: item.owner_ids.map(id => decodeNodeId(id, false))
+    });
+  }
+  return draft;
+}
+
+function encodeMeetingKnowledge(value: unknown): Args {
+  const result = encodeMeetingResult(value);
+  for (const field of ['items', 'materials']) {
+    const entries = result[field];
+    if (Array.isArray(entries)) result[field] = entries.map(encodeMeetingResult);
+  }
+  return result;
+}
+
 function write(
   method: 'POST' | 'PUT' | 'PATCH', path: string | ((args: Args) => string),
   args: GraphQLFieldConfigArgumentMap,
@@ -169,6 +192,16 @@ export function domainMutations(nodeType: GraphQLInterfaceType, scoped: boolean,
           'A meeting snapshot with series_revision, title, starts_at, captures and ticket_links in snake_case.' }
       }, ({ input }) => input, encodeMeetingResult),
       description: 'Import a meeting snapshot for a series for which the signed-in user has import permission.'
+    },
+    addMeetingKnowledge: {
+      ...write('POST', ({ series, occurrence }) =>
+        meetingPath(String(series), String(occurrence)) + '/knowledge', {
+        series: required,
+        occurrence: required,
+        input: { type: new GraphQLNonNull(GraphJson), description:
+          'Additive records with series_revision and optional attendees, projects, ticket_links, document_ids, materials and items.' }
+      }, ({ input }) => meetingKnowledgeInput(input), encodeMeetingKnowledge),
+      description: 'Add graph records and shared ticket evidence to a meeting you have permission to annotate.'
     },
     importPrivateTranscript: {
       ...write('POST', ({ series, occurrence }) =>

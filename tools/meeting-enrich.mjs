@@ -127,7 +127,7 @@ export async function enrichMeeting(payload, catalog, options) {
       property('transcript_available', segments.length > 0),
     ],
     series_properties: [property('analyzer_version', VERSION), property('embedding_model', model),
-      property('input_sha256', hash(payload.series_title)), property('recurring', true)],
+      property('input_sha256', hash(payload.series_title))],
     ticket_annotations: tickets.map((ticket, index) => ({
       legacy_id: ticket.legacy_id, embedding: vectors[index + 2 + segments.length],
       properties: [property('analyzer_version', VERSION), property('embedding_model', model),

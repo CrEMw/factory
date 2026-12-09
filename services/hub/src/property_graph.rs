@@ -84,7 +84,10 @@ select (select count(*) from filtered), coalesce(jsonb_agg(jsonb_build_object(
     'properties', graph.project_properties(n.kind, null, null, n.circle_labels,
     coalesce((select jsonb_object_agg(value->>'key', value->'value')
         from jsonb_array_elements(coalesce(o.properties, s.properties, transcript.properties, '[]'::jsonb))), '{}'::jsonb)
-    || n.properties || (case
+    || n.properties || (case when n.meeting_parent_id is not null and n.properties ? 'source_cue_sha256' then
+        jsonb_build_object('source_evidence_current',
+            graph.meeting_knowledge_evidence_current(n.account,n.meeting_parent_id,n.properties))
+        else '{}'::jsonb end) || (case
         when t.seq is not null then jsonb_build_object('code', t.code, 'summary', t.summary, 'legacy_id', t.legacy_id,
             'project', t.project, 'status', t.status, 'priority', t.priority, 'tags', t.tags)
         when o.node_id is not null then jsonb_build_object(

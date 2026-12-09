@@ -373,7 +373,8 @@ async fn save_legacy_series(
          select $1,n.id,$2,$3,coalesce($4,'[]'::jsonb),$5 from graph.node n \
          where n.account = public.instance_account() and n.kind = 'meeting_series' and n.key = $1 \
          on conflict (account, series) do update set title=excluded.title, readers=excluded.readers, \
-         properties=coalesce($4,s.properties), embedding=case when $4 is null then s.embedding else excluded.embedding end \
+         properties=coalesce($4,s.properties), embedding=coalesce(excluded.embedding, \
+           case when s.title = excluded.title then s.embedding end) \
          where s.binding is null",
     )
     .bind(series).bind(title).bind(readers)
@@ -436,14 +437,24 @@ async fn save_imported_series(
         }
         (Some((revision, true, _)), Some(observed)) if revision == observed => {
             if importer.is_some()
-                && input.series_properties.is_empty()
-                && input.embeddings.series.is_none()
+                && (!input.series_properties.is_empty() || input.embeddings.series.is_some())
             {
+                return Err(bad("meeting import cannot change series evidence metadata"));
+            }
+            if input.series_properties.is_empty() && input.embeddings.series.is_none() {
                 return Ok(());
             }
             sqlx::query(
-                "update graph.meeting_series set properties = $2, embedding = $3 \
-                        where account = public.instance_account() and series = $1",
+                "update graph.meeting_series s set properties = coalesce((\
+                    select jsonb_agg(latest.property order by latest.idx) from (\
+                        select distinct on (property->>'key') property,idx \
+                        from jsonb_array_elements(s.properties || $2) with ordinality as combined(property,idx) \
+                        where property->>'key' <> 'recurring' and not (n.properties ? (property->>'key')) \
+                        order by property->>'key',idx desc\
+                    ) latest\
+                 ), '[]'), embedding = coalesce($3,s.embedding) \
+                 from graph.node n where (n.account,n.id) = (s.account,s.node_id) \
+                 and s.account = public.instance_account() and s.series = $1",
             )
             .bind(series)
             .bind(DbJson(&input.series_properties))
@@ -485,18 +496,19 @@ pub(crate) async fn put(
     sqlx::query("insert into graph.node (kind, key) values ('meeting', $1) on conflict (account, kind, key) do nothing")
         .bind(&node_key).execute(&mut *tx).await.context("ensure meeting node")?;
     let node_id: String = sqlx::query_scalar(
-        "insert into graph.meeting_occurrence (series, occurrence, node_id, title, starts_at, ends_at, source_url, properties, embedding) \
+        "insert into graph.meeting_occurrence as stored (series, occurrence, node_id, title, starts_at, ends_at, source_url, properties, embedding) \
          select $1,$2,n.id,$3,$4,$5,$6,$7,$8 from graph.node n \
          where n.account = public.instance_account() and n.kind = 'meeting' and n.key = $9 \
          on conflict (account, series, occurrence) do update set title=excluded.title, starts_at=excluded.starts_at, \
-         ends_at=excluded.ends_at, source_url=excluded.source_url, properties=excluded.properties, embedding=excluded.embedding \
+         ends_at=excluded.ends_at, source_url=excluded.source_url, properties=excluded.properties, \
+         embedding=coalesce(excluded.embedding,case when stored.title = excluded.title then stored.embedding end) \
          returning node_id::text",
     )
     .bind(&series).bind(&occurrence).bind(&input.title).bind(input.starts_at).bind(input.ends_at)
     .bind(&input.source_url).bind(DbJson(&input.properties)).bind(&input.embeddings.occurrence)
     .bind(node_key).fetch_one(&mut *tx).await.context("save meeting occurrence")?;
 
-    let unmatched_tickets = transcripts::import_shared(
+    let shared = transcripts::import_shared(
         &mut tx,
         &series,
         &occurrence,
@@ -505,10 +517,21 @@ pub(crate) async fn put(
         &input.ticket_links,
     )
     .await?;
+    if shared.source_text_changed && input.embeddings.occurrence.is_none() {
+        sqlx::query(
+            "update graph.meeting_occurrence set embedding = null \
+             where account = public.instance_account() and series = $1 and occurrence = $2 and embedding is not null",
+        )
+        .bind(&series)
+        .bind(&occurrence)
+        .execute(&mut *tx)
+        .await
+        .context("clear occurrence embedding after source text changes")?;
+    }
     save_ticket_annotations(&mut tx, &series, &occurrence, &input.ticket_annotations).await?;
     tx.commit().await.context("commit meeting snapshot")?;
     Ok(Json(
-        json!({"series":series, "occurrence":occurrence, "node_id":node_id, "unmatched_tickets":unmatched_tickets}),
+        json!({"series":series, "occurrence":occurrence, "node_id":node_id, "unmatched_tickets":shared.unmatched_tickets}),
     ))
 }
 
@@ -538,10 +561,11 @@ async fn save_ticket_annotations(
     annotations: &[TicketAnnotationInput],
 ) -> Result<(), AppError> {
     sqlx::query(
-        "insert into graph.meeting_ticket_annotation (series, occurrence, ticket_seq, properties, embedding) \
+        "insert into graph.meeting_ticket_annotation as stored (series, occurrence, ticket_seq, properties, embedding) \
          select $1,$2,t.seq,a.properties,a.embedding from jsonb_to_recordset($3) a(legacy_id text, properties jsonb, embedding real[]) \
          join public.tickets t on t.legacy_id = a.legacy_id \
-         on conflict (account, series, occurrence, ticket_seq) do update set properties=excluded.properties, embedding=excluded.embedding",
+         on conflict (account, series, occurrence, ticket_seq) do update set properties=excluded.properties, \
+             embedding=coalesce(excluded.embedding,stored.embedding)",
     )
     .bind(series).bind(occurrence).bind(DbJson(annotations))
     .execute(&mut **tx).await.context("save meeting ticket annotations")?;

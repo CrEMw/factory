@@ -251,6 +251,7 @@ services/hub/baseline/1015_private_transcript_rls.sql
 services/hub/baseline/1016_private_transcript_events.sql
 services/hub/baseline/1017_ontology_edits.sql
 services/hub/baseline/1018_circle_owner_ontology.sql
+services/hub/baseline/1019_meeting_knowledge.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/pg-schema.sql
@@ -290,6 +291,8 @@ services/hub/src/graph_view.rs
 services/hub/src/logins.rs
 services/hub/src/mailbox.rs
 services/hub/src/main.rs
+services/hub/src/meeting_knowledge.rs
+services/hub/src/meeting_knowledge/pg_tests.rs
 services/hub/src/meetings.rs
 services/hub/src/migrations.rs
 services/hub/src/ontology.rs
