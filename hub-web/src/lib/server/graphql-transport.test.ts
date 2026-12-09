@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mock, test } from 'node:test';
 import { getIntrospectionQuery } from 'graphql';
 import { executeGraphql, handleGraphqlHttp, MAX_GRAPHQL_BODY_BYTES } from '#lib/server/graphql-transport';
-import type { GraphqlContext } from '#lib/server/graphql-hub';
+import { createGraphqlContext, type GraphqlContext } from '#lib/server/graphql-hub';
 
 const origin = 'https://hub.example.com';
 const ontology = { node_kinds: [], edge_types: [] };
@@ -53,6 +53,38 @@ test('standard GraphQL introspection fits the selected field and depth bounds', 
   assert.ok(result.data?.__schema);
 });
 
+test('a subscription skips events revoked between deliveries', async () => {
+  process.env.HUB_HTTP = 'http://hub.test';
+  delete process.env.HUB_CALLER_SECRET_FILE;
+  const pending = [
+    { cursor: '1', kind: 'updated', nodeId: 'first' },
+    { cursor: '2', kind: 'updated', nodeId: 'revoked' },
+    { cursor: '3', kind: 'updated', nodeId: 'still-visible' }
+  ];
+  let canReadSecond = true;
+  const warn = mock.method(console, 'warn', () => {});
+  const fetchMock = mock.method(globalThis, 'fetch', async (url: string) => {
+    const request = new URL(url);
+    assert.equal(request.pathname, '/api/graph-events');
+    const after = Number(request.searchParams.get('after'));
+    const limit = Number(request.searchParams.get('limit'));
+    const visible = pending.slice(after).filter((event) => canReadSecond || event.nodeId !== 'revoked');
+    const items = visible.slice(0, limit);
+    return Response.json({ cursor: items.length === limit ? items.at(-1)?.cursor : '3', items });
+  });
+  const stream = createGraphqlContext({ userId: 'reader', signal: AbortSignal.timeout(2000) })
+    .changes('0')[Symbol.asyncIterator]();
+  try {
+    assert.equal((await stream.next()).value?.nodeId, 'first');
+    canReadSecond = false;
+    assert.equal((await stream.next()).value?.nodeId, 'still-visible');
+  } finally {
+    await stream.return?.();
+    fetchMock.mock.restore();
+    warn.mock.restore();
+  }
+});
+
 test('GraphQL SSE sends selected fields as the signed-in actor and aborts its source on disconnect', { timeout: 2000 }, async () => {
   process.env.HUB_HTTP = 'http://hub.test';
   delete process.env.HUB_CALLER_SECRET_FILE;
@@ -63,7 +95,7 @@ test('GraphQL SSE sends selected fields as the signed-in actor and aborts its so
     assert.equal(init.headers['x-hub-actor-kind'], 'human');
     if (url.endsWith('/api/ontology')) return Response.json(ontology);
     sourceSignal = init.signal;
-    assert.match(url, /\/api\/graph-events\?limit=50&after=[12]$/);
+    assert.match(url, /\/api\/graph-events\?limit=1&after=[12]$/);
     if (url.endsWith('after=2')) return Response.json({ cursor: '2', items: [] });
     return Response.json({ cursor: '2', items: [{ cursor: '2', kind: 'updated', nodeId: '3' }] });
   });

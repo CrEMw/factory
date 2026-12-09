@@ -104,18 +104,19 @@ port="$(docker port "$name" 5432/tcp | sed -n 's/^127\.0\.0\.1:\([0-9]*\)$/\1/p'
 # Plus 8 adopt tests, which always use the baseline migrator (step 2.15).
 # Without the chain (cfg `chain` from build.rs) the 8 adopt tests are not compiled. 9 of them are the tracker sync with
 # a fake Jira (services/hub/src/tracker.rs).
-n=38
-[ ! -d services/hub/migrations ] || n=46
+# Shared-database fixtures and workers need serial test cases. Concurrency checks still use parallel connections within a case.
+n=39
+[ ! -d services/hub/migrations ] || n=47
 [ ! -f services/hub/src/pg_tests_chain.rs ] || n=$((n + 1))
 (cd services && HUB_TEST_DB_URI="postgres://postgres:x@127.0.0.1:$port/hub_rs" \
-  cargo test --locked -q -p hub pg_tests -- --ignored) >"$out2" 2>&1 || { cat "$out2" >&2; exit 1; }
+  cargo test --locked -q -p hub pg_tests -- --ignored --test-threads=1) >"$out2" 2>&1 || { cat "$out2" >&2; exit 1; }
 grep -q "test result: ok. $n passed" "$out2" || { echo "FAIL: pg_tests did not run $n tests" >&2; cat "$out2" >&2; exit 1; }
 echo "ok: ticket fields, seed links, /api/graph, a scope plan and role boundaries on Postgres (queries as role hub)"
 
 # 4b. HUB_MIGRATIONS=baseline (steps 2.12c, 2.15): the same tests on the baseline.
 echo "CREATE DATABASE hub_rs_base;" | psql_ >/dev/null
 (cd services && HUB_MIGRATIONS=baseline HUB_TEST_DB_URI="postgres://postgres:x@127.0.0.1:$port/hub_rs_base" \
-  cargo test --locked -q -p hub pg_tests -- --ignored) >"$out2" 2>&1 || { cat "$out2" >&2; exit 1; }
+  cargo test --locked -q -p hub pg_tests -- --ignored --test-threads=1) >"$out2" 2>&1 || { cat "$out2" >&2; exit 1; }
 grep -q "test result: ok. $n passed" "$out2" || { echo "FAIL: pg_tests with HUB_MIGRATIONS=baseline did not run $n tests" >&2; cat "$out2" >&2; exit 1; }
 echo "ok: the same tests on the baseline, and hub migrate --adopt adopts the chain and refuses 6 kinds of difference"
 

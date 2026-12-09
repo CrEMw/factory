@@ -263,6 +263,10 @@ mod pg_tests {
             .execute(&owner)
             .await
             .unwrap();
+        sqlx::query("create table graph.future_table_privilege_fixture (id integer)")
+            .execute(&owner)
+            .await
+            .unwrap();
         owner.close().await;
         let db = PgPoolOptions::new()
             .after_connect(|conn, _| {
@@ -274,6 +278,37 @@ mod pg_tests {
             .connect(&scoped_uri)
             .await
             .unwrap();
+
+        for (relation, reads) in [
+            ("graph.event", true),
+            ("graph.event_cursor_key", true),
+            ("graph.node_kind", true),
+            ("graph.rel_shape", true),
+            ("graph.property_definition", true),
+            ("graph.node_write_policy", true),
+            ("graph.circle", false),
+            ("graph.circle_parent", false),
+            ("graph.circle_member", false),
+            ("graph.property_validation_epoch", false),
+            ("graph.future_table_privilege_fixture", false),
+        ] {
+            let actual: (bool, bool) = sqlx::query_as(
+                "select has_table_privilege(current_user, $1, 'SELECT'), \
+                        has_table_privilege(current_user, $1, 'INSERT, UPDATE, DELETE')",
+            )
+            .bind(relation)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+            assert_eq!(actual, (reads, false), "{relation}");
+        }
+        let sequence_access: bool = sqlx::query_scalar(
+            "select has_sequence_privilege(current_user, 'graph.event_id_seq', 'SELECT, UPDATE, USAGE')",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert!(!sequence_access);
 
         let mut unrelated = admin.begin().await.unwrap();
         sqlx::query("select pg_current_xact_id()")

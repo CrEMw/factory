@@ -49,7 +49,8 @@ export function createGraphqlContext({ userId, clientId, signal, claim, actorKin
   async function* changes(after?: string): AsyncIterable<GraphChange> {
     let cursor = after;
     while (!signal?.aborted) {
-      const params = new URLSearchParams({ limit: '50' });
+      // Recheck the reader's access before admitting each event.
+      const params = new URLSearchParams({ limit: '1' });
       if (cursor) params.set('after', cursor);
       let page: ChangePage;
       try {
