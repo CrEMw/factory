@@ -98,6 +98,41 @@ MCP readers need an explicit `agent_read` grant. This mode uses owner-provisione
 Relations with account-wide cycle or cardinality rules are read-only through the scoped API.
 In circle mode Hub skips legacy startup imports, planning and tracker sync.
 
+#### Editing the ontology through MCP
+
+The installation owner grants an identified Hub account schema access in `graph.ontology_admin` when circles are off.
+For a circle, the owner registers its namespace in `graph.circle_ontology` and grants `can_schema` on a direct
+membership. MCP sessions also require that circle membership's `agent_read` grant. Schema access and graph data
+write access are independent.
+
+Read allowed scopes and their current revisions with `ontology { editScopes { circle namespace revision } }`. An
+authorized editor uses the existing MCP `mutate` tool with a write claim:
+
+```graphql
+mutation EditOntology($circle: String, $revision: Int!, $definitions: JSON!) {
+  applyOntology(circle: $circle, expectedRevision: $revision, definitions: $definitions)
+}
+```
+
+Omit `circle` to edit the installation-wide ontology when circles are off. For a circle whose namespace is `review`,
+send new labels with the `review_` prefix. A declaration can add node kinds, edge shapes, and typed fields together:
+
+```json
+{
+  "nodeKinds": [{"label": "review_report"}],
+  "edgeTypes": [{"label": "review_describes", "from": "review_report", "to": "project"}],
+  "properties": [{"nodeKind": "review_report", "key": "title", "type": "string", "required": true}]
+}
+```
+
+For an edge field, use `edgeType`, `from` and `to` instead of `nodeKind`. Circle editors define properties on
+their own types and shapes. Those fields apply within the declaring circle. Child circles and facts shared with a
+sibling do not inherit them. Creating a record of a new circle type still requires the separate circle write grant.
+Set `required: true` when adding a field and its new type or shape in the same declaration. Populated types need
+an owner-managed backfill. Definitions are additive. Repeating an exact declaration returns the
+current `revision` with `added: 0`. A conflicting definition or a stale revision with new changes rejects the whole
+declaration. Hub journals applied revisions with the authenticated actor and write claim.
+
 ### Scheduled meeting import
 
 Enable `meetingSync` to run a federated workload on its declared schedule. Set `image` to a signed `factory-tools`

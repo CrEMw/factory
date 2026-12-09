@@ -106,8 +106,9 @@ function write(
   };
 }
 
-export function domainMutations(nodeType: GraphQLInterfaceType, scoped: boolean): Fields {
+export function domainMutations(nodeType: GraphQLInterfaceType, scoped: boolean, canEditOntology: boolean): Fields {
   const properties = { type: GraphJson };
+  const requiredInt = { type: new GraphQLNonNull(GraphQLInt) };
   const graphMutations: Fields = {
     createNode: { ...write('POST', '/api/property-graph/nodes', {
       input: input('CreateNodeInput', {
@@ -126,11 +127,22 @@ export function domainMutations(nodeType: GraphQLInterfaceType, scoped: boolean)
       return { ...fields, from: encodeNodeId(from), to: encodeNodeId(to) };
     })
   };
+  if (canEditOntology) {
+    graphMutations.applyOntology = {
+      ...write('POST', '/api/ontology', {
+        circle: { ...text, description: 'Editable circle, omitted for the installation scope.' },
+        expectedRevision: requiredInt,
+        definitions: { type: new GraphQLNonNull(GraphJson) }
+      }, ({ circle, expectedRevision, definitions }) => ({
+        scope: circle ?? null, expected_revision: expectedRevision, definitions
+      })),
+      description: 'Add ontology definitions in an authorized scope and return its current revision.'
+    };
+  }
   if (scoped) return graphMutations;
 
   const editable = { project: text, summary: text, body: text, priority: text, tags: strings, assignee: text, components: strings, properties };
   const nodeRef = input('GraphNodeRefInput', { kind: required, key: required });
-  const requiredInt = { type: new GraphQLNonNull(GraphQLInt) };
   return {
     ...graphMutations,
     importMeeting: {

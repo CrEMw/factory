@@ -56,6 +56,33 @@ function fixture(): GraphqlContext {
   };
 }
 
+test('ontology editors can submit a declarative change through the GraphQL mutation', async () => {
+  const definitions = { edgeTypes: [{ label: 'product_owner', from: 'person', to: 'project' }] };
+  const context = fixture();
+  context.request = async (method, path, body) => {
+    assert.equal(method, 'POST');
+    assert.equal(path, '/api/ontology');
+    assert.deepEqual(body, { scope: null, expected_revision: 3, definitions });
+    return { revision: 4, added: 1 };
+  };
+  const schema = createGraphqlSchema({ ...ontology, edit_scopes: [{ circle: null, namespace: null, revision: 3 }] });
+  const result = await graphql({ schema, contextValue: context,
+    source: 'mutation($defs: JSON!) { applyOntology(expectedRevision: 3, definitions: $defs) }',
+    variableValues: { defs: definitions } });
+  assert.equal(result.errors, undefined);
+  assert.deepEqual(result.data?.applyOntology, { revision: 4, added: 1 });
+  const read = await graphql({ schema, source: '{ ontology { revision } }' });
+  assert.equal((read.data?.ontology as { revision: number }).revision, 3);
+  assert.equal(createGraphqlSchema(ontology).getMutationType()?.getFields().applyOntology, undefined);
+  assert.equal(createGraphqlSchema({ ...ontology, scoped: true })
+    .getMutationType()?.getFields().applyOntology, undefined);
+  const circleScope = { circle: 'team-one', namespace: 'one', revision: 7 };
+  const circleSchema = createGraphqlSchema({ ...ontology, scoped: true, edit_scopes: [circleScope] });
+  const scopes = await graphql({ schema: circleSchema, source: '{ ontology { editScopes { circle namespace revision } } }' });
+  assert.deepEqual(JSON.parse(JSON.stringify(scopes.data)), { ontology: { editScopes: [circleScope] } });
+  assert.ok(circleSchema.getMutationType()?.getFields().applyOntology);
+});
+
 test('the installed graph appears in GraphQL introspection and ontology metadata', async () => {
   const result = await graphql({ schema: createGraphqlSchema(ontology), contextValue: fixture(), source: `{
     ticket: __type(name: "Ticket") { interfaces { name } fields { name type { kind name ofType { name } } } }
