@@ -6,6 +6,20 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-09
+
+### Added
+
+- Add PostgreSQL row-level security for graph nodes, edges and meeting evidence. A reader can import a private
+  transcript into a shared meeting and retain exclusive access to that transcript and its ticket evidence.
+- Let granted editors declare graph types, edge shapes and typed properties through the GraphQL ontology mutation.
+  Circle declarations apply to their own scope. Replaying a declaration leaves the revision unchanged.
+
+### Changed
+
+- Use compact Crockford Base32 for public node and edge IDs in GraphQL, MCP and graph views. Existing decimal,
+  UUID and RFC 4648 inputs still resolve to the same records.
+
 ## [0.11.0] - 2026-12-09
 
 ### Added
