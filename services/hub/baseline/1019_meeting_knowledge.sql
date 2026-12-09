@@ -119,7 +119,7 @@ $$;
 CREATE FUNCTION graph.meeting_knowledge_cue_hash(p_cue jsonb) RETURNS text
     LANGUAGE sql IMMUTABLE STRICT SET search_path TO 'pg_catalog', 'pg_temp' AS $$
     SELECT encode(sha256(convert_to(jsonb_build_array(
-        p_cue->'start_ms', p_cue->'end_ms', p_cue->'text'
+        p_cue->'start_ms', p_cue->'end_ms', p_cue->'text', p_cue->>'speaker'
     )::text, 'UTF8')), 'hex')
 $$;
 

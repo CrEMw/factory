@@ -379,7 +379,7 @@ async fn meeting_knowledge_retries_preserve_source_and_access() {
     );
     generic.rollback().await.unwrap();
 
-    snapshot["captures"][0]["segments"][1]["text"] = json!("A different cue");
+    snapshot["captures"][0]["segments"][1]["speaker"] = json!("A corrected speaker");
     let edited = request(&app, "PUT", OCCURRENCE, None, snapshot).await;
     assert_eq!(edited.0, StatusCode::OK, "{}", edited.1);
     let historical = read(format!("/api/property-graph?id={}", item_ids[0]), READER).await;
