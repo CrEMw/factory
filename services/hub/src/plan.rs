@@ -360,7 +360,7 @@ pub fn nightly_due(now: NaiveDateTime, last: Option<NaiveDate>) -> bool {
 const WSJF_SCORE: &str =
     "((pw.business_value + pw.time_criticality + pw.risk_opportunity) * 100 / pe.effort_sp)::int8";
 
-/// Planning fields for an already visible graph ticket.
+/// Planning fields for an already visible graph ticket. The native descriptor keeps legacy properties intact.
 pub(crate) fn ticket_graph_join() -> String {
     format!(
         "\nleft join lateral (\
@@ -368,7 +368,10 @@ pub(crate) fn ticket_graph_join() -> String {
            from plan.ticket_wsjf pw \
            left join plan.ticket_estimate pe on (pe.account, pe.ticket_seq) = (pw.account, pw.ticket_seq) \
              and pe.valid_to is null \
-           where (pw.account, pw.ticket_seq) = (gt.account, gt.ticket_seq) and pw.valid_to is null\
+           where (pw.account, pw.ticket_seq) = (gt.account, gt.ticket_seq) and pw.valid_to is null \
+             and exists (select 1 from graph.property_definition d \
+               where (d.account, d.node_kind, d.key) = (gt.account, 'ticket', 'wsjf') \
+                 and d.descriptor->>'storage' = 'native')\
          ) planning on true"
     )
 }
