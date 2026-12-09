@@ -24,6 +24,8 @@ export default {
   'meetings.relation.mentioned_in': 'Mentioned',
   'meetings.evidence': 'Transcript segment {segment}',
   'meetings.source': 'Open source meeting',
+  'meetings.sourceParts': 'Source parts',
+  'meetings.sourceTime': 'Source time {time}',
   'meetings.transcript': 'Transcript',
   'meetings.showTranscript': 'Show transcript',
   'meetings.noTranscript': 'No transcript segments on this page.',

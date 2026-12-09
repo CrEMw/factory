@@ -12,9 +12,18 @@ const orderedCaptures = (items) => [...items].sort((a, b) =>
   a.source.localeCompare(b.source) || a.external_id.localeCompare(b.external_id));
 
 export function meetingRevision(payload, { model, dimensions, ticketProject }) {
+  // Learning when an already imported artifact was created does not invalidate its embeddings.
+  const captures = orderedCaptures(payload.captures).map((capture) => {
+    if (capture.source !== 'teams') return capture;
+    const properties = capture.properties?.filter(({ key }) => key !== 'capture_created_at');
+    if (!properties || properties.length === capture.properties.length) return capture;
+    if (properties.length) return { ...capture, properties };
+    const { properties: _createdAt, ...content } = capture;
+    return content;
+  });
   const input = [VERSION, model, dimensions, ticketProject, payload.series_title, payload.title,
     payload.starts_at, payload.ends_at ?? null, payload.source_url ?? null,
-    [...payload.readers].sort(), orderedCaptures(payload.captures)];
+    [...payload.readers].sort(), captures];
   if (payload.series_revision !== undefined) input.push(payload.series_revision);
   return hash(input);
 }
@@ -63,10 +72,11 @@ export async function enrichMeeting(payload, catalog, { embed, model, dimensions
   const ticketLinks = new Map();
   const segments = [];
   for (const capture of captures) {
-    capture.properties = [
+    const generated = [
       property('analyzer_version', VERSION), property('embedding_model', model),
       property('input_sha256', hash(capture.segments)), property('segment_count', capture.segments.length),
     ];
+    capture.properties = [...new Map([...(capture.properties ?? []), ...generated].map((row) => [row.key, row])).values()];
     capture.segments.forEach((segment, index) => {
       const evidence = { explicit: new Set(), title: new Set() };
       for (const key of segment.text.toUpperCase().match(/\b[A-Z][A-Z0-9]+-\d+\b/g) ?? []) {

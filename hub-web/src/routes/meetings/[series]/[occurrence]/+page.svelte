@@ -5,7 +5,11 @@
   let { data } = $props();
   const meeting = $derived(data.meeting);
   const when = dateFormat({ dateStyle: 'medium', timeStyle: 'short' });
-  const lastSegment = $derived(Math.max(0, ...meeting.captures.map((capture) => capture.segment_count)));
+  const activeCapture = $derived(meeting.captures.find((capture) => capture.id === data.captureId ||
+    capture.node_id === data.captureId || capture.parts?.some((part) => part.node_id === data.captureId)) ??
+    meeting.captures.find((capture) => capture.parts) ?? meeting.captures[0]);
+  const activeIndex = $derived(meeting.captures.indexOf(activeCapture));
+  const lastSegment = $derived(activeCapture?.segment_count ?? 0);
   const source = $derived(sourceHref(meeting.source_url));
   const ticketAnnotations = $derived(meeting.ticket_annotations.filter((annotation) => annotation.properties.length));
 
@@ -19,14 +23,22 @@
     }
   }
 
-  function segmentHref(offset: number) {
-    return `?transcript=1&segment_offset=${offset}`;
+  function segmentHref(offset: number, capture = activeCapture?.node_id ?? activeCapture?.id) {
+    const query = new URLSearchParams({ transcript: '1', segment_offset: String(offset) });
+    if (capture) query.set('capture', capture);
+    return `?${query}`;
   }
 
-  function evidenceHref(capture: string, segment: number) {
-    const offset = Math.floor(segment / data.limit) * data.limit;
-    const index = meeting.captures.findIndex((row) => row.id === capture);
-    return index < 0 ? segmentHref(offset) : `${segmentHref(offset)}#capture-${index}-segment-${segment}`;
+  function evidencePosition(capture: string, segment: number) {
+    const index = meeting.captures.findIndex((row) => row.id === capture ||
+      row.parts?.some((part) => part.external_id === capture));
+    if (index < 0) return { href: segmentHref(0), segment: segment + 1 };
+    const target = meeting.captures[index];
+    const part = target.parts?.find((part) => part.external_id === capture);
+    const logicalIndex = segment + (part?.segment_offset ?? 0);
+    const offset = Math.floor(logicalIndex / data.limit) * data.limit;
+    return { href: `${segmentHref(offset, target.node_id ?? target.id)}#capture-${index}-segment-${logicalIndex}`,
+      segment: logicalIndex + 1 };
   }
 
   function elapsed(ms: number) {
@@ -77,11 +89,12 @@
       <h2>{t('meetings.ticketLinks')}</h2>
       <ul>
         {#each meeting.ticket_links as link}
+          {@const evidence = evidencePosition(link.capture_id, link.segment_index)}
           <li>
             <a href="/t/{encodeURIComponent(link.code)}">{link.legacy_id}</a>
             <span class="muted">{t(`meetings.relation.${link.relation}`)}</span>
-            · <a href={evidenceHref(link.capture_id, link.segment_index)} data-sveltekit-preload-data="false">
-              {t('meetings.evidence', { segment: link.segment_index + 1 })}
+            · <a href={evidence.href} data-sveltekit-preload-data="false">
+              {t('meetings.evidence', { segment: evidence.segment })}
             </a>
           </li>
         {/each}
@@ -101,33 +114,57 @@
 
   <section class="card">
     <h2>{t('meetings.transcript')}</h2>
-    {#if !lastSegment}
+    {#if !meeting.captures.some((capture) => capture.segment_count > 0)}
       <p class="muted">{t('meetings.noTranscript')}</p>
     {:else if !data.showTranscript}
       <a href={segmentHref(0)} data-sveltekit-preload-data="false">{t('meetings.showTranscript')}</a>
-    {:else}
-      {#each meeting.captures as capture, captureIndex (capture.id)}
-        <h3>{capture.source}</h3>
-        {#if capture.properties?.length}{@render properties(capture.properties)}{/if}
-        {#if capture.segments?.length}
-          <p class="muted">{t('meetings.segmentRange', {
-            from: data.offset + 1,
-            to: data.offset + capture.segments.length,
-            total: capture.segment_count
-          })}</p>
-          <ol start={data.offset + 1}>
-            {#each capture.segments as segment, i}
-              <li id="capture-{captureIndex}-segment-{data.offset + i}">
-                <span class="muted">{elapsed(segment.start_ms)}</span> <strong>{segment.speaker || t('meetings.unknownSpeaker')}</strong>
-                <p class="speech">{segment.text}</p>
-                {#if segment.properties?.length}{@render properties(segment.properties)}{/if}
+    {:else if activeCapture}
+      {@const capture = activeCapture}
+      {#if meeting.captures.length > 1}
+        <nav class="chips" aria-label={t('meetings.transcript')}>
+          {#each meeting.captures as capture (capture.id)}
+            <a href={segmentHref(0, capture.node_id ?? capture.id)} aria-current={capture.id === activeCapture.id ? 'page' : undefined}
+              data-sveltekit-preload-data="false">{capture.source}</a>
+          {/each}
+        </nav>
+      {/if}
+      <h3>{capture.source}</h3>
+      {#if capture.properties?.length}{@render properties(capture.properties)}{/if}
+      {#if capture.parts && capture.parts.length > 1}
+        <details>
+          <summary>{t('meetings.sourceParts')}</summary>
+          <ul>
+            {#each capture.parts as part (part.node_id)}
+              <li>
+                <code>{part.node_id}</code> · <code>{part.external_id}</code>
+                {#if part.properties.length}{@render properties(part.properties)}{/if}
               </li>
             {/each}
-          </ol>
-        {:else}
-          <p class="muted">{t('meetings.noTranscript')}</p>
-        {/if}
-      {/each}
+          </ul>
+        </details>
+      {/if}
+      {#if capture.segments?.length}
+        <p class="muted">{t('meetings.segmentRange', {
+          from: data.offset + 1,
+          to: data.offset + capture.segments.length,
+          total: capture.segment_count
+        })}</p>
+        <ol start={data.offset + 1}>
+          {#each capture.segments as segment, i}
+            <li id="capture-{activeIndex}-segment-{data.offset + i}">
+              <span class="muted">{elapsed(segment.timeline_start_ms ?? segment.start_ms)}</span>
+              <strong>{segment.speaker || t('meetings.unknownSpeaker')}</strong>
+              {#if segment.timeline_start_ms != null && segment.timeline_start_ms !== segment.start_ms}
+                <span class="muted"> · {t('meetings.sourceTime', { time: elapsed(segment.start_ms) })}</span>
+              {/if}
+              <p class="speech">{segment.text}</p>
+              {#if segment.properties?.length}{@render properties(segment.properties)}{/if}
+            </li>
+          {/each}
+        </ol>
+      {:else}
+        <p class="muted">{t('meetings.noTranscript')}</p>
+      {/if}
       {#if data.offset || lastSegment > data.limit}
         <nav class="chips" aria-label={t('meetings.transcriptPages')}>
           {#if data.offset > 0}

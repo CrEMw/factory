@@ -55,8 +55,31 @@ pub(crate) const VISIBLE: &str = "with visible as materialized (
         else true end
 )";
 
+// Physical parts keep their node IDs. The oldest visible Teams part represents the shared transcript.
+pub(crate) const TEAMS_PARTS: &str = "
+, teams_parts as materialized (
+    select v.id as part_id,
+        min(v.id) over (partition by c.account, c.series, c.occurrence) as transcript_id
+    from visible v join graph.meeting_capture c on (c.account, c.node_id) = (v.account, v.id)
+    where lower(c.source) = 'teams' and c.private_owner is null
+)";
+
+const PROJECTED: &str = "
+, projected as (
+    select v.* from visible v left join teams_parts p on p.part_id = v.id
+    where p.transcript_id is null or p.transcript_id = v.id
+), node_filter as (
+    select coalesce((
+        select canonical.public_id from visible part join teams_parts p on p.part_id = part.id
+        join visible canonical on canonical.id = p.transcript_id where part.public_id = $5
+    ), $5::text) as id
+)";
+
 const NODES: &str = "
-, filtered as (select * from visible where ($2::text is null or kind = $2) and ($5::text is null or public_id = $5))
+, filtered as (
+    select n.* from projected n cross join node_filter f
+    where ($2::text is null or n.kind = $2) and (f.id is null or n.public_id = f.id)
+)
 , page as (select * from filtered order by case when graph.scoped() then public_id end, id limit $3 offset $4)
 select (select count(*) from filtered), coalesce(jsonb_agg(jsonb_build_object(
     'id', n.public_id, 'label', n.kind,
@@ -72,6 +95,7 @@ select (select count(*) from filtered), coalesce(jsonb_agg(jsonb_build_object(
         when s.node_id is not null then jsonb_build_object('series', s.series)
         when tr.node_id is not null then jsonb_build_object('source', tr.source,
             'series', tr.series, 'occurrence', tr.occurrence, 'capture_id', tr.external_id)
+            || coalesce(teams.properties, '{}'::jsonb)
         when d.path is not null then jsonb_build_object('repo', d.repo, 'path', d.path, 'role', d.role)
         else '{}'::jsonb end))
 ) order by case when graph.scoped() then n.public_id end, n.id), '[]'::jsonb)
@@ -80,6 +104,12 @@ left join graph.ticket gt on gt.node_id = n.id left join public.tickets t on t.s
 left join graph.meeting_series s on s.node_id = n.id
 left join graph.meeting_occurrence o on o.node_id = n.id
 left join graph.meeting_capture tr on tr.node_id = n.id
+left join lateral (
+    select jsonb_build_object('capture_ids', jsonb_agg(part.external_id order by map.part_id),
+        'segment_count', sum(jsonb_array_length(part.segments))) as properties
+    from teams_parts map join graph.meeting_capture part on (part.account, part.node_id) = (n.account, map.part_id)
+    where map.transcript_id = n.id having count(*) > 0
+) teams on true
 left join graph.component c on c.node_id = n.id
 left join graph.person p on p.node_id = n.id
 left join graph.document gd on gd.node_id = n.id
@@ -116,9 +146,11 @@ const EDGES: &str = "
     select jsonb_build_array('has_transcript', src.link_id, dst.link_id)::text,
         'has_transcript', 'has_transcript', src.public_id, dst.public_id, 'meeting', 'transcript', '{}'::jsonb
     from graph.meeting_capture tr join graph.meeting_occurrence o using (account, series, occurrence)
-    join visible src on src.id = o.node_id join visible dst on dst.id = tr.node_id
+    join visible src on src.id = o.node_id join projected dst on dst.id = tr.node_id
     where $2::text is null or $2 = 'has_transcript'
-), filtered as (select * from links where $5::text is null or src = $5 or dst = $5)
+), filtered as (
+    select links.* from links cross join node_filter f where f.id is null or src = f.id or dst = f.id
+)
 , page as (select * from filtered order by id limit $3 offset $4)
 select (select count(*) from filtered), coalesce(jsonb_agg(jsonb_build_object(
     'id', id, 'name', name, 'label', label, 'from', src::text, 'to', dst::text,
@@ -165,16 +197,17 @@ pub(crate) async fn get(
     if node_filter.as_deref().is_some_and(|id| !valid_id(id)) {
         return Err(bad("invalid node id"));
     }
-    let (total, items): (i64, Value) = sqlx::query_as(&format!("{VISIBLE}{query}"))
-        .bind(reader)
-        .bind(filter.label)
-        .bind(limit)
-        .bind(offset)
-        .bind(node_filter)
-        .fetch_one(&mut *tx)
-        .instrument(telemetry::db_span("select property graph"))
-        .await
-        .context("select property graph")?;
+    let (total, items): (i64, Value) =
+        sqlx::query_as(&format!("{VISIBLE}{TEAMS_PARTS}{PROJECTED}{query}"))
+            .bind(reader)
+            .bind(filter.label)
+            .bind(limit)
+            .bind(offset)
+            .bind(node_filter)
+            .fetch_one(&mut *tx)
+            .instrument(telemetry::db_span("select property graph"))
+            .await
+            .context("select property graph")?;
     tx.commit().await.context("close property graph snapshot")?;
     Ok(Json(json!({"kind":kind,"items":items,"total":total})))
 }

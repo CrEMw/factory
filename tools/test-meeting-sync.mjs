@@ -78,8 +78,10 @@ test('joins paginated transcript artifacts under one named calendar occurrence',
     source_url: 'https://outlook.example.com/event',
     readers: ['alice'],
     captures: [
-      { source: 'teams', external_id: 'opener', segments: [segment] },
-      { source: 'teams', external_id: 'later', segments: [segment] },
+      { source: 'teams', external_id: 'opener', segments: [segment],
+        properties: [{ key: 'capture_created_at', value: '2026-07-06T14:59:00Z' }] },
+      { source: 'teams', external_id: 'later', segments: [segment],
+        properties: [{ key: 'capture_created_at', value: '2026-07-06T15:04:00Z' }] },
     ],
   });
   assert.equal(seen.filter(({ url }) => url.pathname.endsWith('/transcripts')).length, 2);

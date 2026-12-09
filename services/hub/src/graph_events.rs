@@ -15,7 +15,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
-use crate::{AppError, bad, callers::Caller, meetings, property_graph::VISIBLE, tx::Actor};
+use crate::{
+    AppError, bad,
+    callers::Caller,
+    meetings,
+    property_graph::{TEAMS_PARTS, VISIBLE},
+    tx::Actor,
+};
 
 pub(crate) const PATH: &str = "/api/graph-events";
 const CURSOR_PREFIX: &str = "v2.";
@@ -130,10 +136,12 @@ fn seal(key: &LessSafeKey, aad: &str, mut data: Vec<u8>) -> anyhow::Result<Strin
 
 // Old cursors keep their original history cutoff while using the new delivery order.
 const EVENTS: &str = "
-select e.delivery_position, e.kind, src.public_id
+select e.delivery_position, e.kind, coalesce(transcript.public_id, src.public_id)
 from graph.event e
 join visible src on src.id = e.node_id
 left join visible dst on dst.id = e.other_node_id
+left join teams_parts part on part.part_id = src.id
+left join visible transcript on transcript.id = part.transcript_id
 where e.account = public.instance_account()
   and graph.visible(e.circle_labels)
   and (e.other_node_id is null or dst.id is not null)
@@ -193,17 +201,18 @@ pub(crate) async fn get(
         return Err(invalid_cursor());
     }
     let legacy = position.legacy.as_ref();
-    let events: Vec<(i64, String, String)> = sqlx::query_as(&format!("{VISIBLE}{EVENTS}"))
-        .bind(&reader)
-        .bind(position.delivered)
-        .bind(tail)
-        .bind(legacy.map(|old| old.xid.to_string()))
-        .bind(legacy.map(|old| old.id))
-        .bind(legacy.map(|old| old.initial_snapshot.as_str()))
-        .bind(limit)
-        .fetch_all(&mut *tx)
-        .await
-        .context("read visible graph events")?;
+    let events: Vec<(i64, String, String)> =
+        sqlx::query_as(&format!("{VISIBLE}{TEAMS_PARTS}{EVENTS}"))
+            .bind(&reader)
+            .bind(position.delivered)
+            .bind(tail)
+            .bind(legacy.map(|old| old.xid.to_string()))
+            .bind(legacy.map(|old| old.id))
+            .bind(legacy.map(|old| old.initial_snapshot.as_str()))
+            .bind(limit)
+            .fetch_all(&mut *tx)
+            .await
+            .context("read visible graph events")?;
     tx.commit().await.context("close graph event snapshot")?;
     let mut items = Vec::with_capacity(events.len());
     for (delivered, kind, node_id) in events {
@@ -496,6 +505,37 @@ mod pg_tests {
                 .unwrap();
         assert_eq!(private_event_count, 0);
         teammate.commit().await.unwrap();
+
+        let before_teams = poll(&db, "colleague", None, 100).await;
+        let mut worker = tx::begin(
+            &db,
+            &Actor {
+                id: "hub-meetings".into(),
+                kind: "service:hub-meetings".into(),
+                meta: None,
+            },
+        )
+        .await
+        .unwrap();
+        let teams_parts: Vec<i64> = sqlx::query_scalar(
+            "insert into graph.meeting_capture (series, occurrence, external_id, source, segments)
+             values ('private', 'first', 'part-a', 'teams', '[]'),
+                    ('private', 'first', 'part-b', 'teams', '[]') returning node_id",
+        )
+        .fetch_all(&mut *worker)
+        .await
+        .unwrap();
+        worker.commit().await.unwrap();
+        let canonical = teams_parts.iter().min().unwrap().to_string();
+        let teams_events = poll(&db, "colleague", Some(&before_teams["cursor"]), 100).await;
+        let transcript_events: Vec<_> = teams_events["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["kind"] == "transcript")
+            .map(|event| &event["nodeId"])
+            .collect();
+        assert_eq!(transcript_events, [&json!(canonical), &json!(canonical)]);
 
         sqlx::raw_sql(
             "select public.import_document_repositories('[{\"repo\":\"acme/widget\",\"project\":\"sample\",\"caller\":\"docs-widget\"}]'); \

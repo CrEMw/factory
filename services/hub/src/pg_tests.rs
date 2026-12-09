@@ -4255,10 +4255,27 @@ async fn meeting_import_retries_reconcile_and_respect_readers() {
         |path: &str, user: &str, body| request("PUT", path.into(), "hub-web", user.into(), body);
     let mut snapshot = json!({
         "title":"MCP occurrence", "starts_at":"2026-01-05T13:00:00Z", "series_revision":1,
-        "captures":[{"source":"teams", "external_id":"transcript-1", "segments":[
-            {"start_ms":0,"end_ms":200,"text":"First transcript"}
-        ]}],
-        "ticket_links":[]
+        "captures":[
+            {"source":"Teams", "external_id":"transcript-2", "properties":[
+                {"key":"capture_started_at","value":"2026-01-05T12:02:00-01:00"},
+                {"key":"capture_created_at","value":"2026-01-05T13:03:00Z"},
+                {"key":"source_vtt_sha256","value":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+            ], "segments":[
+                {"start_ms":50,"end_ms":150,"text":"Restarted recording"},
+                {"start_ms":200,"end_ms":350,"speaker":null,"text":"Ticket evidence"},
+                {"start_ms":600,"end_ms":800,"text":"Last cue"}
+            ]},
+            {"source":"teams", "external_id":"transcript-1", "properties":[
+                {"key":"capture_started_at","value":"2026-01-05T13:00:00Z"}
+            ], "segments":[
+                {"start_ms":900,"end_ms":1200,"text":"First cue"},
+                {"start_ms":1300,"end_ms":1500,"text":"Before the restart"}
+            ]}
+        ],
+        "ticket_links":[
+            {"legacy_id":"MEET-1","relation":"discussed_in","capture_id":"transcript-1","segment_index":0},
+            {"legacy_id":"MEET-1","relation":"discussed_in","capture_id":"transcript-2","segment_index":1}
+        ]
     });
     assert_eq!(
         mcp(mcp_occurrence, reader_only, snapshot.clone()).await.0,
@@ -4291,6 +4308,229 @@ async fn meeting_import_retries_reconcile_and_respect_readers() {
         written
     );
     assert_eq!(viewer(mcp_occurrence, reader_only).await.0, StatusCode::OK);
+
+    let mcp_key = mcp_occurrence.rsplit('/').next().unwrap();
+    let stored_parts = || async {
+        let mut tx = tx::begin(&db, &worker_actor).await.unwrap();
+        let parts: Vec<(i64, String, String, Value, Value)> = sqlx::query_as(
+            "select node_id, external_id, source, properties, segments from graph.meeting_capture \
+             where series='mcp-fixture' and occurrence=$1 and lower(source)='teams' order by node_id",
+        )
+        .bind(mcp_key)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+        tx.rollback().await.unwrap();
+        parts
+    };
+    let physical = stored_parts().await;
+    assert_eq!(physical.len(), 2);
+    for (row, input) in physical
+        .iter()
+        .zip(snapshot["captures"].as_array().unwrap())
+    {
+        assert_eq!(row.1, input["external_id"]);
+        assert_eq!(row.2, input["source"]);
+        assert_eq!(row.3, input["properties"]);
+    }
+    let canonical_id = physical[0].0.to_string();
+    let legacy_id = physical[1].0.to_string();
+    let meeting_id = written.1["node_id"].as_str().unwrap();
+    let private = request(
+        "POST",
+        format!("{mcp_occurrence}/private-transcripts"),
+        "hub-web",
+        reader_id.clone(),
+        json!({"external_id":"personal-fixture", "properties":[{"key":"source_provider","value":"example"}],
+            "segments":[{"start_ms":100,"end_ms":300,"text":"Private fixture"}],
+            "ticket_links":[{"legacy_id":"MEET-1","relation":"mentioned_in","segment_index":0}]}),
+    )
+    .await;
+    assert_eq!(private.0, StatusCode::OK, "{}", private.1);
+    let private_id = private.1["node_id"].as_str().unwrap();
+    assert_ne!(private_id, canonical_id);
+    assert_ne!(private_id, legacy_id);
+
+    let detail_path = format!("{mcp_occurrence}?include_transcript=true");
+    let (status, before) = viewer(&detail_path, reader_only).await;
+    assert_eq!(status, StatusCode::OK, "{before}");
+    assert_eq!(before["captures"].as_array().unwrap().len(), 1);
+    let teams = &before["captures"][0];
+    assert_eq!(teams["source"], "teams");
+    assert_eq!(teams["node_id"], canonical_id);
+    assert_eq!(teams["segment_count"], 5);
+    assert_eq!(teams["parts"].as_array().unwrap().len(), 2);
+    for (i, (row, offset, count)) in [(&physical[1], 0, 2), (&physical[0], 2, 3)]
+        .into_iter()
+        .enumerate()
+    {
+        let part = &teams["parts"][i];
+        assert_eq!(part["external_id"], row.1);
+        assert_eq!(part["node_id"], row.0.to_string());
+        assert_eq!(part["properties"], row.3);
+        assert_eq!(part["segment_offset"], offset);
+        assert_eq!(part["segment_count"], count);
+    }
+    let coordinates = |capture: &Value| {
+        capture["segments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|cue| {
+                json!([
+                    cue["capture_id"],
+                    cue["segment_index"],
+                    cue["start_ms"],
+                    cue["end_ms"],
+                    cue["timeline_start_ms"],
+                    cue["timeline_end_ms"]
+                ])
+            })
+            .collect::<Vec<_>>()
+    };
+    let timeline = vec![
+        json!(["transcript-1", 0, 900, 1200, 900, 1200]),
+        json!(["transcript-1", 1, 1300, 1500, 1300, 1500]),
+        json!(["transcript-2", 0, 50, 150, 120050, 120150]),
+        json!(["transcript-2", 1, 200, 350, 120200, 120350]),
+        json!(["transcript-2", 2, 600, 800, 120600, 120800]),
+    ];
+    assert_eq!(coordinates(teams), timeline);
+    for (offset, limit, end) in [(1, 3, 4), (4, 3, 5), (5, 1, 5)] {
+        let path = format!("{detail_path}&segment_offset={offset}&segment_limit={limit}");
+        let (status, page) = viewer(&path, reader_only).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(coordinates(&page["captures"][0]), timeline[offset..end]);
+    }
+    let linked_coordinates = |meeting: &Value| {
+        let mut refs: Vec<_> = meeting["ticket_links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|link| {
+                (
+                    link["capture_id"].as_str().unwrap().to_owned(),
+                    link["segment_index"].as_i64().unwrap(),
+                )
+            })
+            .collect();
+        refs.sort();
+        refs
+    };
+    assert_eq!(
+        linked_coordinates(&before),
+        [("transcript-1".into(), 0), ("transcript-2".into(), 1)]
+    );
+    let (status, owner) = viewer(&detail_path, &reader_id).await;
+    assert_eq!(status, StatusCode::OK, "{owner}");
+    let captures = owner["captures"].as_array().unwrap();
+    assert_eq!(captures.len(), 2);
+    assert!(captures.contains(teams));
+    let personal = captures.iter().find(|c| c["source"] == "personal").unwrap();
+    assert_eq!(personal["id"], private.1["capture_id"]);
+    assert_eq!(personal["node_id"], private_id);
+    assert_eq!(personal["segments"][0]["text"], "Private fixture");
+    assert_eq!(owner["ticket_links"].as_array().unwrap().len(), 3);
+
+    let nodes = "/api/property-graph?kind=node&label=transcript";
+    let (status, shared_nodes) = viewer(nodes, reader_only).await;
+    assert_eq!(status, StatusCode::OK, "{shared_nodes}");
+    assert_eq!(shared_nodes["total"], 1);
+    assert_eq!(shared_nodes["items"][0]["id"], canonical_id);
+    let (_, by_legacy) = viewer(&format!("{nodes}&id={legacy_id}"), reader_only).await;
+    assert_eq!(by_legacy, shared_nodes);
+    let (_, hidden) = viewer(&format!("{nodes}&id={private_id}"), reader_only).await;
+    assert_eq!(hidden["total"], 0);
+    let (_, personal_node) = viewer(&format!("{nodes}&id={private_id}"), &reader_id).await;
+    assert_eq!(personal_node["items"][0]["id"], private_id);
+
+    let edges = "/api/property-graph?kind=edge&label=has_transcript";
+    let (status, shared_edges) = viewer(&format!("{edges}&node={meeting_id}"), reader_only).await;
+    assert_eq!(status, StatusCode::OK, "{shared_edges}");
+    assert_eq!(shared_edges["total"], 1);
+    assert_eq!(shared_edges["items"][0]["to"], canonical_id);
+    let (_, legacy_edges) = viewer(&format!("{edges}&node={legacy_id}"), reader_only).await;
+    assert_eq!(legacy_edges, shared_edges);
+    let (_, owner_edges) = viewer(&format!("{edges}&node={meeting_id}"), &reader_id).await;
+    assert_eq!(owner_edges["total"], 2);
+    assert!(
+        owner_edges["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["to"] == private_id)
+    );
+    let (_, evidence) = viewer(
+        &format!("/api/property-graph?kind=edge&label=discussed_in&node={meeting_id}"),
+        reader_only,
+    )
+    .await;
+    assert_eq!(evidence["total"], 2);
+    assert!(evidence["items"].as_array().unwrap().iter().any(|edge| {
+        edge["properties"]["capture_id"] == "transcript-2"
+            && edge["properties"]["segment_index"] == 1
+    }));
+
+    let mut refresh = snapshot.clone();
+    refresh["ticket_links"] = json!([]);
+    for capture in refresh["captures"].as_array_mut().unwrap() {
+        capture.as_object_mut().unwrap().remove("properties");
+    }
+    for (caller, input) in [
+        ("hub-meetings", refresh.clone()),
+        ("hub-web", snapshot.clone()),
+    ] {
+        let response = request(
+            "PUT",
+            mcp_occurrence.into(),
+            caller,
+            reader_id.clone(),
+            input,
+        )
+        .await;
+        assert_eq!(response, written);
+        assert_eq!(stored_parts().await, physical);
+        let (status, shared_retry) = viewer(&detail_path, reader_only).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(shared_retry, before);
+        let (status, owner_retry) = viewer(&detail_path, &reader_id).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(owner_retry, owner);
+    }
+
+    refresh["captures"][0]["source"] = json!("teams");
+    refresh["captures"][0]["segments"][1]["speaker"] = json!("Unknown");
+    assert_eq!(
+        service("PUT", mcp_occurrence, refresh.clone()).await,
+        written
+    );
+    let retried_parts = stored_parts().await;
+    assert_eq!(retried_parts[0].0, physical[0].0);
+    assert_eq!(retried_parts[0].2, "teams");
+    assert_eq!(retried_parts[0].3, physical[0].3);
+    assert_eq!(retried_parts[0].4[1]["speaker"], "Unknown");
+    let (status, equivalent) = viewer(&detail_path, reader_only).await;
+    assert_eq!(status, StatusCode::OK, "{equivalent}");
+    assert_eq!(equivalent["ticket_links"], before["ticket_links"]);
+    assert_eq!(coordinates(&equivalent["captures"][0]), timeline);
+
+    refresh["captures"][0]["segments"][1]["end_ms"] = json!(400);
+    assert_eq!(service("PUT", mcp_occurrence, refresh).await, written);
+    let (status, changed) = viewer(&detail_path, reader_only).await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    let updated = &changed["captures"][0];
+    assert_eq!(updated["node_id"], canonical_id);
+    assert_eq!(updated["segment_count"], 5);
+    assert_eq!(updated["parts"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        updated["parts"][1]["properties"],
+        json!([
+            {"key":"capture_started_at","value":"2026-01-05T12:02:00-01:00"},
+            {"key":"capture_created_at","value":"2026-01-05T13:03:00Z"}
+        ])
+    );
+    assert_eq!(updated["segments"][3]["end_ms"], 400);
+    assert_eq!(linked_coordinates(&changed), [("transcript-1".into(), 0)]);
 
     desired["importers"] = json!([reader_id, reader_only]);
     assert_eq!(
