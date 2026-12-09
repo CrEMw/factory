@@ -78,6 +78,35 @@ test('the installed graph appears in GraphQL introspection and ontology metadata
   });
 });
 
+test('ontology edits send the declared scope, revision and patch to the Hub', async () => {
+  const definitions = { properties: [{ nodeKind: 'ticket', key: 'team_priority', descriptor: { type: 'integer' } }] };
+  const calls: unknown[] = [];
+  const context = { ...fixture(), async request(method, path, body) {
+    calls.push({ method, path, body });
+    return { circle: 'team', revision: 3 };
+  } } satisfies GraphqlContext;
+  const schema = createGraphqlSchema({
+    ...ontology, scoped: true, schema_scopes: [{ circle: 'team', namespace: 'team', revision: 2 }]
+  });
+  const result = await graphql({ schema, contextValue: context, variableValues: { definitions }, source: `
+    mutation($definitions: JSON!) {
+      applyOntology(circle: "team", expectedRevision: 2, definitions: $definitions)
+    }` });
+  assert.equal(result.errors, undefined);
+  assert.deepEqual(result.data?.applyOntology, { circle: 'team', revision: 3 });
+  assert.deepEqual(calls, [{ method: 'POST', path: '/api/ontology', body: {
+    circle: 'team', expected_revision: 2, definitions
+  } }]);
+
+  const source = '{ ontology { schemaScopes { circle namespace revision } } }';
+  const scoped = await graphql({ schema, contextValue: context, source });
+  const legacy = await graphql({ schema: createGraphqlSchema(ontology), contextValue: context, source });
+  assert.deepEqual(JSON.parse(JSON.stringify(scoped.data)), {
+    ontology: { schemaScopes: [{ circle: 'team', namespace: 'team', revision: 2 }] }
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(legacy.data)), { ontology: { schemaScopes: [] } });
+});
+
 test('fragments, variables and directives select graph data through its scoped endpoints', async () => {
   const result = await graphql({ schema: createGraphqlSchema(ontology), contextValue: fixture(),
     variableValues: { id: 'AAAAAAAAAAAAC', summary: true }, source: `
@@ -173,7 +202,7 @@ test('a scoped schema exposes only graph operations and discoverable circles', a
   assert.deepEqual(Object.keys(schema.getQueryType()!.getFields()).sort(),
     ['changeCursor', 'edges', 'node', 'nodes', 'ontology']);
   assert.deepEqual(Object.keys(schema.getMutationType()!.getFields()).sort(),
-    ['createNode', 'linkNodes', 'updateNode']);
+    ['applyOntology', 'createNode', 'linkNodes', 'updateNode']);
   assert.deepEqual(Object.keys(schema.getSubscriptionType()!.getFields()), ['changes']);
   const result = await graphql({ schema, source: '{ ontology { scoped circles } }' });
   assert.equal(result.errors, undefined);

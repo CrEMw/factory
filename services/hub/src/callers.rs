@@ -276,6 +276,9 @@ impl Callers {
 
 /// Route restrictions for service callers with a limited API scope.
 pub fn route_allowed(caller: &str, method: &Method, path: &str) -> bool {
+    if path == crate::ontology::PATH {
+        return caller == "hub-web" && matches!(*method, Method::GET | Method::POST);
+    }
     if path == crate::delivery_graph::IMPORT_PATH || caller == crate::delivery_graph::IMPORT_CALLER
     {
         return path == crate::delivery_graph::IMPORT_PATH
@@ -328,6 +331,7 @@ pub async fn require(State(callers): State<Callers>, mut req: Request, next: Nex
                 req.uri().path(),
                 crate::property_graph::PATH
                     | crate::graph_events::PATH
+                    | crate::ontology::PATH
                     | crate::delivery_graph::IMPORT_PATH
             ))
     {

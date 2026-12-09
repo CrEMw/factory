@@ -246,6 +246,7 @@ services/hub/baseline/1011_graph_scope_projection.sql
 services/hub/baseline/1012_graph_event_delivery.sql
 services/hub/baseline/1013_graph_runtime_privileges.sql
 services/hub/baseline/1014_meeting_import.sql
+services/hub/baseline/1015_ontology_writes.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/pg-schema.sql
@@ -288,6 +289,7 @@ services/hub/src/main.rs
 services/hub/src/meetings.rs
 services/hub/src/migrations.rs
 services/hub/src/ontology.rs
+services/hub/src/ontology_pg_tests.rs
 services/hub/src/people.rs
 services/hub/src/pg_tests.rs
 services/hub/src/plan.rs

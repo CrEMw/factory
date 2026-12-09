@@ -2,11 +2,67 @@
 
 use anyhow::Context;
 use axum::{Extension, Json, extract::State, http::StatusCode};
-use serde_json::Value;
-use sqlx::PgPool;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::{PgPool, types::Json as DbJson};
 use tracing::Instrument;
 
-use crate::{AppError, callers::Caller, meetings, telemetry, tx::Actor};
+use crate::{
+    AppError, bad,
+    callers::Caller,
+    graph_records, meetings, telemetry,
+    tx::{self, Actor},
+};
+
+pub(crate) const PATH: &str = "/api/ontology";
+pub(crate) const APPLY_BODY_LIMIT: usize = 128 * 1024;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ApplyInput {
+    circle: String,
+    expected_revision: i32,
+    definitions: Value,
+}
+
+pub(crate) async fn apply(
+    State(db): State<PgPool>,
+    Extension(caller): Extension<Caller>,
+    actor: Actor,
+    Json(input): Json<ApplyInput>,
+) -> Result<Json<Value>, AppError> {
+    graph_records::check_writer(&caller, &actor)?;
+    if input.circle.is_empty()
+        || input.circle.len() > 63
+        || input.expected_revision < 0
+        || !input.definitions.is_object()
+    {
+        return Err(bad("invalid ontology patch"));
+    }
+
+    let mut tx = tx::begin(&db, &actor).await?;
+    let revision: i32 = sqlx::query_scalar("select graph.apply_ontology($1, $2, $3)")
+        .bind(&input.circle)
+        .bind(input.expected_revision)
+        .bind(DbJson(input.definitions))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| {
+            match error
+                .as_database_error()
+                .and_then(|cause| cause.code())
+                .as_deref()
+            {
+                Some("42501") => {
+                    AppError::Client(StatusCode::FORBIDDEN, "schema edit not authorized")
+                }
+                Some("GRCFL") => AppError::Client(StatusCode::CONFLICT, "schema revision is stale"),
+                _ => AppError::Internal(anyhow::Error::new(error).context("apply ontology patch")),
+            }
+        })?;
+    tx.commit().await.context("commit ontology patch")?;
+    Ok(Json(json!({"circle":input.circle,"revision":revision})))
+}
 
 /// A single snapshot of the type catalog. It does not read node or edge instances.
 pub(crate) async fn get(
@@ -26,6 +82,7 @@ pub(crate) async fn get(
         select jsonb_build_object(
             'scoped', graph.scoped(),
             'circles', graph.visible_circles(),
+            'schema_scopes', graph.ontology_schema_scopes(),
             'node_kinds', (
                 select coalesce(jsonb_agg(jsonb_build_object(
                     'name', initcap(replace(n.kind, '_', ' ')),

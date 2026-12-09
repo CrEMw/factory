@@ -104,6 +104,11 @@ function write(
 export function domainMutations(nodeType: GraphQLInterfaceType, scoped: boolean): Fields {
   const properties = { type: GraphJson };
   const graphMutations: Fields = {
+    applyOntology: write('POST', '/api/ontology', {
+      circle: required,
+      expectedRevision: { type: new GraphQLNonNull(GraphQLInt) },
+      definitions: { type: new GraphQLNonNull(GraphJson) }
+    }, ({ circle, expectedRevision, definitions }) => ({ circle, expected_revision: expectedRevision, definitions })),
     createNode: { ...write('POST', '/api/property-graph/nodes', {
       input: input('CreateNodeInput', {
         label: required, name: required, properties, ...(scoped && { circleLabels: strings, writerCircle: text })

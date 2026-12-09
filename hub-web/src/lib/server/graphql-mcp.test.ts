@@ -42,6 +42,10 @@ test('only query, mutate and subscribe register and operate with the MCP user', 
   const imported = { series: 'planning', occurrence, unmatched_tickets: [] };
   const fetchMock = mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
     seen.push({ url, ...init });
+    if (url.endsWith('/api/ontology') && init.method === 'POST') {
+      return init.headers['x-hub-actor'] === 'user:schema-editor'
+        ? Response.json({ circle: 'team', revision: 1 }) : new Response(null, { status: 403 });
+    }
     if (url.endsWith('/api/ontology')) return Response.json({ node_kinds: [], edge_types: [] });
     if (url.endsWith('/api/tickets')) return Response.json({ code: 'example-1' });
     if (url.endsWith(`/api/meetings/planning/${occurrence}`)) {
@@ -109,6 +113,23 @@ test('only query, mutate and subscribe register and operate with the MCP user', 
     assert.equal(sent.headers['x-hub-actor-kind'], 'agent');
     assert.deepEqual(JSON.parse(sent.headers['x-hub-actor-meta']), { client: 'test-client', claim: provenance });
     assert.deepEqual(JSON.parse(sent.body ?? ''), snapshot);
+
+    const definitions = { nodeKinds: ['team_review'] };
+    const patch = {
+      query: 'mutation($definitions: JSON!) { applyOntology(circle: "team", expectedRevision: 0, definitions: $definitions) }',
+      variables: { definitions }, claim: provenance
+    };
+    const denied = await tool('mutate', patch, 'writer');
+    assert.equal(JSON.parse(denied.result.content[0].text).errors[0].extensions.httpStatus, 403);
+    const applied = await tool('mutate', patch, 'schema-editor');
+    assert.deepEqual(JSON.parse(applied.result.content[0].text), {
+      data: { applyOntology: { circle: 'team', revision: 1 } }
+    });
+    const ontologyWrite = seen.at(-1)!;
+    assert.equal(ontologyWrite.headers['x-hub-actor'], 'user:schema-editor');
+    assert.equal(ontologyWrite.headers['x-hub-actor-kind'], 'agent');
+    assert.deepEqual(JSON.parse(ontologyWrite.headers['x-hub-actor-meta']), { client: 'test-client', claim: provenance });
+    assert.deepEqual(JSON.parse(ontologyWrite.body ?? ''), { circle: 'team', expected_revision: 0, definitions });
   } finally {
     fetchMock.mock.restore();
     warn.mock.restore();

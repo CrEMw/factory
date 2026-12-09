@@ -17,6 +17,8 @@ mod mailbox;
 mod meetings;
 mod migrations;
 mod ontology;
+#[cfg(test)]
+mod ontology_pg_tests;
 mod people;
 #[cfg(test)]
 mod pg_tests;
@@ -664,7 +666,12 @@ fn build_app(db: PgPool, callers: callers::Callers, monitor: bool) -> Router {
         legacy
     };
     let api = Router::new()
-        .route("/api/ontology", get(ontology::get))
+        .route(
+            ontology::PATH,
+            get(ontology::get).merge(
+                post(ontology::apply).layer(DefaultBodyLimit::max(ontology::APPLY_BODY_LIMIT)),
+            ),
+        )
         .route(graph_events::PATH, get(graph_events::get))
         .route(property_graph::PATH, get(property_graph::get))
         .route(graph_records::NODES_PATH, post(graph_records::create_node))

@@ -8,12 +8,14 @@ import { decodeNodeId, encodeNodeId } from '#lib/server/node-id';
 
 type NodeKind = { name: string; label: string; writable?: boolean; properties: Record<string, unknown> };
 type EdgeShape = NodeKind & { from: string; to: string; single: boolean; acyclic: boolean; needs_confirm: boolean };
+type SchemaScope = { circle: string; namespace: string; revision: number };
 
 export interface Ontology {
   node_kinds: NodeKind[];
   edge_types: EdgeShape[];
   scoped?: boolean;
   circles?: string[];
+  schema_scopes?: SchemaScope[];
 }
 
 export interface GraphChange {
@@ -161,11 +163,17 @@ const EdgeShapeType = new GraphQLObjectType({ name: 'EdgeType', fields: {
   acyclic: { type: new GraphQLNonNull(GraphQLBoolean) },
   needsConfirm: { type: new GraphQLNonNull(GraphQLBoolean) }
 } });
+const SchemaScopeType = new GraphQLObjectType({ name: 'OntologySchemaScope', fields: {
+  circle: { type: new GraphQLNonNull(GraphQLString) },
+  namespace: { type: new GraphQLNonNull(GraphQLString) },
+  revision: { type: new GraphQLNonNull(GraphQLInt) }
+} });
 const OntologyType = new GraphQLObjectType({ name: 'Ontology', fields: {
   nodeKinds: { type: list(NodeKindType) },
   edgeTypes: { type: list(EdgeShapeType) },
   scoped: { type: new GraphQLNonNull(GraphQLBoolean) },
-  circles: { type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(GraphQLString))) }
+  circles: { type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(GraphQLString))) },
+  schemaScopes: { type: list(SchemaScopeType) }
 } });
 const ChangeType = new GraphQLObjectType({ name: 'GraphChange', fields: {
   cursor: { type: new GraphQLNonNull(GraphQLString) },
@@ -182,7 +190,7 @@ export function createGraphqlSchema(ontology: Ontology): GraphQLSchema {
   const mutations = domainMutations(Node, scoped);
   const usedNames = new Set([
     'Node', 'Edge', 'GenericNode', 'GenericEdge', 'NodePage', 'EdgePage', 'Query', 'Mutation', 'Subscription',
-    'Ontology', 'NodeKind', 'EdgeType', 'PropertyDefinition', 'GraphChange', 'JSON', 'DateTime',
+    'Ontology', 'OntologySchemaScope', 'NodeKind', 'EdgeType', 'PropertyDefinition', 'GraphChange', 'JSON', 'DateTime',
     'String', 'ID', 'Boolean', 'Int', 'Float'
   ]);
   // Persisted labels can collide with names of input objects declared by domain operations.
@@ -255,7 +263,8 @@ export function createGraphqlSchema(ontology: Ontology): GraphQLSchema {
     query: new GraphQLObjectType<unknown, GraphqlContext>({ name: 'Query', fields: {
       ...queries,
       ontology: { type: new GraphQLNonNull(OntologyType),
-        resolve: () => ({ nodeKinds, edgeTypes: edgeKinds, scoped, circles: ontology?.circles ?? [] }) },
+        resolve: () => ({ nodeKinds, edgeTypes: edgeKinds, scoped, circles: ontology?.circles ?? [],
+          schemaScopes: ontology?.schema_scopes ?? [] }) },
       changeCursor: {
         type: new GraphQLNonNull(GraphQLString),
         description: 'Current cursor for a new changes subscription.',

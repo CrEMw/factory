@@ -93,10 +93,36 @@ The scoped API supports the same MCP tools and exposes available circles through
 Required properties apply to records whose labels cover the definition's label. Scoped GraphQL output fields are
 nullable so a query can return records from several circles at once. The database enforces required values at commit.
 
-In circle mode, the graph routes serve scoped data and the other Hub API routes return 403. Only humans can write.
+In circle mode, the graph routes serve scoped data and the other Hub API routes return 403. Only humans can write graph records.
 MCP readers need an explicit `agent_read` grant. This mode uses owner-provisioned membership within one home.
 Relations with account-wide cycle or cardinality rules are read-only through the scoped API.
 In circle mode Hub skips legacy startup imports, planning and tracker sync.
+
+#### Delegating ontology editing
+
+The installation owner registers a unique lowercase alphabetic namespace for a non-home circle in
+`graph.circle_ontology` and sets `graph.circle_member.can_schema` on each authorized principal's direct
+membership in that circle. MCP sessions also require the membership's `agent_read` grant. Schema permission is
+independent of `can_write`. Reserve the registered prefix followed by an underscore for that circle's definitions.
+
+Use `ontology { schemaScopes { circle namespace revision } }` to find the editable scopes and the current revisions.
+Call the existing MCP `mutate` tool with a write claim and the desired definitions.
+
+```graphql
+mutation EditSchema($definitions: JSON!) {
+  applyOntology(circle: "review", expectedRevision: 0, definitions: $definitions)
+}
+```
+
+For namespace `review`, a patch can declare a node kind `review_decision` in `nodeKinds`, a relation in
+`edgeTypes` using `label`, `from`, and `to`, or a property in `properties` using `nodeKind` or
+`relation`, `from`, and `to` to identify its target. Each property also contains `key` and `descriptor`.
+Use names such as `review_date` for delegated properties, including properties on shared types.
+
+The Hub applies the whole patch in one transaction. Matching declarations keep the current revision, and a stale
+revision returns a conflict. The next query reads the updated schema. Delegated patches can add types and relation
+shapes and maintain their own non-native property descriptors. When no circles are configured, this operation
+returns 403.
 
 ### Scheduled meeting import
 
