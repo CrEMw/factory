@@ -11,6 +11,7 @@ const { PGlite } = await import(new URL('../.tools/node_modules/@electric-sql/pg
 const migrations = await migrationFiles();
 const hasMeetings = migrations.some((file) => file.endsWith('_meetings.sql'));
 const hasMeetingMentions = migrations.some((file) => file.endsWith('_meeting_import.sql'));
+const hasMeetingKnowledge = migrations.some((file) => file.endsWith('_meeting_knowledge.sql'));
 const hasOntology = migrations.some((file) => file.endsWith('_graph_ontology.sql'));
 const hasGraphEvents = migrations.some((file) => file.endsWith('_graph_events.sql'));
 const hasOntologyValidation = migrations.some((file) => file.endsWith('_ontology_validation.sql'));
@@ -56,7 +57,7 @@ await test('every account column defaults to public.instance_account()', async (
   const { sql } = await fresh(t);
   const tables = await accountTables(sql);
   const expected = (hasMeetings ? 24 : 19) + Number(hasOntology) + Number(hasGraphEvents)
-    + Number(hasOntologyValidation) + Number(hasMeetingMentions);
+    + Number(hasOntologyValidation) + Number(hasMeetingMentions) + Number(hasMeetingKnowledge);
   assert.equal(tables.length, expected, tables.map((x) => x.t).join(' '));
   for (const { t: name, d } of tables) assert.match(d ?? '', /^(public\.)?instance_account\(\)$/, name);
   assert.deepEqual(
@@ -164,6 +165,10 @@ await test('a fresh base with account demo writes demo rows in every table and p
     if (hasMeetingMentions) {
       await sql(`INSERT INTO graph.meeting_ticket_mention(series, occurrence, capture_id, segment_index, legacy_id, relation)
         VALUES ('synthetic', 'first', 'cap', 0, 'DEMO-17', 'discussed_in')`);
+    }
+    if (hasMeetingKnowledge) {
+      await as('meeting-knowledge-grants', 'seed');
+      await sql(`SELECT graph.replace_meeting_knowledge_grants('[{"series":"synthetic","occurrence":"first","person":"alice"}]')`);
     }
   }
 

@@ -14,6 +14,7 @@ mod graph_records;
 mod graph_view;
 mod logins;
 mod mailbox;
+mod meeting_knowledge;
 mod meetings;
 mod migrations;
 mod ontology;
@@ -637,6 +638,7 @@ fn build_app(db: PgPool, callers: callers::Callers, monitor: bool) -> Router {
             post(transcripts::import_private_transcript)
                 .layer(DefaultBodyLimit::max(meetings::BODY_LIMIT)),
         )
+        .route(meeting_knowledge::PATH, post(meeting_knowledge::add))
         .route("/api/graph", get(graph_view::get_graph))
         .route("/api/delivery-graph", get(delivery_graph::get))
         .route(
@@ -731,6 +733,11 @@ async fn start_legacy(
     people::seed(db, &seeds)
         .await
         .context("seed people and components")?;
+    // Occurrence grants resolve installation-provisioned people after that seed.
+    seeds
+        .sync_meeting_knowledge_grants(db)
+        .await
+        .context("seed meeting knowledge grants")?;
     // Links from ticket text: after the seeds. A cycle or a database error does not
     // fail the start (ERROR log and hub.seed.links.* metrics); only an unparsable file does.
     graph_view::seed(db, &seeds.links)

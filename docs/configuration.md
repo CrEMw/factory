@@ -216,6 +216,25 @@ properties and starting position in the combined timeline (`segment_offset`). Ea
 provides timestamps relative to the first recording. Existing ticket links still address the original part and
 local cue index. Private captures have independent timelines.
 
+#### Additive meeting knowledge
+
+A signed-in meeting reader can use MCP `mutate` with `addMeetingKnowledge(series:, occurrence:, input:)`
+when registered as a series importer or explicitly granted access for the occurrence by the installation.
+Supply the current `series_revision` and any of `attendees` (person IDs), `projects` (project IDs), `document_ids`,
+`materials` (`title` and `url`), `ticket_links`, or `items`. Use Crockford IDs for graph references.
+A ticket link takes a `legacy_id`, a meeting `relation`, and `evidence` with the original part `capture_id` and
+zero-based `segment_index`. An item takes `kind`, a stable `key`, `title`, `description` and the same evidence.
+An action can include `owner_ids`, and a proposal can include `status`. The declared ontology controls the relations.
+
+Meeting items and URL references inherit the current series reader access. Replaying a request reuses the same
+records and evidence. Reusing an item key with different content fails the batch. The operation reads the shared
+transcript to validate evidence and leaves the imported snapshot, private captures and installation-owned series registration intact.
+
+Installations can declare the complete list of additive writers in `meeting-knowledge-grants.json` in
+`HUB_SEED_DIR`. Entries have `series`, `occurrence` and `person` (the registered Hub person handle).
+The grant requires an active login binding and current series reader access. It permits additions to that
+occurrence and has no effect on snapshot import permissions.
+
 #### Private transcripts
 
 A signed-in reader can attach their own transcript to an existing meeting. Use MCP `mutate` with a write

@@ -6,10 +6,18 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-09
+
+### Added
+
+- Add meeting-scoped graph records and public ticket evidence through a version-checked MCP mutation. Records
+  inherit their meeting's current reader access, and imports can replay without duplicating records or edges.
+
 ### Changed
 
 - Read one shared Teams transcript and paginated timeline per meeting occurrence. Existing part node IDs
   resolve to the shared transcript while its source parts, timecodes and ticket evidence remain available.
+- Preserve omitted vectors across unchanged meeting imports and keep registration metadata installation-owned.
 
 ## [0.13.0] - 2026-12-09
 

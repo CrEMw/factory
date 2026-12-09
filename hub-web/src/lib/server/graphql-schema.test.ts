@@ -311,6 +311,31 @@ test('importMeeting forwards the existing meeting payload with a stable occurren
   assert.deepEqual(requests, [['PUT', `/api/meetings/planning%3Areview/${occurrence}`, snapshot]]);
 });
 
+test('addMeetingKnowledge uses the additive route with decoded endpoints and source coordinates', async () => {
+  const requests: unknown[][] = [];
+  const input = {
+    series_revision: 2, attendees: ['A'], projects: ['B'], document_ids: ['C'],
+    items: [{ key: 'first', kind: 'meeting_action', owner_ids: ['D'], evidence: { capture_id: 'part-2', segment_index: 11 } }]
+  };
+  const context: GraphqlContext = { ...fixture(), async request(method, path, body) {
+    requests.push([method, path, body]);
+    return { node_id: '14', items: [{ key: 'first', node_id: '15' }], materials: [{ node_id: '16' }] };
+  } };
+  const source = `mutation Add($input: JSON!) {
+    addMeetingKnowledge(series: "planning", occurrence: "first", input: $input)
+  }`;
+  const result = await graphql({ schema: createGraphqlSchema(ontology), contextValue: context,
+    source, variableValues: { input } });
+  assert.equal(result.errors, undefined);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.data)), { addMeetingKnowledge: {
+    nodeId: 'E', items: [{ key: 'first', nodeId: 'F' }], materials: [{ nodeId: 'G' }]
+  } });
+  assert.deepEqual(requests, [['POST', '/api/meetings/planning/first/knowledge', {
+    ...input, attendees: ['10'], projects: ['11'], document_ids: ['12'],
+    items: [{ ...input.items[0], owner_ids: ['13'] }]
+  }]]);
+});
+
 test('a Teams part ID resolves to the same transcript and meeting reads encode its node IDs', async () => {
   const context: GraphqlContext = { ...fixture(), async request(method, path) {
     assert.equal(method, 'GET');

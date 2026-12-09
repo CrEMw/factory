@@ -7,6 +7,11 @@ use crate::{AppError, bad};
 
 use super::{Capture, MAX_CAPTURES, SOURCE, TicketLinkInput, group_key};
 
+pub(crate) struct SharedImport {
+    pub unmatched_tickets: Vec<UnmatchedTicket>,
+    pub source_text_changed: bool,
+}
+
 pub(crate) async fn import_shared(
     tx: &mut Transaction<'_, Postgres>,
     series: &str,
@@ -14,14 +19,15 @@ pub(crate) async fn import_shared(
     parts: &[Capture],
     removed: &[String],
     links: &[TicketLinkInput],
-) -> Result<Vec<UnmatchedTicket>, AppError> {
-    // Keep evidence for unchanged cues when another import omits it.
+) -> Result<SharedImport, AppError> {
+    // Keep evidence for unchanged cues and embeddings for unchanged source text.
     let group_key = group_key();
     let equivalent_source = SOURCE.equivalent_source;
     let equivalent_speaker = SOURCE.equivalent_speaker;
-    let (retained_mentions, retained_links, provenance): (Value, Value, Value) = sqlx::query_as(&format!(
+    let (retained_mentions, retained_links, retained_parts, source_text_changed): (Value, Value, Value, bool) =
+        sqlx::query_as(&format!(
         "with prior as materialized (\
-            select c.external_id,({group_key}) is not null as grouped,c.segments,c.properties, \
+            select c.external_id,({group_key}) is not null as grouped,c.segments,c.properties,c.embedding, \
               f.segments as fresh_segments,f.properties as fresh_properties \
             from graph.meeting_capture c \
             join jsonb_to_recordset($3) f(external_id text,source text,segments jsonb,properties jsonb) \
@@ -29,46 +35,58 @@ pub(crate) async fn import_shared(
               and (f.source = c.source or ({equivalent_source})) \
             where c.account = public.instance_account() and c.series = $1 and c.occurrence = $2 and c.private_owner is null\
          ), compared_parts as materialized (\
-            select p.external_id,coalesce(cues.unchanged,array[]::boolean[]) as unchanged \
+            select p.external_id,coalesce(cues.unchanged,array[]::boolean[]) as unchanged, \
+              coalesce(cues.same_text,true) as same_text,coalesce(cues.embeddings,'{{}}') as embeddings \
             from prior p cross join lateral (\
               select array_agg(coalesce(\
-                (a.segment - array['properties','embedding','speaker']) = \
-                  (b.segment - array['properties','embedding','speaker']) \
-                and ({equivalent_speaker}), \
-                false) order by idx) as unchanged \
+                case when p.grouped then \
+                  (a.segment - array['properties','embedding','speaker']) = \
+                  (b.segment - array['properties','embedding','speaker']) and ({equivalent_speaker}) \
+                else (a.segment - array['properties','embedding']) = (b.segment - array['properties','embedding']) end, \
+                false) order by idx) as unchanged, \
+                bool_and(coalesce(a.segment->>'text' = b.segment->>'text',false)) as same_text, \
+                jsonb_object_agg(idx - 1,a.segment->'embedding') filter (\
+                  where a.segment->>'text' = b.segment->>'text' and jsonb_typeof(a.segment->'embedding') = 'array' \
+                    and not (b.segment ? 'embedding')) as embeddings \
               from jsonb_array_elements(p.segments) with ordinality a(segment,idx) \
               full join jsonb_array_elements(p.fresh_segments) with ordinality b(segment,idx) using (idx)\
-            ) cues where p.grouped\
+            ) cues\
          ) \
          select coalesce((select jsonb_agg(jsonb_build_object(\
             'legacy_id',m.legacy_id,'relation',m.relation,'capture_id',m.capture_id,\
             'segment_index',m.segment_index,'ticket_seq',m.ticket_seq)) \
-            from graph.meeting_ticket_mention m join prior p on p.external_id = m.capture_id \
-            left join compared_parts cues on cues.external_id = m.capture_id \
+            from graph.meeting_ticket_mention m join compared_parts cues on cues.external_id = m.capture_id \
             where m.account = public.instance_account() and m.series = $1 and m.occurrence = $2 \
-              and case when p.grouped then cues.unchanged[m.segment_index + 1] \
-                else (p.segments->m.segment_index) - array['properties','embedding'] \
-                  = (p.fresh_segments->m.segment_index) - array['properties','embedding'] end), '[]'), \
+              and cues.unchanged[m.segment_index + 1]), '[]'), \
          coalesce((select jsonb_agg(jsonb_build_object(\
             'ticket_seq',t.ticket_seq,'relation',t.relation,'capture_id',t.capture_id,\
             'segment_index',t.segment_index,'name',t.name,'properties',t.properties)) \
             from graph.meeting_ticket t join compared_parts cues on cues.external_id = t.capture_id \
+            join prior p on p.external_id = t.capture_id \
             where t.account = public.instance_account() and t.series = $1 and t.occurrence = $2 \
+              and (p.grouped or t.properties->>'source' = 'meeting_knowledge') \
               and t.private_owner is null and cues.unchanged[t.segment_index + 1]), '[]'), \
-         coalesce((select jsonb_agg(jsonb_build_object('external_id',p.external_id,'properties',coalesce((\
+         coalesce((select jsonb_agg(jsonb_build_object(\
+            'external_id',p.external_id,'embedding',case when cues.same_text then p.embedding end,\
+            'cue_embeddings',cues.embeddings,'properties',coalesce((\
             select jsonb_agg(old.property order by old.idx) from jsonb_array_elements(p.properties) \
               with ordinality as old(property,idx) \
-            where old.property->>'key' in ('capture_started_at','capture_ended_at','capture_created_at', \
+            where p.grouped and old.property->>'key' in ('capture_started_at','capture_ended_at','capture_created_at', \
               'content_correlation_id',$4::text) \
               and not exists (select from jsonb_array_elements(p.fresh_properties) f(property) \
                 where f.property->>'key' = old.property->>'key') \
               and (old.property->>'key' <> $4 or true = all(cues.unchanged))\
-            ), '[]'))) from prior p join compared_parts cues using (external_id)), '[]')",
+            ), '[]'))) from prior p join compared_parts cues using (external_id)), '[]'), \
+         exists (select from jsonb_to_recordset($3) f(external_id text) \
+           left join compared_parts cues using (external_id) where cues.same_text is distinct from true) \
+         or exists (select from graph.meeting_capture c where c.account = public.instance_account() \
+           and c.series = $1 and c.occurrence = $2 and c.private_owner is null and c.external_id = any($5))",
     ))
     .bind(series)
     .bind(occurrence)
     .bind(DbJson(parts))
     .bind(SOURCE.content_hash)
+    .bind(removed)
     .fetch_one(&mut **tx)
     .await
     .context("keep meeting ticket evidence and part provenance")?;
@@ -82,11 +100,17 @@ pub(crate) async fn import_shared(
         .bind(series).bind(occurrence).bind(&touched).execute(&mut **tx).await.context("reconcile meeting captures")?;
     sqlx::query(
         "insert into graph.meeting_capture (series, occurrence, external_id, source, segments, properties, embedding) \
-         select $1,$2,c.external_id,c.source,c.segments,coalesce(p.properties,'[]') || c.properties,c.embedding \
+         select $1,$2,c.external_id,c.source, \
+           case when p.cue_embeddings is null or p.cue_embeddings = '{}' then c.segments else (\
+             select jsonb_agg(case when p.cue_embeddings ? ((s.idx - 1)::text) then \
+               s.segment || jsonb_build_object('embedding',p.cue_embeddings->((s.idx - 1)::text)) \
+               else s.segment end order by s.idx) \
+             from jsonb_array_elements(c.segments) with ordinality as s(segment,idx)\
+           ) end, coalesce(p.properties,'[]') || c.properties,coalesce(c.embedding,p.embedding) \
          from jsonb_to_recordset($3) c(external_id text, source text, segments jsonb, properties jsonb, embedding real[]) \
-         left join jsonb_to_recordset($4) p(external_id text, properties jsonb) using (external_id)",
+         left join jsonb_to_recordset($4) p(external_id text, properties jsonb, embedding real[], cue_embeddings jsonb) using (external_id)",
     )
-    .bind(series).bind(occurrence).bind(DbJson(parts)).bind(DbJson(provenance))
+    .bind(series).bind(occurrence).bind(DbJson(parts)).bind(DbJson(retained_parts))
     .execute(&mut **tx).await.context("save meeting captures")?;
     let captures: i64 = sqlx::query_scalar(
         "select count(*) from graph.meeting_capture where account = public.instance_account() and series = $1 and occurrence = $2 and private_owner is null",
@@ -131,7 +155,10 @@ pub(crate) async fn import_shared(
     )
     .bind(series).bind(occurrence).bind(DbJson(links)).bind(DbJson(retained_mentions))
     .execute(&mut **tx).await.context("save meeting ticket links")?;
-    unmatched_tickets(tx, series, occurrence, None, false).await
+    Ok(SharedImport {
+        unmatched_tickets: unmatched_tickets(tx, series, occurrence, None, false).await?,
+        source_text_changed,
+    })
 }
 
 #[derive(Serialize, sqlx::FromRow)]
