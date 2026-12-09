@@ -206,9 +206,11 @@ async fn ontology_edits_require_independent_grants_and_isolate_circle_fields() {
     sqlx::raw_sql(
         "insert into graph.circle (id, home) values ('home', true), ('alpha',false), ('child',false), ('beta',false);
          insert into graph.circle_parent values ('alpha','home'), ('child','alpha'), ('beta','home');
-         insert into graph.circle_member (circle,principal,can_write,agent_read,can_schema) values
-            ('alpha','user:alice',false,true,true), ('child','user:child',true,false,false), ('beta','user:bob',true,false,true);
-         insert into graph.circle_ontology (circle,namespace) values ('alpha','alpha'), ('beta','beta');",
+         insert into graph.circle_member (circle,principal,can_write,agent_read,can_schema,is_owner) values
+            ('alpha','user:alice',false,true,false,true), ('child','user:child',true,false,false,false),
+            ('beta','user:bob',true,false,true,false), ('child','user:carol',false,false,false,true);
+         insert into graph.circle_ontology (circle,namespace) values
+            ('home','home'), ('alpha','alpha'), ('child','child'), ('beta','beta');",
     ).execute(&owner).await.unwrap();
     let mut beta = editor(&runtime, "user:bob", "agent").await;
     assert_eq!(scopes(&mut beta).await, json!([]));
@@ -229,6 +231,25 @@ async fn ontology_edits_require_independent_grants_and_isolate_circle_fields() {
         json!([{"circle":"beta","namespace":"beta","revision":0}])
     );
     beta.rollback().await.unwrap();
+    let mut child_owner = editor(&runtime, "user:carol", "agent").await;
+    assert_eq!(scopes(&mut child_owner).await, json!([]));
+    assert_eq!(
+        apply(&mut child_owner, Some("child"), 0, json!({}))
+            .await
+            .unwrap_err()
+            .as_database_error()
+            .unwrap()
+            .code()
+            .as_deref(),
+        Some("GRDEN")
+    );
+    child_owner.rollback().await.unwrap();
+    let mut child_owner = editor(&runtime, "user:carol", "human").await;
+    assert_eq!(
+        scopes(&mut child_owner).await,
+        json!([{"circle":"child","namespace":"child","revision":0}])
+    );
+    child_owner.rollback().await.unwrap();
     let mut alpha = editor(&runtime, "user:alice", "agent").await;
     assert_eq!(
         scopes(&mut alpha).await,
@@ -306,6 +327,8 @@ async fn ontology_edits_require_independent_grants_and_isolate_circle_fields() {
     writer.commit().await.unwrap();
     for (scope, definitions, code) in [
         (None, json!({}), "GRDEN"),
+        (Some("home"), json!({}), "GRDEN"),
+        (Some("child"), json!({}), "GRDEN"),
         (Some("beta"), json!({}), "GRDEN"),
         (
             Some("alpha"),
@@ -386,6 +409,21 @@ async fn ontology_edits_require_independent_grants_and_isolate_circle_fields() {
         json!({"revision":2,"added":1})
     );
     alpha.commit().await.unwrap();
+    sqlx::query("update graph.circle_member set is_owner=false where principal='user:alice' and circle='alpha'")
+        .execute(&owner).await.unwrap();
+    let mut former_owner = editor(&runtime, "user:alice", "agent").await;
+    assert_eq!(scopes(&mut former_owner).await, json!([]));
+    assert_eq!(
+        apply(&mut former_owner, Some("alpha"), 2, json!({}))
+            .await
+            .unwrap_err()
+            .as_database_error()
+            .unwrap()
+            .code()
+            .as_deref(),
+        Some("GRDEN")
+    );
+    former_owner.rollback().await.unwrap();
     let mut child = editor(&runtime, "user:child", "human").await;
     assert_eq!(scopes(&mut child).await, json!([]));
     let projected: Value = sqlx::query_scalar(

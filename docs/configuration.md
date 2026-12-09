@@ -101,17 +101,20 @@ The scoped API supports the same MCP tools and exposes available circles through
 Required properties apply to records whose labels cover the definition's label. Scoped GraphQL output fields are
 nullable so a query can return records from several circles at once. The database enforces required values at commit.
 
-In circle mode, the graph routes serve scoped data and the other Hub API routes return 403. Only humans can write.
-MCP readers need an explicit `agent_read` grant. This mode uses owner-provisioned membership within one home.
+In circle mode, the graph routes serve scoped data and the other Hub API routes return 403. Only humans can write
+records. MCP readers need an explicit `agent_read` grant. This mode uses owner-provisioned membership within one home.
 Relations with account-wide cycle or cardinality rules are read-only through the scoped API.
 In circle mode Hub skips legacy startup imports, planning and tracker sync.
 
 #### Editing the ontology through MCP
 
 The installation owner grants an identified Hub account schema access in `graph.ontology_admin` when circles are off.
-For a circle, the owner registers its namespace in `graph.circle_ontology` and grants `can_schema` on a direct
-membership. MCP sessions also require that circle membership's `agent_read` grant. Schema access and graph data
-write access are independent.
+For a circle, the installation owner registers its namespace in `graph.circle_ontology` and assigns ownership
+by setting `is_owner` on a direct membership in `graph.circle_member`. This grants schema editing within that circle.
+The installation owner can also delegate schema editing with `can_schema` on a direct membership. Removing
+`is_owner` withdraws the editing right from ownership. A separate `can_schema` grant still applies.
+Both editing rights apply only to the direct membership's circle. MCP sessions also require that membership's
+`agent_read` grant. Writing graph records requires a separate `can_write` grant.
 
 Read allowed scopes and their current revisions with `ontology { editScopes { circle namespace revision } }`. An
 authorized editor uses the existing MCP `mutate` tool with a write claim:

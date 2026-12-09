@@ -250,6 +250,7 @@ services/hub/baseline/1014_meeting_import.sql
 services/hub/baseline/1015_private_transcript_rls.sql
 services/hub/baseline/1016_private_transcript_events.sql
 services/hub/baseline/1017_ontology_edits.sql
+services/hub/baseline/1018_circle_owner_ontology.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/pg-schema.sql

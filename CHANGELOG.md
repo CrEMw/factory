@@ -6,6 +6,13 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-09
+
+### Added
+
+- Let assigned circle owners edit the ontology within their own circle. Direct `can_schema` grants still support
+  delegated editors, and MCP sessions require `agent_read`.
+
 ## [0.12.0] - 2026-12-09
 
 ### Added
