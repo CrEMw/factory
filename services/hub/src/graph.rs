@@ -69,7 +69,12 @@ pub(crate) const GENERIC_EDGE_LINKABLE: &str = "
         ('repository', 'in_project', 'project'),
         ('pull_request', 'in_repository', 'repository'),
         ('pull_request', 'tracks', 'jira_issue'),
-        ('pull_request', 'from_replit_task', 'replit_task')
+        ('pull_request', 'from_replit_task', 'replit_task'),
+        ('jira_sprint', 'visible_on_board', 'jira_board'),
+        ('ticket', 'in_sprint', 'jira_sprint'),
+        ('project', 'participates_in_sprint', 'jira_sprint'),
+        ('meeting', 'plans_sprint', 'jira_sprint'),
+        ('meeting', 'reviews_sprint', 'jira_sprint')
     )
     and (not graph.scoped() or not (r.single or r.acyclic
         or r.rel in ('assigned_to', 'part_of', 'duplicates', 'component_of')))
@@ -269,6 +274,7 @@ pub fn db_error(e: sqlx::Error, what: &'static str) -> AppError {
             }
             Some("GRHUM") => simple(StatusCode::FORBIDDEN, "confirm_requires_human"),
             Some("GRHCL") => simple(StatusCode::FORBIDDEN, "close_requires_human"),
+            Some("GRJIR") => simple(StatusCode::FORBIDDEN, "jira_sprint_source_owned"),
             Some("GRDEL") => simple(StatusCode::FORBIDDEN, "delivery_seed_required"),
             Some("GRRET") => simple(StatusCode::CONFLICT, "retired"),
             Some("GRSHP") => simple(StatusCode::UNPROCESSABLE_ENTITY, "unknown_shape"),

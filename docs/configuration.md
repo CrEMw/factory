@@ -340,6 +340,8 @@ mode = "dry_run"
 cloud_id = "00000000-0000-4000-8000-000000000001"
 # The Forge app id: the audience of the invocation token.
 app_id = "ari:cloud:ecosystem::app/00000000-0000-4000-8000-0000000000aa"
+# Optional Jira Software sprint boards this installation is authorized to mirror.
+sprint_boards = []
 
 # A hub project and its Jira project; a hub ticket of the project without legacy_id becomes an issue of issue_type.
 [[project]]
@@ -451,6 +453,47 @@ permissions:
 ```
 
 Changing scopes or `remotes` later needs the site admin to consent again; declare them all in the first version.
+
+#### Jira Software sprint mirror
+
+Set `sprint_boards` to the authorized Jira board IDs, for example `[11, 12]`. The mirror reads Jira
+with the same Forge app system token. It needs `read:board-scope:jira-software`, `read:sprint:jira-software`,
+`read:issue-details:jira`, and `read:jql:jira`. To trigger reconciliation when a sprint changes, add a
+separate Forge trigger pointing to the existing `hub-events` endpoint without the issue project filter,
+and subscribe it to the sprint events:
+
+```yaml
+- key: hub-sprint-events
+  endpoint: hub-events
+  events:
+    - avi:jira-software:created:sprint
+    - avi:jira-software:started:sprint
+    - avi:jira-software:updated:sprint
+    - avi:jira-software:closed:sprint
+    - avi:jira-software:deleted:sprint
+```
+
+Mapped issue events and the scheduled tick also reconcile. The mirror only sends Jira GET requests, including
+in `dry_run` mode. Existing tracker push behavior follows the installation's tracker mode.
+
+Query the generated GraphQL graph for `jira_sprint` and `jira_board`. Each node belongs to a Jira site and
+keeps its Jira numeric ID as text. `visible_on_board` records each board that reports a sprint. `in_sprint`
+connects matched Hub tickets from mapped Jira projects and keeps each separately observed assignment.
+`first_observed_at` records when this installation first saw the assignment. `last_observed_at` records when
+a later complete read first found it absent. It is null while the source still reports the assignment.
+The initial import includes historical sprints and memberships still available through Jira. These observation
+timestamps do not estimate historical Jira change times. `participates_in_sprint` connects the mapped projects
+whose issues were observed.
+
+A meeting source can declare planning or review references in the occurrence's import metadata:
+
+```json
+{"key":"jira_sprints","value":[{"site":"00000000-0000-4000-8000-000000000001","id":21,"role":"planning"}]}
+```
+
+The graph projects `plans_sprint` or `reviews_sprint` for explicitly identified sprints when both nodes are
+visible to the reader. These relationships use exact source IDs, leaving ticket hierarchy separate.
+Sprint mirrors are available in installations with circles disabled.
 
 ### Telemetry
 
