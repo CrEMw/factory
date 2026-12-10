@@ -3,6 +3,12 @@
 These rules apply to every change in this repository, by people and by agents. Layout and quick start:
 [README.md](README.md).
 
+## Durable execution
+
+Use [Restate](https://restate.dev/) for all durable execution and workflow orchestration in Factory. This
+applies to every new or changed workflow, event-driven integration, background job, and scheduled task.
+Use Restate for retries, timers, idempotency, and recovery.
+
 ## Before a pull request
 
 - Run `tools/check.sh` from the repository root. Without arguments it runs the parts the branch touches (diff against
