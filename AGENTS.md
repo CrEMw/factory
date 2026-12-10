@@ -9,6 +9,13 @@ Use [Restate](https://restate.dev/) for all durable execution and workflow orche
 applies to every new or changed workflow, event-driven integration, background job, and scheduled task.
 Use Restate for retries, timers, idempotency, and recovery.
 
+## Observability
+
+Use the [OpenTelemetry SDK](https://opentelemetry.io/docs/) throughout Factory, including every service,
+worker, scheduled job, and integration. Create spans for operations and propagate trace context across service
+and asynchronous boundaries. Emit metrics and structured logs, and include trace and span IDs in logs
+when available.
+
 ## Before a pull request
 
 - Run `tools/check.sh` from the repository root. Without arguments it runs the parts the branch touches (diff against
