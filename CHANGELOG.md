@@ -4,6 +4,23 @@ All notable changes to this project are documented in this file.
 
 The format is based on Keep a Changelog 1.1.0, and this project adheres to Semantic Versioning 2.0.0.
 
+## [0.17.0] - 2026-12-10
+
+### Added
+
+- Manage circle structure, memberships and fact classification through an audited, versioned GraphQL command.
+  An installation-authorized operator can initialize or repair policy through MCP while graph access is denied.
+
+### Changed
+
+- Require circle authorization for graph access. Installations need a valid home circle and a reviewed
+  classification of existing data. Unclassified facts are hidden by PostgreSQL row-level security. Access to
+  classified nodes, edges and subscription events also requires the applicable source permissions.
+- After migration, older Hub images still require circle authorization on the migrated database.
+- Legacy API routes return HTTP 403, including routes used by browser ticket and planning views and source adapters.
+  The runtime skips startup imports, planning and tracker sync. Scoped graph reads, supported writes and
+  subscriptions use the shared GraphQL API.
+
 ## [0.16.0] - 2026-12-10
 
 ### Added
