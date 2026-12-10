@@ -1,9 +1,10 @@
 import {
-  GraphQLError, GraphQLInputObjectType, GraphQLInt, GraphQLList, GraphQLNonNull, GraphQLObjectType, GraphQLString,
+  GraphQLBoolean, GraphQLEnumType, GraphQLError, GraphQLInputObjectType, GraphQLInt, GraphQLList, GraphQLNonNull,
+  GraphQLObjectType, GraphQLString,
   type GraphQLFieldConfigMap, type GraphQLInputFieldConfigMap, type GraphQLInputType, type GraphQLInterfaceType
 } from 'graphql';
 import { GraphJson, type GraphqlContext } from '#lib/server/graphql-schema';
-import { decodeNodeId, encodeEdgeId, encodeNodeId, GraphId } from '#lib/server/node-id';
+import { decodeEdgeId, decodeNodeId, encodeEdgeId, GraphId } from '#lib/server/node-id';
 
 export type WritableProperty = { key: string; field: string; type: GraphQLInputType };
 export type WritableKind = {
@@ -42,6 +43,7 @@ function writeProperties(input: Record<string, unknown>, definitions: Map<string
 
 export function recordMutations(
   node: GraphQLInterfaceType, edge: GraphQLInterfaceType, scoped: boolean, canEditOntology: boolean,
+  canManageMeetingGrants: boolean,
   nodes: WritableKind[], edges: (WritableKind & { linkable?: boolean })[],
   nodeLabel: (context: GraphqlContext, id: string) => Promise<string | undefined>
 ): GraphQLFieldConfigMap<unknown, GraphqlContext> {
@@ -121,14 +123,16 @@ export function recordMutations(
     })) }, resolve: (_, { input }, context) => context.request('POST', '/api/property-graph/edges?representation=graph', {
       expected_from_label: null, expected_to_label: null, ...linkBody(input, decodeId)
     }) } }),
-    linkNodes: { type: GraphJson, deprecationReason: connectSupported ? 'Use connectNodes to select typed edge fields.' : undefined,
-      args: { input: input(new GraphQLInputObjectType({ name: 'LinkNodesInput', fields: { ...linkFields, from: id, to: id } })) },
-      async resolve(_, { input }, context) {
-        const { id, from, to, ...fields } = await context.request(
-          'POST', '/api/property-graph/edges', linkBody(input, decodeId)) as Record<string, unknown>;
-        return { ...fields, id: encodeEdgeId(id), from: encodeNodeId(from), to: encodeNodeId(to) };
-      }
-    },
+    ...(!scoped && connectSupported && { disconnectEdge: {
+      type: new GraphQLObjectType({ name: 'Graph_DisconnectResult', fields: {
+        id: { ...id, resolve: ({ id }) => encodeEdgeId(id) },
+        changed: { type: new GraphQLNonNull(GraphQLBoolean) }
+      } }),
+      args: { id, reason: { type: new GraphQLNonNull(new GraphQLEnumType({ name: 'Graph_EdgeCloseReason', values: {
+        REMOVED: { value: 'removed' }, REJECTED: { value: 'rejected' }
+      } })) } },
+      resolve: (_, { id, reason }, context) => context.request('PATCH', `/api/property-graph/edges/${decodeEdgeId(id)}`, { reason })
+    } }),
     writeGraph: {
       description: 'Create graph nodes and directed edges in one transaction. Batch nodes require stable keys.',
       type: new GraphQLObjectType({ name: 'Graph_WriteResult', fields: {
@@ -154,6 +158,14 @@ export function recordMutations(
       }, description: 'Add ontology definitions in an authorized scope and return its current revision.',
       resolve: (_, { circle, expectedRevision, definitions }, context) => context.request('POST', '/api/ontology', {
         scope: circle ?? null, expected_revision: expectedRevision, definitions
+      }) }
+    }),
+    ...(!scoped && canManageMeetingGrants && {
+      setMeetingWriteGrant: { type: GraphJson, args: {
+        meeting: id, person: id, enabled: { type: new GraphQLNonNull(GraphQLBoolean) }
+      }, description: 'Grant or revoke additive writes for an active registered reader of one imported occurrence.',
+      resolve: (_, { meeting, person, enabled }, context) => context.request('POST', '/api/property-graph/meeting-write-grants', {
+        meeting: decodeId(meeting), person: decodeId(person), enabled
       }) }
     })
   };

@@ -89,10 +89,10 @@ test('only query, mutate and subscribe register and operate with the MCP user', 
 
     const provenance = { why: 'verify journal provenance' };
     const result = await tool('mutate', {
-      query: 'mutation($input: CreateTicketInput!) { createTicket(input: $input) }',
+      query: 'mutation($input: GraphDomain_DomainCreateTicketInput!) { graphCommand(input:{ createTicket:{input:$input} }) { createTicket { code } } }',
       variables: { input: { project: 'example', summary: 'Synthetic task' } }, claim: provenance
     }, 'reader');
-    assert.deepEqual(JSON.parse(result.result.content[0].text), { data: { createTicket: { code: 'example-1' } } });
+    assert.deepEqual(JSON.parse(result.result.content[0].text), { data: { graphCommand: { createTicket: { code: 'example-1' } } } });
     assert.deepEqual(JSON.parse(seen[1].headers['x-hub-actor-meta']), { client: 'test-client', claim: provenance });
     assert.deepEqual(JSON.parse(seen[1].body ?? ''), { project: 'example', summary: 'Synthetic task' });
 
@@ -102,9 +102,13 @@ test('only query, mutate and subscribe register and operate with the MCP user', 
     assert.equal(seen[3].headers['x-hub-actor-kind'], 'agent');
     assert.equal(seen.length, 4);
 
-    const snapshot = { title: 'Planning', series_revision: 3, starts_at: '2026-01-02T03:04:05Z', captures: [], ticket_links: [] };
+    const snapshot = { title: 'Planning', seriesRevision: 3, startsAt: '2026-01-02T03:04:05Z', captures: [], ticketLinks: [] };
     const importArgs = {
-      query: 'mutation($input: JSON!) { importMeeting(series: "planning", iCalUid: "example-calendar-uid", input: $input) }',
+      query: `mutation($input: GraphDomain_MeetingSnapshotInput!) {
+        graphCommand(input:{ importMeeting:{series:"planning", iCalUid:"example-calendar-uid", snapshot:$input} }) {
+          importMeeting { series occurrence nodeId unmatchedTickets { legacyId } }
+        }
+      }`,
       variables: { input: snapshot }, claim: provenance
     };
     assert.equal((await tool('mutate', importArgs)).result.isError, true);
@@ -113,7 +117,7 @@ test('only query, mutate and subscribe register and operate with the MCP user', 
     assert.equal(JSON.parse(forbidden.result.content[0].text).errors[0].extensions.httpStatus, 403);
     const importResult = await tool('mutate', importArgs, 'writer');
     assert.deepEqual(JSON.parse(importResult.result.content[0].text), {
-      data: { importMeeting: { ...imported, nodeId: 'a' } }
+      data: { graphCommand: { importMeeting: { series: imported.series, occurrence, nodeId: 'a', unmatchedTickets: [] } } }
     });
     const sent = seen[7];
     assert.equal(sent.method, 'PUT');
@@ -121,7 +125,8 @@ test('only query, mutate and subscribe register and operate with the MCP user', 
     assert.equal(sent.headers['x-hub-actor'], 'user:writer');
     assert.equal(sent.headers['x-hub-actor-kind'], 'agent');
     assert.deepEqual(JSON.parse(sent.headers['x-hub-actor-meta']), { client: 'test-client', claim: provenance });
-    assert.deepEqual(JSON.parse(sent.body ?? ''), snapshot);
+    assert.deepEqual(JSON.parse(sent.body ?? ''), { title: snapshot.title, series_revision: snapshot.seriesRevision,
+      starts_at: snapshot.startsAt, captures: [], ticket_links: [] });
 
     const definitions = { nodeKinds: [{ label: 'one_report' }] };
     const edit = {

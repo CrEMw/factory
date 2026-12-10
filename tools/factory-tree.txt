@@ -159,10 +159,15 @@ hub-web/src/lib/server/auth-pg.test.ts
 hub-web/src/lib/server/auth.ts
 hub-web/src/lib/server/browser-meetings.test.ts
 hub-web/src/lib/server/browser-meetings.ts
+hub-web/src/lib/server/graphql-content-domain.test.ts
+hub-web/src/lib/server/graphql-content-domain.ts
+hub-web/src/lib/server/graphql-domain.ts
 hub-web/src/lib/server/graphql-hub.ts
 hub-web/src/lib/server/graphql-mcp.test.ts
 hub-web/src/lib/server/graphql-mcp.ts
-hub-web/src/lib/server/graphql-operations.ts
+hub-web/src/lib/server/graphql-meeting-domain.ts
+hub-web/src/lib/server/graphql-planning-domain.test.ts
+hub-web/src/lib/server/graphql-planning-domain.ts
 hub-web/src/lib/server/graphql-records.ts
 hub-web/src/lib/server/graphql-schema.test.ts
 hub-web/src/lib/server/graphql-schema.ts

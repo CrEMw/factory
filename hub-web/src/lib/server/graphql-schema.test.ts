@@ -145,8 +145,44 @@ test('native read-model fields are generated from ontology descriptors', async (
     [{ key: 'summary', readOnly: false, storage: 'PROPERTIES' }, { key: 'wsjf', readOnly: true, storage: 'NATIVE' }]);
   assert.deepEqual(ticket.fields.find(f => f.name === 'wsjf'),
     { name: 'wsjf', description: 'WSJF in hundredths.', type: { kind: 'SCALAR', name: 'Int' } });
-  assert.ok(schema.getMutationType()?.getFields().setWsjf);
+  assert.ok(schema.getMutationType()?.getFields().graphCommand);
+  assert.equal(schema.getMutationType()?.getFields().setWsjf, undefined);
   assert.equal(schema.getMutationType()?.getFields().setWsjfScore, undefined);
+});
+
+test('domain cases replace the retired GraphQL root fields and are discoverable', async () => {
+  const schema = createGraphqlSchema({ ...ontology,
+    edge_types: ontology.edge_types.map(e => ({ ...e, linkable: true })),
+    edit_scopes: [{ circle: null, namespace: null, revision: 1 }] });
+  assert.deepEqual(Object.keys(schema.getQueryType()!.getFields()).sort(),
+    ['changeCursor', 'edges', 'graphView', 'node', 'nodeByReference', 'nodes', 'ontology']);
+  assert.deepEqual(Object.keys(schema.getMutationType()!.getFields()).sort(),
+    ['applyOntology', 'connectNodes', 'createNode', 'disconnectEdge', 'graphCommand', 'setMeetingWriteGrant', 'updateNode', 'writeGraph']);
+  assert.deepEqual(Object.keys(schema.getSubscriptionType()!.getFields()), ['changes']);
+  const result = await graphql({ schema, source: `{
+    ontology { views { name inputType resultType } commands { name inputType resultType } }
+    views: __type(name: "Graph_ViewInput") { isOneOf }
+    commands: __type(name: "Graph_CommandInput") { isOneOf }
+  }` });
+  assert.equal(result.errors, undefined);
+  const data = JSON.parse(JSON.stringify(result.data));
+  assert.equal(data.ontology.views.length, 20);
+  assert.equal(data.ontology.commands.length, 9);
+  assert.ok(data.ontology.views.some(({ name }: { name: string }) => name === 'meeting'));
+  assert.ok(data.ontology.commands.some(({ name }: { name: string }) => name === 'exchangeMailbox'));
+  assert.equal(data.views.isOneOf, true);
+  assert.equal(data.commands.isOneOf, true);
+});
+
+test('graph references use the shared scoped read and keep ticket reference codes intact', async () => {
+  const context: GraphqlContext = { ...fixture(), async request(method, path) {
+    assert.deepEqual([method, path], ['GET', '/api/property-graph?kind=node&label=ticket&reference=AIM-1026&limit=1']);
+    return { items: [{ id: '32', name: 'Example ticket', label: 'ticket', properties: {} }], total: 1 };
+  } };
+  const result = await graphql({ schema: createGraphqlSchema(ontology), contextValue: context,
+    source: '{ nodeByReference(label:"ticket", code:"AIM-1026") { id } }' });
+  assert.equal(result.errors, undefined);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.data)), { nodeByReference: { id: '010' } });
 });
 
 test('lowercase node IDs keep uppercase, decimal and fixed-width Base32 aliases unambiguous', () => {
@@ -218,8 +254,9 @@ test('fragments, variables and directives select graph data through its scoped e
       target: { id: '2', startsAt: '2026-01-02T03:04:05Z' } }] },
     another: { items: [{ id: '01K1TA4VCV5351A3SHSFX', __typename: 'ContainsMeetingToTranscriptEdge' }] }
   });
-  const synthetic = await graphql({ schema: createGraphqlSchema(ontology), contextValue: fixture(), source: `mutation {
-    unlink(edgeId: "01K1TA4VCV5351A3SHSFX", reason: "removed")
+  const synthetic = await graphql({ schema: createGraphqlSchema({ ...ontology,
+    edge_types: ontology.edge_types.map(e => ({ ...e, linkable: true })) }), contextValue: fixture(), source: `mutation {
+    disconnectEdge(id: "01k1ta4vcv5351a3shsfx", reason: REMOVED) { id }
   }` });
   assert.match(synthetic.errors?.[0]?.message ?? '', /Read-only edge IDs cannot be unlinked/);
 });
@@ -227,7 +264,7 @@ test('fragments, variables and directives select graph data through its scoped e
 test('catalog names cannot override GraphQL built-ins or base fields', async () => {
   const schema = createGraphqlSchema({ node_kinds: [
     { name: 'Query', label: 'query', properties: JSON.parse('{"name":{"type":"boolean"},"__schema":{"type":"string"}}') },
-    { name: 'Graph Link Input', label: 'graph_link_input', properties: {} },
+    { name: 'Create Node Input', label: 'create_node_input', properties: {} },
     { name: 'Invalid', label: '__type', properties: {} }
   ], edge_types: [] });
   const result = await graphql({ schema, contextValue: fixture(), source: `{
@@ -236,7 +273,7 @@ test('catalog names cannot override GraphQL built-ins or base fields', async () 
   assert.equal(result.errors, undefined);
   assert.deepEqual(JSON.parse(JSON.stringify(result.data)), { ontology: { nodeKinds: [
     { label: 'query', graphqlType: 'QueryNode', fields: [{ key: 'name', field: 'propertyName', type: 'boolean' }] },
-    { label: 'graph_link_input', graphqlType: 'GraphLinkInputNode', fields: [] }
+    { label: 'create_node_input', graphqlType: 'CreateNodeInputNode', fields: [] }
   ] } });
 });
 
@@ -267,7 +304,7 @@ test('subscriptions resolve current typed graph records and preserve null for an
   ]);
 });
 
-test('catalog properties generate writable inputs and typed link results without changing legacy receipts', async () => {
+test('catalog properties generate writable inputs and typed link results', async () => {
   const schema = createGraphqlSchema({
     node_kinds: [...ontology.node_kinds, { name: 'Report', label: 'review_report', writable: true, properties: {
       review_score: { type: 'integer', required: true }, computed_score: { type: 'integer', storage: 'native' }
@@ -297,13 +334,11 @@ test('catalog properties generate writable inputs and typed link results without
       reviewCitesReviewReportToTicketEdge: { noteRank: 5 }
     } }) { id ... on ReviewCitesReviewReportToTicketEdge { noteRank } }
     compatible: connectNodes(input: { from: "3", to: "1", label: "review_cites", properties: { note_rank: 5 } }) { id }
-    linkNodes(input: { from: "3", to: "1", label: "review_cites", properties: { note_rank: 5 } })
   }` });
   assert.equal(result.errors, undefined);
   assert.deepEqual(JSON.parse(JSON.stringify(result.data)), {
     createNode: { id: '3', reviewScore: 2 }, updateNode: { reviewScore: 4 },
-    connectNodes: { id: 'A', noteRank: 5 }, compatible: { id: 'A' },
-    linkNodes: { id: 'A', label: 'review_cites', name: 'review cites', from: '3', to: '1', properties: { note_rank: 5 } }
+    connectNodes: { id: 'A', noteRank: 5 }, compatible: { id: 'A' }
   });
   assert.deepEqual(JSON.parse(JSON.stringify(requests.filter(([method]) => method !== 'GET').map(([, , body]) => body))), [
     { label: 'review_report', name: 'Report', properties: { review_score: 2 } },
@@ -311,8 +346,7 @@ test('catalog properties generate writable inputs and typed link results without
     { from: '3', to: '1', label: 'review_cites', properties: { note_rank: 5 },
       expected_from_label: 'review_report', expected_to_label: 'ticket' },
     { from: '3', to: '1', label: 'review_cites', properties: { note_rank: 5 },
-      expected_from_label: null, expected_to_label: null },
-    { from: '3', to: '1', label: 'review_cites', properties: { note_rank: 5 } }
+      expected_from_label: null, expected_to_label: null }
   ]);
   requests.length = 0;
   for (const [source, expected] of [
@@ -328,8 +362,9 @@ test('catalog properties generate writable inputs and typed link results without
   assert.deepEqual(requests, []);
 });
 
-test('mutations write properties through Hub and return the new ontology type', async () => {
-  const schema = createGraphqlSchema({ ...ontology, node_kinds: [...ontology.node_kinds,
+test('graph records and generated commands share the authenticated mutation contract', async () => {
+  const schema = createGraphqlSchema({ ...ontology, edge_types: ontology.edge_types.map(e => ({ ...e, linkable: true })),
+    node_kinds: [...ontology.node_kinds,
     { name: 'Review Record', label: 'review_record', properties: { review_score: { type: 'integer', required: true } } }
   ] });
   const requests: unknown[][] = [];
@@ -338,7 +373,7 @@ test('mutations write properties through Hub and return the new ontology type', 
     const node = { id: '9223372036854775807', name: 'Report', label: 'review_record' };
     if (path === '/api/property-graph/nodes') return { ...node, properties: { review_score: 2 } };
     if (path === '/api/property-graph/nodes/9223372036854775807') return { ...node, properties: { review_score: 3 } };
-    if (path === '/api/property-graph/edges') return { id: '10', from: '5998', to: '32', properties: {} };
+    if (path === '/api/property-graph/edges?representation=graph') return { id: '10', from: '5998', to: '32', label: 'discussed_in', properties: {} };
     return { code: 'example-1' };
   } };
   const result = await graphql({ schema, contextValue: context, source: `mutation {
@@ -346,21 +381,22 @@ test('mutations write properties through Hub and return the new ontology type', 
       id label ... on ReviewRecord { reviewScore }
     }
     updateNode(id: "P777777777776", input: { properties: { review_score: 3 } }) { id name ... on ReviewRecord { reviewScore } }
-    linkNodes(input: { from: "5VE", to: "010", label: "discussed_in" })
-    createTicket(input: { project: "example", summary: "Task", properties: { customKey: true } })
-    updateTicket(code: "Example-1", input: { properties: { customKey: false } })
+    connectNodes(input: { from: "5VE", to: "010", label: "discussed_in" }) { id from to properties }
+    create: graphCommand(input: { createTicket: { input: { project: "example", summary: "Task", properties: { customKey: true } } } }) { createTicket { code } }
+    update: graphCommand(input: { updateTicket: { code: "Example-1", input: { properties: { customKey: false } } } }) { updateTicket { code } }
   }` });
   assert.equal(result.errors, undefined);
   assert.deepEqual(JSON.parse(JSON.stringify(result.data)), {
     createNode: { id: '7zzzzzzzzzzzz', label: 'review_record', reviewScore: 2 },
     updateNode: { id: '7zzzzzzzzzzzz', name: 'Report', reviewScore: 3 },
-    linkNodes: { id: 'A', from: '5ve', to: '010', properties: {} },
-    createTicket: { code: 'example-1' }, updateTicket: { code: 'example-1' }
+    connectNodes: { id: 'A', from: '5ve', to: '010', properties: {} },
+    create: { createTicket: { code: 'example-1' } }, update: { updateTicket: { code: 'example-1' } }
   });
   assert.deepEqual(JSON.parse(JSON.stringify(requests)), [
     ['POST', '/api/property-graph/nodes', { label: 'review_record', name: 'Report', properties: { review_score: 2 } }],
     ['PATCH', '/api/property-graph/nodes/9223372036854775807', { properties: { review_score: 3 } }],
-    ['POST', '/api/property-graph/edges', { from: '5998', to: '32', label: 'discussed_in' }],
+    ['POST', '/api/property-graph/edges?representation=graph', { from: '5998', to: '32', label: 'discussed_in',
+      expected_from_label: null, expected_to_label: null }],
     ['POST', '/api/tickets', { project: 'example', summary: 'Task', properties: { customKey: true } }],
     ['PATCH', '/api/tickets/example-1', { properties: { customKey: false } }]
   ]);
@@ -370,11 +406,12 @@ test('a scoped schema exposes only graph operations and discoverable circles', a
   const catalog = { ...ontology, scoped: true, circles: ['reviewers'] };
   const schema = createGraphqlSchema(catalog);
   assert.deepEqual(Object.keys(schema.getQueryType()!.getFields()).sort(),
-    ['changeCursor', 'edges', 'node', 'nodes', 'ontology']);
+    ['changeCursor', 'edges', 'node', 'nodeByReference', 'nodes', 'ontology']);
   assert.deepEqual(Object.keys(schema.getMutationType()!.getFields()).sort(),
-    ['createNode', 'linkNodes', 'updateNode', 'writeGraph']);
+    ['createNode', 'updateNode', 'writeGraph']);
   const current = createGraphqlSchema({ ...catalog, edge_types: catalog.edge_types.map(edge => ({ ...edge, linkable: true })) });
   assert.ok(current.getMutationType()!.getFields().connectNodes);
+  assert.equal(current.getMutationType()!.getFields().disconnectEdge, undefined);
   assert.deepEqual(Object.keys(schema.getSubscriptionType()!.getFields()), ['changes']);
   const result = await graphql({ schema, source: '{ ontology { scoped circles } }' });
   assert.equal(result.errors, undefined);
@@ -382,25 +419,32 @@ test('a scoped schema exposes only graph operations and discoverable circles', a
 });
 
 test('importPrivateTranscript uses the authenticated context for an existing meeting', async () => {
-  const input = {
-    external_id: 'personal-example',
-    segments: [{ start_ms: 0, end_ms: 100, text: 'Example private note' }]
+  const transcript = {
+    externalId: 'personal-example',
+    segments: [{ startMs: 0, endMs: 100, text: 'Example private note' }]
   };
   const context = { ...fixture(), async request(method, path, body) {
     assert.equal(method, 'POST');
     assert.equal(path, '/api/meetings/planning/first/private-transcripts');
-    assert.deepEqual(body, input);
+    assert.deepEqual(body, {
+      external_id: 'personal-example',
+      segments: [{ start_ms: 0, end_ms: 100, text: 'Example private note' }]
+    });
     return { series: 'planning', occurrence: 'first', capture_id: 'personal:example',
       node_id: '5998', unmatched_tickets: [] };
   } } satisfies GraphqlContext;
   const result = await graphql({ schema: createGraphqlSchema(ontology), contextValue: context,
-    variableValues: { input }, source: `
-      mutation($input: JSON!) {
-        importPrivateTranscript(series: "planning", occurrence: "first", input: $input)
+    variableValues: { transcript }, source: `
+      mutation($transcript: GraphDomain_PrivateTranscriptInput!) {
+        graphCommand(input: { importPrivateTranscript: { series: "planning", occurrence: "first", transcript: $transcript } }) {
+          importPrivateTranscript { series occurrence captureId nodeId unmatchedTickets { legacyId } }
+        }
       }` });
   assert.equal(result.errors, undefined);
-  assert.deepEqual(result.data?.importPrivateTranscript, { series: 'planning', occurrence: 'first',
-    capture_id: 'personal:example', nodeId: '5ve', unmatched_tickets: [] });
+  assert.deepEqual(JSON.parse(JSON.stringify(result.data)), { graphCommand: {
+    importPrivateTranscript: { series: 'planning', occurrence: 'first', captureId: 'personal:example',
+      nodeId: '5ve', unmatchedTickets: [] }
+  } });
 });
 
 test('importMeeting forwards the existing meeting payload with a stable occurrence key', async () => {
@@ -408,31 +452,40 @@ test('importMeeting forwards the existing meeting payload with a stable occurren
   const iCalUid = ' calendar+id ';
   const occurrence = '2f1ba43aa13243b914b836b9ca808ad8fab3a60fdbf316751fe2706e8734b52c';
   const snapshot = {
-    title: 'Planning', starts_at: '2026-01-02T03:04:05Z', series_revision: 2,
-    captures: [{ source: 'teams', external_id: 'transcript-1', segments: [{ start_ms: 0, end_ms: 1000, text: 'Hello' }] }],
-    ticket_links: []
+    title: 'Planning', startsAt: '2026-01-02T03:04:05Z', seriesRevision: 2,
+    captures: [{ source: 'teams', externalId: 'Transcript-1', segments: [{ startMs: 0, endMs: 1000, text: 'Hello' }] }],
+    ticketLinks: [{ legacyId: 'SOURCE-1', relation: 'mentioned_in', captureId: 'Transcript-1', segmentIndex: 0 }],
+    properties: [{ key: 'source', value: { canonicalCase: true } }]
   };
   const requests: unknown[][] = [];
-  const imported = { series, occurrence, unmatched_tickets: [] };
+  const unmatched = { legacy_id: 'SOURCE-1', relation: 'mentioned_in', capture_id: 'Transcript-1', segment_index: 0 };
   const context: GraphqlContext = { ...fixture(), async request(method, path, body) {
     requests.push([method, path, body]);
-    return { ...imported, node_id: '10' };
+    return { series, occurrence, node_id: '10', unmatched_tickets: [{ ...unmatched, start_ms: 0 }] };
   } };
-  const source = `mutation Import($series: String!, $iCalUid: String!, $input: JSON!) {
-    importMeeting(series: $series, iCalUid: $iCalUid, input: $input)
+  const source = `mutation Import($series: String!, $iCalUid: String!, $snapshot: GraphDomain_MeetingSnapshotInput!) {
+    graphCommand(input: { importMeeting: { series: $series, iCalUid: $iCalUid, snapshot: $snapshot } }) {
+      importMeeting { series occurrence nodeId unmatchedTickets { legacyId relation captureId segmentIndex startMs } }
+    }
   }`;
   const execute = (args = {}, scoped = false) => graphql({ schema: createGraphqlSchema({ ...ontology, scoped }),
-    contextValue: context, source, variableValues: { series, iCalUid, input: snapshot, ...args } });
+    contextValue: context, source, variableValues: { series, iCalUid, snapshot, ...args } });
   const result = await execute();
   assert.equal(result.errors, undefined);
-  assert.deepEqual(JSON.parse(JSON.stringify(result.data)), { importMeeting: { ...imported, nodeId: 'a' } });
+  assert.deepEqual(JSON.parse(JSON.stringify(result.data)), { graphCommand: {
+    importMeeting: { series, occurrence, nodeId: 'a', unmatchedTickets: [{ ...snapshot.ticketLinks[0], startMs: 0 }] }
+  } });
 
   for (const invalid of ['', ' \t ', '\u00e9'.repeat(513)]) {
     assert.match((await execute({ iCalUid: invalid })).errors?.[0]?.message ?? '', /Invalid iCalUid/);
   }
   assert.match((await execute({ series: '..' })).errors?.[0]?.message ?? '', /Invalid meeting identifier/);
-  assert.match((await execute({}, true)).errors?.[0]?.message ?? '', /Cannot query field "importMeeting"/);
-  assert.deepEqual(requests, [['PUT', `/api/meetings/planning%3Areview/${occurrence}`, snapshot]]);
+  assert.match((await execute({}, true)).errors?.map(error => error.message).join() ?? '', /Cannot query field "graphCommand"/);
+  assert.deepEqual(requests, [['PUT', `/api/meetings/planning%3Areview/${occurrence}`, {
+    title: 'Planning', starts_at: '2026-01-02T03:04:05Z', series_revision: 2,
+    captures: [{ source: 'teams', external_id: 'Transcript-1', segments: [{ start_ms: 0, end_ms: 1000, text: 'Hello' }] }],
+    ticket_links: [unmatched], properties: snapshot.properties
+  }]]);
 });
 
 test('writeGraph uses one generic request for typed meeting evidence and batch-local endpoints', async () => {
@@ -512,20 +565,24 @@ test('only global graph administrators get the occurrence grant mutation', async
 
 test('setPrivateTranscriptEmbedding patches only the identified private capture', async () => {
   const requests: unknown[][] = [];
-  const input = { source_sha256: 'a'.repeat(64), embedding: [0.25, 0.75] };
+  const vector = { sourceSha256: 'a'.repeat(64), embedding: [0.25, 0.75] };
   const context: GraphqlContext = { ...fixture(), async request(method, path, body) {
     requests.push([method, path, body]);
     return { node_id: '14', dimensions: 2 };
   } };
   const result = await graphql({ schema: createGraphqlSchema(ontology), contextValue: context,
-    source: `mutation Set($input: JSON!) {
-      setPrivateTranscriptEmbedding(series: "planning", occurrence: "first", capture: "E", input: $input)
-    }`, variableValues: { input } });
+    source: `mutation Set($vector: GraphDomain_PrivateTranscriptEmbeddingInput!) {
+      graphCommand(input: { setPrivateTranscriptEmbedding: { series: "planning", occurrence: "first", capture: "E", vector: $vector } }) {
+        setPrivateTranscriptEmbedding { nodeId dimensions }
+      }
+    }`, variableValues: { vector } });
   assert.equal(result.errors, undefined);
   assert.deepEqual(JSON.parse(JSON.stringify(result.data)), {
-    setPrivateTranscriptEmbedding: { nodeId: 'e', dimensions: 2 }
+    graphCommand: { setPrivateTranscriptEmbedding: { nodeId: 'e', dimensions: 2 } }
   });
-  assert.deepEqual(requests, [['PATCH', '/api/meetings/planning/first/private-transcripts/14/embedding', input]]);
+  assert.deepEqual(requests, [['PATCH', '/api/meetings/planning/first/private-transcripts/14/embedding', {
+    source_sha256: vector.sourceSha256, embedding: vector.embedding
+  }]]);
 });
 
 test('a Teams part ID resolves to the same transcript and meeting reads encode its node IDs', async () => {
@@ -544,14 +601,16 @@ test('a Teams part ID resolves to the same transcript and meeting reads encode i
   const result = await graphql({ schema: createGraphqlSchema(ontology), contextValue: context,
     variableValues: { id: encodeNodeId('101') }, source: `query($id: ID!) {
       node(id: $id) { id label }
-      meeting(series: "planning", occurrence: "first", includeTranscript: true, segmentOffset: 1)
+      graphView(input: { meeting: { series: "planning", occurrence: "first", includeTranscript: true, segmentOffset: 1 } }) {
+        meeting { captures { nodeId parts { nodeId } segments { captureId segmentIndex startMs } } }
+      }
     }` });
   assert.equal(result.errors, undefined);
   assert.deepEqual(JSON.parse(JSON.stringify(result.data)), {
     node: { id: encodeNodeId('100'), label: 'transcript' },
-    meeting: { captures: [{ node_id: encodeNodeId('100'),
-      parts: [{ node_id: encodeNodeId('100') }, { node_id: encodeNodeId('101') }],
-      segments: [{ capture_id: 'part-b', segment_index: 0, start_ms: 10 }] }] }
+    graphView: { meeting: { captures: [{ nodeId: encodeNodeId('100'),
+      parts: [{ nodeId: encodeNodeId('100') }, { nodeId: encodeNodeId('101') }],
+      segments: [{ captureId: 'part-b', segmentIndex: 0, startMs: 10 }] }] } }
   });
 });
 
@@ -579,7 +638,8 @@ test('a required circle property can be absent on another record of the same typ
 });
 
 test('only scoped node creation accepts circle labels and a writer circle', async () => {
-  const schema = createGraphqlSchema({ ...ontology, scoped: true });
+  const schema = createGraphqlSchema({ ...ontology, scoped: true,
+    edge_types: ontology.edge_types.map(e => ({ ...e, linkable: true })) });
   const requests: unknown[][] = [];
   const context: GraphqlContext = { ...fixture(), async request(method, path, body) {
     requests.push([method, path, body]);
@@ -596,14 +656,15 @@ test('only scoped node creation accepts circle labels and a writer circle', asyn
   assert.ok(outsideScope.errors?.length);
   const relabel = await graphql({ schema, contextValue: context, source: `mutation {
     updateNode(id: "1", input: { circleLabels: ["other"] }) { id }
-    linkNodes(input: { from: "1", to: "2", label: "discussed_in", circleLabels: ["other"] })
+    connectNodes(input: { from: "1", to: "2", label: "discussed_in", circleLabels: ["other"] }) { id }
   }` });
   assert.equal(relabel.errors?.length, 2);
   assert.equal(requests.length, 1);
 });
 
 test('scoped queries, mutations and subscriptions publish lowercase node IDs and accept old inputs', async () => {
-  const schema = createGraphqlSchema({ ...ontology, scoped: true });
+  const schema = createGraphqlSchema({ ...ontology, scoped: true,
+    edge_types: ontology.edge_types.map(e => ({ ...e, linkable: true })) });
   const id = 'a4d1681d-047a-4f66-87ea-fe69d44db652';
   const publicId = '54t5m1t13t9xk8ftqyd7a4vdjj';
   const edgeId = publicId.toUpperCase();
@@ -618,7 +679,8 @@ test('scoped queries, mutations and subscriptions publish lowercase node IDs and
       return { items: [edge], total: 1 };
     }
     if (method === 'POST') {
-      assert.deepEqual([path, body], ['/api/property-graph/edges', { from: id, to: target, label: 'discussed_in' }]);
+      assert.deepEqual([path, body], ['/api/property-graph/edges?representation=graph', { from: id, to: target, label: 'discussed_in',
+        expected_from_label: null, expected_to_label: null }]);
       return edge;
     }
     assert.deepEqual([method, path, body], ['PATCH', `/api/property-graph/nodes/${id}`, { name: 'Updated ticket' }]);
@@ -640,10 +702,10 @@ test('scoped queries, mutations and subscriptions publish lowercase node IDs and
   assert.equal(links.errors, undefined);
   assert.deepEqual(JSON.parse(JSON.stringify(links.data)), { edges: { items: [{ id: edgeId, from: publicId, to: '1' }] } });
   const joined = await graphql({ schema, contextValue: context, source: `mutation {
-    linkNodes(input: { from: "${publicId}", to: "1", label: "discussed_in" })
+    connectNodes(input: { from: "${publicId}", to: "1", label: "discussed_in" }) { id from to label name properties }
   }` });
   assert.equal(joined.errors, undefined);
-  assert.deepEqual(joined.data?.linkNodes, { ...edge, id: edgeId, from: publicId, to: '1' });
+  assert.deepEqual(JSON.parse(JSON.stringify(joined.data?.connectNodes)), { ...edge, id: edgeId, from: publicId, to: '1' });
   const stream = await subscribe({ schema, contextValue: context, document: parse('subscription { changes { nodeId } }') });
   assert.ok(Symbol.asyncIterator in stream);
   for await (const event of stream) {

@@ -6,6 +6,13 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+### Changed
+
+- Generate typed domain views and commands from module declarations and expose them through `graphView` and
+  `graphCommand`. Migrate the browser meeting views and retire the individual domain fields from GraphQL.
+- Use shared graph operations to resolve established node references, connect directed edges and close writable edges.
+  Keep the existing REST contracts for signed source adapters and compatibility clients.
+
 ## [0.15.0] - 2026-12-10
 
 ### Added
