@@ -8,6 +8,9 @@ publish = false
 
 [dependencies]
 anyhow = "1"
+async-graphql = { version = "=7.2.1", default-features = false, features = ["dynamic-schema"] }
+async-stream = "0.3"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # Tracker sync (src/tracker.rs): the Forge Invocation Token signature (RS256) with the crypto rustls already builds,
 # base64url of the JWT, and the HTTP client opentelemetry-otlp already pulls in.
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }

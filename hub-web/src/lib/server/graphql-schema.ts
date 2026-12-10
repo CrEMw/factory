@@ -106,15 +106,16 @@ function propertyFields(definition: NodeKind, base: Fields, scoped: boolean) {
     const scalar = scalars.get(descriptor.type) ?? GraphJson;
     const required = descriptor.required === true;
     const readOnly = descriptor.storage === 'native';
+    const description = typeof descriptor.description === 'string' ? descriptor.description : undefined;
     configs[field] = {
       type: required && !scoped ? new GraphQLNonNull(scalar) : scalar,
-      description: typeof descriptor.description === 'string' ? descriptor.description : undefined,
+      description,
       deprecationReason: typeof descriptor.deprecationReason === 'string' ? descriptor.deprecationReason : undefined,
       resolve: (entity) => entity.properties && Object.hasOwn(entity.properties, key) ? entity.properties[key] : null
     };
     metadata.push({ key, field, type: descriptor.type, required, readOnly,
       storage: readOnly ? 'NATIVE' : 'PROPERTIES' });
-    if (!readOnly) writeFields.push({ key, field, type: scalar });
+    if (!readOnly) writeFields.push({ key, field, type: scalar, description });
   }
   return { configs, metadata, writeFields };
 }
@@ -266,8 +267,12 @@ export function createGraphqlSchema(ontology: Ontology): GraphQLSchema {
       resolve: ({ id }) => encodeEdgeId(id) },
     from: { ...nodeIdField, resolve: ({ from }) => encodeNodeId(from) },
     to: { ...nodeIdField, resolve: ({ to }) => encodeNodeId(to) },
-    source: { type: source, resolve: (edge, _, context) => readGraphNode(context.request, edge.from, fromLabel) },
-    target: { type: target, resolve: (edge, _, context) => readGraphNode(context.request, edge.to, toLabel) }
+    source: {
+      type: source, description: fromLabel ? `Source node with label ${fromLabel}.` : 'Source node of the directed edge.',
+      resolve: (edge, _, context) => readGraphNode(context.request, edge.from, fromLabel) },
+    target: {
+      type: target, description: toLabel ? `Target node with label ${toLabel}.` : 'Target node of the directed edge.',
+      resolve: (edge, _, context) => readGraphNode(context.request, edge.to, toLabel) }
   });
   const Edge = new GraphQLInterfaceType({ name: 'Edge', fields: edgeFields(), resolveType: (edge: Entity) => {
     if (edge.from_label && edge.to_label) {
@@ -288,7 +293,11 @@ export function createGraphqlSchema(ontology: Ontology): GraphQLSchema {
     const graphqlType = uniqueName(withEndpoints, `${withEndpoints}Type`, usedNames);
     const base = edgeFields(nodeTypes.get(from), nodeTypes.get(to), from, to);
     const { configs, metadata, writeFields } = propertyFields(definition, base, scoped);
-    edgeTypes.set(key, new GraphQLObjectType({ name: graphqlType, interfaces: [Edge], fields: { ...base, ...configs } }));
+    edgeTypes.set(key, new GraphQLObjectType({
+      name: graphqlType, interfaces: [Edge], fields: { ...base, ...configs },
+      description: `Directed relation ${label} from ${from} to ${to}.` +
+        (definition.needs_confirm ? ' Requires confirmation.' : '')
+    }));
     uniqueEdge.set(label, uniqueEdge.has(label) ? null : graphqlType);
     edgeKinds.push({ ...definition, needsConfirm: definition.needs_confirm, graphqlType, fields: metadata, writeFields });
   }

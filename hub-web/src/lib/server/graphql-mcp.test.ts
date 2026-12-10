@@ -79,7 +79,7 @@ test('only query, mutate and subscribe register and operate with the MCP user', 
     assert.match(initial.result.instructions, /__schema.*ontology/);
     const { result: { tools } } = await request('tools/list');
     assert.deepEqual(tools.map((entry: { name: string }) => entry.name).sort(), ['mutate', 'query', 'subscribe']);
-    assert.match(tools.find((entry: { name: string }) => entry.name === 'query').description, /ontology.*__schema/);
+    assert.match(tools.find((entry: { name: string }) => entry.name === 'query').description, /__schema.*__type.*descriptions.*ontology.*revision/);
     assert.equal((await tool('query', { query: '{ __typename }' })).result.isError, true);
     const wrong = await tool('query', { query: 'mutation Change { __typename }' }, 'reader');
     assert.match(wrong.result.content[0].text, /requires a query operation/);

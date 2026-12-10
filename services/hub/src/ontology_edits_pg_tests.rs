@@ -1,7 +1,8 @@
+use axum::{Extension, Json, extract::State};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Transaction, postgres::PgPoolOptions};
 
-use crate::{graph, migrations, tx};
+use crate::{callers::Caller, graph, migrations, ontology, tx};
 
 async fn editor(db: &PgPool, id: &str, kind: &str) -> Transaction<'static, Postgres> {
     tx::begin(
@@ -259,8 +260,8 @@ async fn ontology_edits_require_independent_grants_and_isolate_circle_fields() {
         "nodeKinds":[{"label":"alpha_plan"}],
         "edgeTypes":[{"label":"alpha_plans","from":"alpha_plan","to":"project"}],
         "properties":[
-            {"nodeKind":"alpha_plan","key":"status","type":"string","required":true},
-            {"edgeType":"alpha_plans","from":"alpha_plan","to":"project","key":"rank","type":"integer","required":true}
+            {"nodeKind":"alpha_plan","key":"status","type":"string","required":true,"description":"Current stage of the plan."},
+            {"edgeType":"alpha_plans","from":"alpha_plan","to":"project","key":"rank","type":"integer","required":true,"description":"Priority in this project."}
         ]
     });
     assert_eq!(
@@ -274,6 +275,41 @@ async fn ontology_edits_require_independent_grants_and_isolate_circle_fields() {
         json!({"revision":1,"added":0})
     );
     alpha.commit().await.unwrap();
+    for (reader, visible) in [("user:alice", true), ("user:bob", false)] {
+        let Json(catalog) = ontology::get(
+            State(runtime.clone()),
+            Extension(Caller("hub-web".into())),
+            tx::Actor {
+                id: reader.into(),
+                kind: "human".into(),
+                meta: None,
+            },
+        )
+        .await
+        .unwrap();
+        for (key, label, property, description) in [
+            (
+                "node_kinds",
+                "alpha_plan",
+                "status",
+                "Current stage of the plan.",
+            ),
+            (
+                "edge_types",
+                "alpha_plans",
+                "rank",
+                "Priority in this project.",
+            ),
+        ] {
+            let actual = catalog[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|kind| kind["label"] == label)
+                .and_then(|kind| kind["properties"][property]["description"].as_str());
+            assert_eq!(actual, visible.then_some(description));
+        }
+    }
     let mut schema_only = editor(&runtime, "user:alice", "human").await;
     let create_record = "insert into graph.node (kind,key,properties)
         select p.kind,$1,$2 from graph.node_write_policy p
@@ -326,6 +362,21 @@ async fn ontology_edits_require_independent_grants_and_isolate_circle_fields() {
     );
     writer.commit().await.unwrap();
     for (scope, definitions, code) in [
+        (
+            Some("alpha"),
+            json!({"properties":[{"nodeKind":"alpha_plan","key":"bad_description","type":"string","description":123}]}),
+            "22023",
+        ),
+        (
+            Some("alpha"),
+            json!({"properties":[{"edgeType":"alpha_plans","from":"alpha_plan","to":"project","key":"long_description","type":"string","description":"a".repeat(1001)}]}),
+            "22023",
+        ),
+        (
+            Some("alpha"),
+            json!({"properties":[{"nodeKind":"alpha_plan","key":"status","type":"string","required":true,"description":"A conflicting description."}]}),
+            "GRCFL",
+        ),
         (None, json!({}), "GRDEN"),
         (Some("home"), json!({}), "GRDEN"),
         (Some("child"), json!({}), "GRDEN"),

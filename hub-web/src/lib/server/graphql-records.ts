@@ -7,7 +7,7 @@ import { GraphJson, type GraphqlContext } from '#lib/server/graphql-schema';
 import type { DirectoryIdentity } from '#lib/server/identity/index';
 import { decodeEdgeId, decodeNodeId, encodeEdgeId, GraphId } from '#lib/server/node-id';
 
-export type WritableProperty = { key: string; field: string; type: GraphQLInputType };
+export type WritableProperty = { key: string; field: string; type: GraphQLInputType; description?: string };
 export type WritableKind = {
   label: string;
   graphqlType: string;
@@ -21,7 +21,7 @@ function typedInputs(name: string, kinds: WritableKind[], keyFor: (kind: Writabl
   const definitions = new Map(entries);
   const fields = Object.fromEntries(entries.map(([key, kind]) => [key, { type: new GraphQLInputObjectType({
     name: `Graph_${kind.graphqlType}_Properties`,
-    fields: Object.fromEntries(kind.writeFields.map(field => [field.field, { type: field.type }]))
+    fields: Object.fromEntries(kind.writeFields.map(field => [field.field, { type: field.type, description: field.description }]))
   }) }]));
   const typedProperties: GraphQLInputFieldConfigMap = entries.length === 0 ? {} : {
     typedProperties: { type: new GraphQLInputObjectType({ name, fields, isOneOf: true }) }

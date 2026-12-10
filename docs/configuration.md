@@ -81,7 +81,9 @@ The installation owner registers node labels in `graph.node_kind` and directed e
 the installation account. Declare properties in `graph.property_definition` for a node label or an edge shape. For
 example, `{"type":"integer","required":true}` declares a required integer property. The catalog supports `string`,
 `integer`, `number`, `boolean`, `datetime`, `array`, `object`, and `json`. Hub builds each GraphQL schema from this
-catalog. PostgreSQL enforces declared types and rejects missing or null required properties. Add a required property
+catalog. A property declaration can include an optional `description` string. Use `__schema` or `__type` to discover
+field types, accepted inputs, direction of relations, and their descriptions. PostgreSQL enforces declared types and
+rejects missing or null required properties. Add a required property
 to a populated type in the same transaction as its backfill.
 
 To enable generic writes for a custom node label, the installation owner adds its `(account, kind)` to

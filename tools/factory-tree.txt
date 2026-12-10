@@ -169,6 +169,8 @@ hub-web/src/lib/server/graphql-meeting-domain.ts
 hub-web/src/lib/server/graphql-planning-domain.test.ts
 hub-web/src/lib/server/graphql-planning-domain.ts
 hub-web/src/lib/server/graphql-records.ts
+hub-web/src/lib/server/graphql-rust-transport.test.ts
+hub-web/src/lib/server/graphql-rust-transport.ts
 hub-web/src/lib/server/graphql-schema.test.ts
 hub-web/src/lib/server/graphql-schema.ts
 hub-web/src/lib/server/graphql-transport.test.ts
@@ -270,6 +272,7 @@ services/hub/baseline/1026_project_flow.sql
 services/hub/baseline/1027_occurrence_write_grants.sql
 services/hub/baseline/1028_parent_record_writes.sql
 services/hub/baseline/1029_directory_person_identity.sql
+services/hub/baseline/1030_ontology_property_descriptions.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/pg-schema.sql
@@ -308,6 +311,11 @@ services/hub/src/graph.rs
 services/hub/src/graph_events.rs
 services/hub/src/graph_records.rs
 services/hub/src/graph_view.rs
+services/hub/src/graphql.rs
+services/hub/src/graphql/identity.rs
+services/hub/src/graphql/types.rs
+services/hub/src/graphql/writes.rs
+services/hub/src/graphql/writes/tests.rs
 services/hub/src/handoffs.rs
 services/hub/src/logins.rs
 services/hub/src/mailbox.rs

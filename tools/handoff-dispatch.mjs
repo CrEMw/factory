@@ -6,7 +6,7 @@ const READ_HANDOFF = `query DispatchHandoff($id: ID!) {
     total
     items {
       from
-      ... on HandoffDestinationHandoffToWorkSessionEdge { target { sourceRef } }
+      ... on HandoffDestinationHandoffToWorkSessionEdge { target { ... on WorkSession { sourceRef } } }
     }
   }
 }`;

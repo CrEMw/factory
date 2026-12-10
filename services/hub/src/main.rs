@@ -14,6 +14,7 @@ mod graph;
 mod graph_events;
 mod graph_records;
 mod graph_view;
+mod graphql;
 mod handoffs;
 mod logins;
 mod mailbox;
@@ -183,46 +184,79 @@ impl<E: Into<anyhow::Error>> From<E> for AppError {
     }
 }
 
-impl IntoResponse for AppError {
-    fn into_response(self) -> Response {
+enum PublicError {
+    Text(&'static str),
+    Json(serde_json::Value),
+}
+
+impl AppError {
+    fn public(self) -> (StatusCode, PublicError) {
         match self {
-            Self::Client(status, msg) => (status, msg).into_response(),
-            Self::Json(status, body) => (status, Json(body)).into_response(),
+            Self::Client(status, msg) => (status, PublicError::Text(msg)),
+            Self::Json(status, body) => (status, PublicError::Json(body)),
             Self::Internal(err) => {
                 if let Some(sqlx::Error::Database(cause)) = err.downcast_ref::<sqlx::Error>() {
                     match cause.code().as_deref() {
                         Some("P0R01") => {
-                            let missing: Vec<String> = cause.try_downcast_ref::<PgDatabaseError>()
+                            let missing: Vec<String> = cause
+                                .try_downcast_ref::<PgDatabaseError>()
                                 .and_then(PgDatabaseError::detail)
                                 .and_then(|detail| serde_json::from_str(detail).ok())
                                 .unwrap_or_default();
-                            return (StatusCode::CONFLICT, Json(serde_json::json!({
-                                "error":"ticket_not_ready", "message":cause.message(), "missing":missing
-                            }))).into_response();
+                            return (
+                                StatusCode::CONFLICT,
+                                PublicError::Json(serde_json::json!({
+                                    "error":"ticket_not_ready", "message":cause.message(), "missing":missing
+                                })),
+                            );
                         }
                         Some("PLADM") => {
-                            let tickets: Vec<serde_json::Value> = cause.try_downcast_ref::<PgDatabaseError>()
+                            let tickets: Vec<serde_json::Value> = cause
+                                .try_downcast_ref::<PgDatabaseError>()
                                 .and_then(PgDatabaseError::detail)
                                 .and_then(|detail| serde_json::from_str(detail).ok())
                                 .unwrap_or_default();
-                            return (StatusCode::CONFLICT, Json(serde_json::json!({
-                                "error":"scope_not_ready", "tickets":tickets
-                            }))).into_response();
+                            return (
+                                StatusCode::CONFLICT,
+                                PublicError::Json(serde_json::json!({
+                                    "error":"scope_not_ready", "tickets":tickets
+                                })),
+                            );
                         }
-                        Some("GPRVL") => return (
-                            StatusCode::UNPROCESSABLE_ENTITY,
-                            Json(serde_json::json!({"error":"ontology_validation", "message":cause.message()})),
-                        ).into_response(),
-                        Some("GRCIR") | Some("GRDEN") => return (
-                            StatusCode::FORBIDDEN, "graph write not authorized",
-                        ).into_response(),
+                        Some("GPRVL") => {
+                            return (
+                                StatusCode::UNPROCESSABLE_ENTITY,
+                                PublicError::Json(
+                                    serde_json::json!({"error":"ontology_validation", "message":cause.message()}),
+                                ),
+                            );
+                        }
+                        Some("GRCIR") | Some("GRDEN") => {
+                            return (
+                                StatusCode::FORBIDDEN,
+                                PublicError::Text("graph write not authorized"),
+                            );
+                        }
                         _ => (),
                     }
                 }
                 // {:#} on anyhow prints the whole chain of causes on one line.
                 tracing::error!(error = format!("{err:#}"), "request failed");
-                (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    PublicError::Text("internal error"),
+                )
             }
+        }
+    }
+}
+
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        let (status, body) = self.public();
+        match body {
+            PublicError::Text(text) => (status, text).into_response(),
+            PublicError::Json(body) => (status, Json(body)).into_response(),
         }
     }
 }
@@ -723,6 +757,10 @@ fn build_app(db: PgPool, callers: callers::Callers, monitor: bool) -> Router {
                 post(ontology::apply).layer(DefaultBodyLimit::max(ontology::EDIT_BODY_LIMIT)),
             ),
         )
+        .route(
+            graphql::PATH,
+            post(graphql::execute).layer(DefaultBodyLimit::max(graphql::BODY_LIMIT)),
+        )
         .route(graph_events::PATH, get(graph_events::get))
         .route(property_graph::PATH, get(property_graph::get))
         .route(graph_records::NODES_PATH, post(graph_records::create_node))
@@ -950,6 +988,33 @@ mod tests {
             ),
             false,
         )
+    }
+
+    #[tokio::test]
+    async fn internal_graphql_requires_the_verified_web_caller_and_a_user() {
+        let request = |caller: &str, secret: &str| {
+            Request::post("/api/graphql")
+                .header("x-hub-caller", caller)
+                .header("authorization", format!("Bearer {secret}"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"query":"{ __typename }"}"#))
+                .unwrap()
+        };
+        let response = test_app()
+            .oneshot(request("hub-web", WEB_SECRET))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let response = guarded_app()
+            .oneshot(request("docs-demo", DOCS_SECRET))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response = guarded_app()
+            .oneshot(request("hub-web", WEB_SECRET))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
