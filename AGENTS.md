@@ -22,15 +22,20 @@ worker, scheduled job, and integration. Create spans for operations and propagat
 and asynchronous boundaries. Emit metrics and structured logs, and include trace and span IDs in logs
 when available.
 
+## Testing
+
+Run every test suite through the AppHost on [Aspire 17](https://aspire.dev/whats-new/aspire-17/) or later.
+Declare test runners and their dependencies in the AppHost. Use the same AppHost entry point locally and in CI.
+
 ## Before a pull request
 
-- Run `tools/check.sh` from the repository root. Without arguments it runs the parts the branch touches (diff against
-  `origin/main`, plus uncommitted and new files); `tools/check.sh --all` runs everything; `tools/check.sh <part>...`
-  runs the named parts with full output.
+- Run the current PR gate from the repository root with `tools/check.sh`. By default it checks the branch diff against
+  `origin/main` and includes uncommitted and new files. Use `tools/check.sh --all` to run every check. Use
+  `tools/check.sh <part>...` to run named checks with full output.
 - Parts: `rust`, `rust-lint`, `web`, `node-tests`, `chart`, `pg-schema`, `cyrillic` (the gate parts), and `apphost`,
   `helm-lint`, `graph-pg` (local only; `graph-pg` and the catalog comparison in `pg-schema` need Docker). The list
   and what each part does are in the header of `tools/check.sh`.
-- A new check goes into `tools/check.sh` as a part, not straight into a CI workflow.
+- Add new static repository checks to `tools/check.sh` as parts.
 - Do not open a PR with a failing part. If a part cannot run on your machine, say so in the PR.
 
 ## Database migrations
