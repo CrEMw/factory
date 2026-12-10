@@ -9,7 +9,7 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 ### Added
 
 - Create and update projects through `createNode`, `updateNode` and `writeGraph` with the circle write checks of other
-  writable types. The project key is its slug, required on creation and immutable; tickets, the document registry,
+  writable types. Only a writer of the home circle creates a project; its circle labels may narrow who reads it. The project key is its slug, required on creation and immutable; tickets, the document registry,
   plans and flows keep referring to it.
 - Connect a repository to one or more projects with `connectNodes` (`in_project`) and close a membership with
   `disconnectEdge`. A closed membership stays in the edge history.

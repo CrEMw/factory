@@ -219,23 +219,25 @@ async fn projects_and_repository_membership_are_graph_writes() {
     )
     .await;
     assert_eq!(squat.0, StatusCode::FORBIDDEN, "{squat:?}");
+    // A writer of a child circle cannot claim an installation-wide slug: projects belong to the home circle.
+    let scoped_claim = request(&hub, "bob", "POST", NODES, project_in("beta-claim", "beta")).await;
+    assert_eq!(scoped_claim, squat, "{scoped_claim:?}");
     let squatted: bool = sqlx::query_scalar(
-        "select exists (select from graph.node where kind = 'project' and key = 'beta-squat')",
+        "select exists (select from graph.node where kind = 'project' and key in ('beta-squat', 'beta-claim'))",
     )
     .fetch_one(&owner)
     .await
     .unwrap();
     assert!(!squatted);
-    // A slug taken in a circle the caller cannot see answers exactly like an unauthorized write.
-    let hidden = request(
-        &hub,
-        "bob",
-        "POST",
-        NODES,
-        project_in("hidden-slug", "beta"),
+    // A slug taken by a project the caller cannot see answers exactly like an unauthorized write.
+    sqlx::raw_sql(
+        "select set_config('hub.actor', 'fixture', false), set_config('hub.actor_kind', 'seed', false);
+         insert into graph.node (kind, key, circle_labels, writer_circle) values
+           ('project', 'hidden-slug', array['beta'], 'home'), ('project', 'beta-owned', array['beta'], 'beta');",
     )
-    .await;
-    assert_eq!(hidden.0, StatusCode::CREATED, "{hidden:?}");
+    .execute(&owner)
+    .await
+    .unwrap();
     let probe = request(
         &hub,
         "alice",
@@ -333,6 +335,18 @@ async fn projects_and_repository_membership_are_graph_writes() {
     assert_eq!(
         live_memberships(&owner, "https://github.com/acme/widgets-api").await,
         1
+    );
+    // The seed resolves a project by its slug and the home writer circle, not by the slug alone.
+    let circle_owned =
+        json!({"project": "beta-owned", "repositories": [{"name": "acme/beta-tools"}]}).to_string();
+    assert!(
+        delivery_graph::seed(&owner, Some(&circle_owned))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        live_memberships(&owner, "https://github.com/acme/beta-tools").await,
+        0
     );
     let unassigned = json!({"repositories": [{"name": "acme/gadgets"}]}).to_string();
     delivery_graph::seed(&owner, Some(&unassigned))

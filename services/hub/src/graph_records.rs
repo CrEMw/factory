@@ -283,6 +283,8 @@ async fn write_node(
         return Err(bad("invalid stable graph key"));
     }
     // Tickets, documents, plans and flows refer to a project by its key: it is the slug itself, not a scoped record key.
+    // A slug is installation-wide, so only a writer of the home circle creates a project (writer circle = home);
+    // its circle labels may still narrow who reads it.
     if input.label == PROJECT
         && (input.parent.is_some() || !input.key.as_deref().is_some_and(crate::valid_project))
     {
@@ -312,7 +314,8 @@ async fn write_node(
          where k.account = public.instance_account() and k.kind = $1 \
            and graph.visible(k.circle_labels) and graph.writable(coalesce($2,k.circle_labels), coalesce($3,k.writer_circle)) \
            and case when $5 is not null then graph.node_parent_writable_kind(k.account,k.kind) \
-                else exists (select from graph.node_write_policy p where (p.account,p.kind) = (k.account,k.kind)) end",
+                else exists (select from graph.node_write_policy p where (p.account,p.kind) = (k.account,k.kind)) end \
+           and (k.kind <> 'project' or graph.scope_writer(coalesce($3,k.writer_circle)) = graph.scope_writer(null))",
     )
     .bind(&input.label)
     .bind(input.circle_labels)

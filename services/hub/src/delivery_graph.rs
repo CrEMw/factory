@@ -2,6 +2,7 @@
 //! The seed adds confirmed graph relationships. Removing a seed entry does not remove a recorded relationship.
 //! Repository membership in a project is a graph edge owned by the graph: the optional `project` only places a
 //! repository that never had an `in_project` edge, so a membership closed or moved through the graph stays as it is.
+//! The project is resolved by its slug together with the circle that owns installation projects (the home circle).
 
 use anyhow::{Context, ensure};
 use axum::{
@@ -216,7 +217,8 @@ async fn apply(db: &PgPool, seed: Seed) -> anyhow::Result<bool> {
         Some(key) => {
             let id = sqlx::query_scalar(
                 "select id from graph.node where account = public.instance_account() \
-                and kind = 'project' and key = $1 and retired_at is null",
+                and kind = 'project' and key = $1 and retired_at is null \
+                and graph.scope_writer(writer_circle) is not distinct from graph.scope_writer(null)",
             )
             .bind(key)
             .fetch_optional(&mut *t)

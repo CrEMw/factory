@@ -113,8 +113,10 @@ Both publish a ticket invalidation after commit.
 
 #### Projects and repository membership
 
-A project is a graph node with label `project`. A writer with a circle write grant creates it with `createNode` or
-`writeGraph` and changes its name and declared properties with `updateNode`. The `key` is the project slug
+A project is a graph node with label `project`. Its slug is installation-wide, so only a writer of the home circle
+creates it with `createNode` or `writeGraph`: the writer circle of a project is the home circle, and `circleLabels`
+may narrow who reads it. A writer of a child circle cannot claim a slug. A writer with a grant in the project's writer
+circle changes its name and declared properties with `updateNode`. The `key` is the project slug
 (lowercase letters, digits and hyphens, up to 40 characters). It is required on creation and cannot change: tickets,
 the document registry, plans and flows refer to the project by it. Project slugs are unique in the installation. Circle
 labels and a writer circle outside the caller's write grants are refused like any other write. Creating a slug taken
@@ -125,6 +127,7 @@ like an unauthorized write.
 mutation CreateProject {
   createNode(input: { label: "project", name: "Widgets", key: "widgets",
     typedProperties: { project: { code: "WID" } }, circleLabels: ["example"], writerCircle: "example" }) { id }
+  # "example" is the home circle here.
 }
 ```
 
@@ -552,7 +555,8 @@ Grant the Jira service account read access to those projects and an OAuth 2.0 cr
 Each complete pass imports open pull requests, recent merges and their verified Jira and Replit references. The import
 is additive and safe to repeat. Previously recorded relationships remain available as delivery history.
 Repository membership belongs to the graph: with `project` set, the import places only a repository that never had
-an `in_project` edge, and it never recreates a membership closed or moved through the graph.
+an `in_project` edge, and it never recreates a membership closed or moved through the graph. The import resolves the
+project by its slug together with the home writer circle; a slug owned by another circle is an unknown project.
 Set `deliverySync.suspend: true` before disabling the feature in an installation that retains untracked resources.
 
 ### Tracker sync
