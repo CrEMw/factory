@@ -3,6 +3,22 @@
 These rules apply to every change in this repository, by people and by agents. Layout and quick start:
 [README.md](README.md).
 
+## Application stack
+
+Use [Restate](https://restate.dev/) and [Svelte with TypeScript](https://svelte.dev/docs/svelte/typescript)
+as Factory's only application stack.
+
+- Write all application code in TypeScript, including Restate services and workflow handlers. Build user interfaces in Svelte.
+- Run all durable execution and workflow orchestration in Restate. This applies to every new or changed workflow,
+  event-driven integration, background job, and scheduled task. Use Restate for retries, timers, idempotency, and recovery.
+
+## Observability
+
+Use the [OpenTelemetry SDK](https://opentelemetry.io/docs/) throughout Factory, including every service,
+worker, scheduled job, and integration. Create spans for operations and propagate trace context across service
+and asynchronous boundaries. Emit metrics and structured logs, and include trace and span IDs in logs
+when available.
+
 ## Before a pull request
 
 - Run `tools/check.sh` from the repository root. Without arguments it runs the parts the branch touches (diff against
