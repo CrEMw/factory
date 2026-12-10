@@ -37,7 +37,7 @@ test('the migrated database enforces circle authorization', {
     SET ROLE app;`);
   for (const file of migrations) await db.exec('BEGIN;\n' + (await migrationSql(file)) + '\nCOMMIT;');
   await db.exec('RESET ROLE');
-  for (const name of ['mandatory_circle_authorization', 'circle_policy_mcp']) {
+  for (const name of ['mandatory_circle_authorization', 'circle_policy_mcp', 'node_anchored_circles', 'policy_virtual_team_registration']) {
     const fixture = new URL(`../services/hub/tests/${name}.sql`, import.meta.url);
     await db.exec(await readFile(fixture, 'utf8'));
   }

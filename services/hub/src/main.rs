@@ -44,6 +44,7 @@ mod tracker;
 mod tracker_oauth;
 mod transcripts;
 mod tx;
+mod virtual_teams;
 
 use std::net::SocketAddr;
 

@@ -280,6 +280,9 @@ services/hub/baseline/1031_circle_policy_control.sql
 services/hub/baseline/1032_jira_sprint_source_access.sql
 services/hub/baseline/1033_jira_sprint_graph_write.sql
 services/hub/baseline/1034_project_graph_writes.sql
+services/hub/baseline/1035_node_anchored_circles.sql
+services/hub/baseline/1036_circle_team_roster.sql
+services/hub/baseline/1037_policy_virtual_team_registration.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/pg-schema.sql
@@ -356,9 +359,12 @@ services/hub/src/transcripts/private.rs
 services/hub/src/transcripts/private_embedding_tests.rs
 services/hub/src/transcripts/teams.rs
 services/hub/src/tx.rs
+services/hub/src/virtual_teams.rs
 services/hub/tests/circle_policy_mcp.sql
 services/hub/tests/jira_sprint_source_access.sql
 services/hub/tests/mandatory_circle_authorization.sql
+services/hub/tests/node_anchored_circles.sql
+services/hub/tests/policy_virtual_team_registration.sql
 services/rust-toolchain.toml
 tools/Dockerfile
 tools/canonical-bodies.sh

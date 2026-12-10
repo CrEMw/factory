@@ -22,6 +22,8 @@ const hasReadiness = migrations.some((file) => file.endsWith('_ticket_readiness.
 const hasCapacity = migrations.some((file) => file.endsWith('_project_capacity.sql'));
 const hasFlow = migrations.some((file) => file.endsWith('_project_flow.sql'));
 const hasCirclePolicy = migrations.some((file) => file.endsWith('_circle_policy_control.sql'));
+const hasAnchoredCircles = migrations.some((file) => file.endsWith('_node_anchored_circles.sql'));
+const hasVirtualTeamRegistration = migrations.some((file) => file.endsWith('_policy_virtual_team_registration.sql'));
 const root = new URL('../', import.meta.url);
 const read = (path) => readFile(new URL(path, root), 'utf8');
 const code = (c) => (e) => e.code === c;
@@ -66,7 +68,7 @@ await test('every account column defaults to public.instance_account()', async (
   const expected = (hasMeetings ? 24 : 19) + Number(hasOntology) + Number(hasGraphEvents)
     + Number(hasOntologyValidation) + Number(hasMeetingMentions) + Number(hasMeetingKnowledge) + Number(hasReadiness)
     + Number(hasCapacity) + Number(hasFlow) + Number(hasOccurrenceGrants) + Number(hasDirectoryIdentity)
-    + Number(hasCirclePolicy);
+    + Number(hasCirclePolicy) + Number(hasAnchoredCircles) + Number(hasVirtualTeamRegistration);
   assert.equal(tables.length, expected, tables.map((x) => x.t).join(' '));
   for (const { t: name, d } of tables) assert.match(d ?? '', /^(public\.)?instance_account\(\)$/, name);
   assert.deepEqual(

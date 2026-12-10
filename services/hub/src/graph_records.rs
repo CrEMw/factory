@@ -18,6 +18,7 @@ use crate::{
     directory_identity::{self, DirectoryIdentity},
     graph, handoffs, logins, meeting_knowledge,
     tx::{self, Actor},
+    virtual_teams,
 };
 
 pub(crate) const NODES_PATH: &str = "/api/property-graph/nodes";
@@ -281,6 +282,26 @@ async fn write_node(
     }
     if input.key.as_deref().is_some_and(|key| !valid_key(key)) {
         return Err(bad("invalid stable graph key"));
+    }
+    if input.label == virtual_teams::KIND {
+        let Some(key) = input.key.as_deref() else {
+            return Err(bad("virtual team registration requires a stable key"));
+        };
+        let (Some([circle]), Some(writer)) = (
+            input.circle_labels.as_deref(),
+            input.writer_circle.as_deref(),
+        ) else {
+            return Err(bad("virtual team registration requires one circle"));
+        };
+        if circle != writer
+            || input.parent.is_some()
+            || input.evidence.is_some()
+            || input.expected_revision.is_some()
+            || !input.properties.is_empty()
+        {
+            return Err(bad("invalid virtual team registration"));
+        }
+        return virtual_teams::register(tx, key, &input.name, circle).await;
     }
     // Tickets, documents, plans and flows refer to a project by its key: it is the slug itself, not a scoped record key.
     // A slug is installation-wide, so only a writer of the home circle creates a project (writer circle = home);
