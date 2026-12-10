@@ -21,18 +21,19 @@ const hasHandoffs = migrations.some((file) => file.endsWith('_handoffs.sql'));
 const hasReadiness = migrations.some((file) => file.endsWith('_ticket_readiness.sql'));
 const hasCapacity = migrations.some((file) => file.endsWith('_project_capacity.sql'));
 const hasFlow = migrations.some((file) => file.endsWith('_project_flow.sql'));
+const hasCirclePolicy = migrations.some((file) => file.endsWith('_circle_policy_control.sql'));
 const root = new URL('../', import.meta.url);
 const read = (path) => readFile(new URL(path, root), 'utf8');
 const code = (c) => (e) => e.code === c;
 
 // Like Job hub-db-migrate: all migrations, then seeding the instance row with the account from env.
-async function fresh(t, account) {
+async function fresh(t, account, lastVersion) {
   const db = new PGlite();
   t.after(() => db.close());
   await db.exec(`CREATE ROLE app; CREATE ROLE hub; CREATE ROLE hub_web; GRANT ALL ON SCHEMA public TO app;
     DO $$ BEGIN EXECUTE format('GRANT CREATE ON DATABASE %I TO app', current_database()); END $$;
     SET ROLE app;`);
-  for (const file of await migrationFiles()) await db.exec('BEGIN;\n' + (await migrationSql(file)) + '\nCOMMIT;');
+  for (const file of await migrationFiles(lastVersion)) await db.exec('BEGIN;\n' + (await migrationSql(file)) + '\nCOMMIT;');
   const sql = (q, p = []) => db.query(q, p).then((r) => r.rows);
   const one = (q, p = []) => sql(q, p).then((r) => r[0]);
   const as = (actor, kind, fresh = '') =>
@@ -64,7 +65,8 @@ await test('every account column defaults to public.instance_account()', async (
   const tables = await accountTables(sql);
   const expected = (hasMeetings ? 24 : 19) + Number(hasOntology) + Number(hasGraphEvents)
     + Number(hasOntologyValidation) + Number(hasMeetingMentions) + Number(hasMeetingKnowledge) + Number(hasReadiness)
-    + Number(hasCapacity) + Number(hasFlow) + Number(hasOccurrenceGrants) + Number(hasDirectoryIdentity);
+    + Number(hasCapacity) + Number(hasFlow) + Number(hasOccurrenceGrants) + Number(hasDirectoryIdentity)
+    + Number(hasCirclePolicy);
   assert.equal(tables.length, expected, tables.map((x) => x.t).join(' '));
   for (const { t: name, d } of tables) assert.match(d ?? '', /^(public\.)?instance_account\(\)$/, name);
   assert.deepEqual(
@@ -87,8 +89,8 @@ await test('a ticket without project is refused', async (t) => {
   assert.deepEqual(await sql(`SELECT count(*)::int AS n FROM tickets WHERE code = 'np'`), [{ n: 0 }]);
 });
 
-await test('a fresh base with account demo writes demo rows in every table and plan.mark sees them', async (t) => {
-  const { db, sql, one, as } = await fresh(t);
+await test('the original project-mode workflows write all account rows for the configured instance', async (t) => {
+  const { db, sql, one, as } = await fresh(t, undefined, 1029);
   const tables = await accountTables(sql);
   // Rows of other accounts (a chain may have written its own before 0025) must not grow.
   const others = async () => {

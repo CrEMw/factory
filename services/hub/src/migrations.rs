@@ -4,13 +4,13 @@
 //! at startup it checks the `_sqlx_migrations` journal against its embedded migrations and does not start if the database is behind.
 //! After the migrations `hub migrate` seeds the public.instance row from env (config.rs, migration 0023).
 
-use std::collections::HashMap;
+use std::{collections::HashMap, net::IpAddr};
 
 use anyhow::Context;
 use sqlx::{
     PgPool,
     migrate::{Migration, Migrator},
-    postgres::PgPoolOptions,
+    postgres::{PgConnectOptions, PgPoolOptions},
 };
 
 use crate::config::Config;
@@ -89,19 +89,27 @@ pub fn chain() -> Migrator {
     m
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Apply,
+    Adopt,
+    LocalDemo,
+}
+
 /// `hub migrate`: apply the migrations, seed instance and exit. Address: HUBDB_MIGRATE_URI (the app owner in the cluster),
 /// else HUBDB_URI (one role for everything locally). The installation env is read before connecting: without HUB_ACCOUNT or
 /// HUB_TIMEZONE the Job fails without touching the schema.
 ///
 /// `hub migrate --adopt` (src/adopt.rs, only with HUB_MIGRATIONS=baseline): first record the baseline as applied on a database
 /// built by the chain, then the same as `hub migrate`. HUB_MIGRATIONS and HUB_ADOPT_CHECKSUMS are read before connecting as well.
-pub async fn run(adopt: bool) -> anyhow::Result<()> {
+/// `hub migrate --local-demo` also initializes the synthetic circle for the local AppHost.
+pub async fn run(action: Action) -> anyhow::Result<()> {
     let source = Source::from_env()?;
     anyhow::ensure!(
-        !adopt || source == Source::Baseline,
+        action != Action::Adopt || source == Source::Baseline,
         "`hub migrate --adopt` needs HUB_MIGRATIONS=baseline (docs/migrations.md)"
     );
-    let journal = if adopt {
+    let journal = if action == Action::Adopt {
         Some(crate::adopt::checksums_from_env()?)
     } else {
         None
@@ -113,11 +121,27 @@ pub async fn run(adopt: bool) -> anyhow::Result<()> {
             std::env::var("HUBDB_URI").context("neither HUBDB_MIGRATE_URI nor HUBDB_URI is set")?
         }
     };
-    let db = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&uri)
-        .await
-        .context("connect to hub database as the migration owner")?;
+    let pool = PgPoolOptions::new().max_connections(1);
+    let db = if action == Action::LocalDemo {
+        anyhow::ensure!(
+            source == Source::Baseline,
+            "local demo requires the baseline"
+        );
+        let options: PgConnectOptions = uri.parse().context("parse local demo database address")?;
+        let deployed = std::env::var_os("HUBDB_MIGRATE_URI").is_some()
+            || std::env::var_os("KUBERNETES_SERVICE_HOST").is_some();
+        validate_local_demo_target(&options, &config.account, deployed)?;
+        let db = pool
+            .connect_with(options)
+            .await
+            .context("connect to the local demo database")?;
+        check_local_demo_database(&db).await?;
+        db
+    } else {
+        pool.connect(&uri)
+            .await
+            .context("connect to hub database as the migration owner")?
+    };
     match journal {
         Some(journal) => {
             let mut conn = db
@@ -132,9 +156,97 @@ pub async fn run(adopt: bool) -> anyhow::Result<()> {
     let m = source.migrator();
     m.run(&db).await.context("run migrations")?;
     seed_instance(&db, &config).await?;
+    if action == Action::LocalDemo {
+        seed_local_demo(&db).await?;
+    }
     let latest = latest(&m);
     db.close().await;
     tracing::info!(latest, "hub migrations applied");
+    Ok(())
+}
+
+fn validate_local_demo_target(
+    options: &PgConnectOptions,
+    account: &str,
+    deployed: bool,
+) -> anyhow::Result<()> {
+    let host = options.get_host().trim_matches(['[', ']']);
+    let loopback = host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    anyhow::ensure!(
+        !deployed
+            && account == "demo"
+            && loopback
+            && options.get_socket().is_none()
+            && options.get_database() == Some("hubdb")
+            && options.get_username() == "postgres",
+        "local demo requires the isolated AppHost hubdb on loopback as postgres with HUB_ACCOUNT=demo"
+    );
+    Ok(())
+}
+
+async fn check_local_demo_database(db: &PgPool) -> anyhow::Result<()> {
+    let (owner, seeded): (bool, bool) = sqlx::query_as(
+        "select current_database() = 'hubdb' and current_user = 'postgres' and session_user = 'postgres', \
+         to_regclass('public.instance') is not null",
+    )
+    .fetch_one(db)
+    .await
+    .context("verify local demo database and owner")?;
+    anyhow::ensure!(owner, "expected the local demo database and postgres owner");
+    if seeded {
+        let account: Option<String> = sqlx::query_scalar("select account from public.instance")
+            .fetch_optional(db)
+            .await
+            .context("read the existing local demo account")?;
+        anyhow::ensure!(
+            account.is_none_or(|account| account == "demo"),
+            "the database already belongs to a different Hub installation"
+        );
+    }
+    Ok(())
+}
+
+async fn seed_local_demo(db: &PgPool) -> anyhow::Result<()> {
+    let mut tx = db.begin().await.context("begin local demo setup")?;
+    sqlx::query("insert into graph.circle (id, home) values ('demo', true) on conflict do nothing")
+        .execute(&mut *tx)
+        .await
+        .context("create local demo home circle")?;
+    let ready: bool = sqlx::query_scalar(
+        "select graph.scope_ready() and exists (select from graph.circle where id = 'demo' and home)",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .context("verify the local demo home circle")?;
+    anyhow::ensure!(
+        ready,
+        "the local demo database has a different or incomplete circle policy"
+    );
+
+    // The local AppHost configures a synthetic Better Auth user. Runtime graph access uses its stable user ID.
+    sqlx::query(
+        r#"insert into auth."user" (id, name, email, "emailVerified", "updatedAt")
+           values ('factory-local-dev', 'dev', 'dev@local', true, now()) on conflict (email) do nothing"#,
+    )
+    .execute(&mut *tx)
+    .await
+    .context("create the synthetic AppHost user")?;
+    let principal: String = sqlx::query_scalar(
+        r#"select 'user:' || id from auth."user" where email = 'dev@local' and name = 'dev'
+           and "emailVerified" and id ~ '^[A-Za-z0-9_-]{1,128}$'"#,
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .context("resolve the synthetic AppHost user")?;
+    sqlx::query(
+        "insert into graph.circle_member (circle,principal,can_write,agent_read) \
+         values ('demo',$1,true,true) on conflict do nothing",
+    )
+    .bind(principal)
+    .execute(&mut *tx)
+    .await
+    .context("assign the synthetic user to the demo circle")?;
+    tx.commit().await.context("commit local demo setup")?;
     Ok(())
 }
 
@@ -229,7 +341,36 @@ pub async fn verify(db: &PgPool, m: &Migrator) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod source_tests {
-    use super::Source;
+    use super::{Source, validate_local_demo_target};
+
+    #[test]
+    fn local_demo_requires_the_loopback_fixture_owner_and_database() {
+        for uri in [
+            "postgres://postgres@localhost:55443/hubdb",
+            "postgres://postgres@127.0.0.1:55443/hubdb",
+            "postgres://postgres@[::1]:55443/hubdb",
+        ] {
+            let options = uri.parse().unwrap();
+            assert!(
+                validate_local_demo_target(&options, "demo", false).is_ok(),
+                "{uri}"
+            );
+            assert!(validate_local_demo_target(&options, "demo", true).is_err());
+            assert!(validate_local_demo_target(&options, "staging", false).is_err());
+        }
+        for uri in [
+            "postgres://postgres@db.example.com:55443/hubdb",
+            "postgres://postgres@localhost:55443/staging",
+            "postgres://app@localhost:55443/hubdb",
+            "postgres://postgres@localhost:55443/hubdb?host=/tmp",
+        ] {
+            let options = uri.parse().unwrap();
+            assert!(
+                validate_local_demo_target(&options, "demo", false).is_err(),
+                "{uri}"
+            );
+        }
+    }
 
     #[test]
     fn hub_migrations_selects_the_source_and_refuses_anything_else() {
@@ -257,7 +398,7 @@ mod source_tests {
                 .iter()
                 .map(|x| x.version)
                 .collect::<Vec<_>>(),
-            (1000..=1029).collect::<Vec<_>>()
+            (1000..=1031).collect::<Vec<_>>()
         );
     }
 }

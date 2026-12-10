@@ -8,7 +8,9 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tower::ServiceExt;
 
-use crate::{app, callers, directory_identity::DirectoryIdentity, ticket_seed, tx};
+use crate::{
+    callers, directory_identity::DirectoryIdentity, pg_tests::legacy_app, ticket_seed, tx,
+};
 
 const SERIES: &str = "knowledge-route-fixture";
 const OCCURRENCE: &str = "/api/meetings/knowledge-route-fixture/occurrence";
@@ -166,7 +168,7 @@ async fn meeting_knowledge_retries_preserve_source_and_access() {
     .await
     .unwrap();
     let callers = callers::CallerSet::new([("hub-meetings", WORKER), ("hub-web", WEB)]).unwrap();
-    let app = app(db.clone(), callers::Callers::from_set(callers));
+    let app = legacy_app(db.clone(), callers::Callers::from_set(callers));
     let series_path = format!("/api/meeting-series/{SERIES}");
     let mut registry = json!({
         "title":"Synthetic meeting knowledge series", "readers":[IMPORTER, READER], "importers":[],

@@ -80,9 +80,13 @@ await test('a bad row rolls the whole call back', async (t) => {
   await assert.rejects(importRepos(sql, [{ repo: 'acme/widgets', project: 'widgets' }]), code('22023'));
 });
 
-await test('the hub role may call the import', async (t) => {
+await test('the hub role follows the migration policy for repository imports', async (t) => {
   const { sql } = await fresh(t);
   await sql('RESET ROLE');
   await sql('SET ROLE hub');
-  assert.deepEqual(await importRepos(sql, BASE), { created: 0, updated: 0, unchanged: 2 });
+  if ((await migrationFiles()).some((file) => file.endsWith('_mandatory_circle_authorization.sql'))) {
+    await assert.rejects(importRepos(sql, BASE), code('42501'));
+  } else {
+    assert.deepEqual(await importRepos(sql, BASE), { created: 0, updated: 0, unchanged: 2 });
+  }
 });

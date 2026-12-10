@@ -192,7 +192,7 @@ if (publish) {
   // waits until hub-migrate completes successfully.
   const migrate = await builder.addRustApp('hub-migrate', '../services');
   await migrate.withCargoPackage('hub');
-  await migrate.withArgs(['migrate']);
+  await migrate.withArgs(['migrate', '--local-demo']);
   await migrate.withOtlpExporter({ protocol: OtlpProtocol.HttpProtobuf });
   await migrate.withCertificateTrustScope(CertificateTrustScope.System);
   await migrate.withReference(hubdb);

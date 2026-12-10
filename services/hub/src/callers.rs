@@ -307,6 +307,9 @@ pub fn route_allowed(caller: &str, method: &Method, path: &str) -> bool {
     if path == crate::ontology::PATH {
         return caller == "hub-web" && matches!(*method, Method::GET | Method::POST);
     }
+    if path == crate::ontology::CIRCLE_POLICY_PATH {
+        return caller == "hub-web" && method == Method::POST;
+    }
     if matches!(
         path,
         crate::property_graph::PATH | crate::graph_events::PATH
@@ -349,6 +352,7 @@ pub async fn require(State(callers): State<Callers>, mut req: Request, next: Nex
     if !callers.enforced()
         && (crate::meetings::is_route(req.uri().path())
             || (req.uri().path() == crate::ontology::PATH && req.method() == Method::POST)
+            || req.uri().path() == crate::ontology::CIRCLE_POLICY_PATH
             || req.uri().path() == crate::meeting_grants::PATH
             || req.uri().path().starts_with("/api/property-graph/")
             || matches!(

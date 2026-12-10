@@ -9,32 +9,80 @@ use std::time::Duration;
 use axum::{
     Router,
     body::Body,
+    extract::{Request as AxumRequest, State},
     http::{Request, StatusCode},
+    middleware::{self, Next},
+    response::Response,
 };
 use serde_json::{Value, json};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{
+    PgPool, Postgres, Transaction,
+    migrate::Migrator,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
 use tower::ServiceExt;
 
 use crate::{
-    app, callers,
+    AppError, callers,
     config::{Config, local_date, local_time},
     graph_view, migrations, people, plan, query, tx,
 };
 
 const IGNORE: &str = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh";
+const HISTORICAL_APPLICATION: &str = "factory-historical-domain-tests";
 
-/// Migrations as the owner (the container superuser, app in the cluster), queries and seeds as role hub:
-/// every route test also checks that role hub has enough privileges from 0021_db_roles.sql.
-pub(crate) async fn db() -> PgPool {
-    let owner = owner().await;
-    // Tests call migrations and seeds in parallel: migrations have their own advisory lock, seeds have theirs. The migrator of
-    // HUB_MIGRATIONS: the chain, or with `baseline` the baseline (tools/test-graph-pg.sh runs the tests both ways).
-    migrations::migrator().unwrap().run(&owner).await.unwrap();
-    // Like the hub-db-migrate Job: after the migrations, the instance row (a repeat by parallel tests changes nothing).
-    migrations::seed_instance(&owner, &install()).await.unwrap();
-    owner.close().await;
-    let uri = std::env::var("HUB_TEST_DB_URI").expect(IGNORE);
-    let db = PgPoolOptions::new()
+/// Replay the domain APIs on their last schema before mandatory circle authorization.
+pub(crate) fn historical_migrator(mut migrator: Migrator) -> Migrator {
+    migrator
+        .migrations
+        .to_mut()
+        .retain(|migration| migration.version < 1030);
+    migrator.set_ignore_missing(false);
+    migrator
+}
+
+pub(crate) async fn replaying_history(
+    tx: &mut Transaction<'_, Postgres>,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "select current_setting('application_name') = $1 and not exists (
+            select from public._sqlx_migrations where version >= 1030 and success)",
+    )
+    .bind(HISTORICAL_APPLICATION)
+    .fetch_one(&mut **tx)
+    .await
+}
+
+pub(crate) fn legacy_app(db: PgPool, callers: callers::Callers) -> Router {
+    let legacy = crate::legacy_api().route_layer(middleware::from_fn_with_state(
+        db.clone(),
+        historical_legacy_routes,
+    ));
+    crate::build_app(db, callers, legacy)
+}
+
+async fn historical_legacy_routes(
+    State(db): State<PgPool>,
+    request: AxumRequest,
+    next: Next,
+) -> Result<Response, AppError> {
+    let mut tx = db.begin().await?;
+    let historical = replaying_history(&mut tx).await?;
+    let scoped: bool = sqlx::query_scalar("select graph.scoped()")
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    if !historical || scoped {
+        return Err(AppError::Client(
+            StatusCode::FORBIDDEN,
+            "use the scoped graph API",
+        ));
+    }
+    Ok(next.run(request).await)
+}
+
+async fn runtime_pool(options: PgConnectOptions) -> PgPool {
+    PgPoolOptions::new()
         .max_connections(6)
         .after_connect(|conn, _| {
             Box::pin(async move {
@@ -42,9 +90,34 @@ pub(crate) async fn db() -> PgPool {
                 Ok(())
             })
         })
-        .connect(&uri)
+        .connect_with(options)
+        .await
+        .unwrap()
+}
+
+pub(crate) async fn historical_runtime(uri: &str) -> PgPool {
+    let options = uri
+        .parse::<PgConnectOptions>()
+        .unwrap()
+        .application_name(HISTORICAL_APPLICATION);
+    runtime_pool(options).await
+}
+
+/// Migrations as the owner (the container superuser, app in the cluster), queries and seeds as role hub:
+/// every route test also checks that role hub has enough privileges from 0021_db_roles.sql.
+pub(crate) async fn db() -> PgPool {
+    let owner = owner().await;
+    // Tests call migrations and seeds in parallel: migrations have their own advisory lock, seeds have theirs. The migrator of
+    // HUB_MIGRATIONS: the chain, or with `baseline` the baseline (tools/test-graph-pg.sh runs the tests both ways).
+    historical_migrator(migrations::migrator().unwrap())
+        .run(&owner)
         .await
         .unwrap();
+    // Like the hub-db-migrate Job: after the migrations, the instance row (a repeat by parallel tests changes nothing).
+    migrations::seed_instance(&owner, &install()).await.unwrap();
+    owner.close().await;
+    let uri = std::env::var("HUB_TEST_DB_URI").expect(IGNORE);
+    let db = historical_runtime(&uri).await;
     // Like the service start: the repository registry, then people and components. The test registry (REPOSITORIES) and
     // the example seed: the same registry for both builds (rows an install's chain may carry are not used).
     crate::documents::seed(&db, Some(REPOSITORIES))
@@ -95,6 +168,24 @@ async fn owner() -> PgPool {
         .connect(&uri)
         .await
         .unwrap()
+}
+
+async fn latest_database(prefix: &str) -> (PgPool, PgPool, String) {
+    let uri = std::env::var("HUB_TEST_DB_URI").expect(IGNORE);
+    let admin = owner().await;
+    let name = format!("hub_{prefix}_{}", std::process::id());
+    sqlx::query(&format!("create database {name}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let (base, _) = uri.rsplit_once('/').unwrap();
+    let schema_owner = PgPool::connect(&format!("{base}/{name}")).await.unwrap();
+    migrations::migrator()
+        .unwrap()
+        .run(&schema_owner)
+        .await
+        .unwrap();
+    (admin, schema_owner, name)
 }
 
 async fn call(
@@ -186,7 +277,7 @@ async fn new_component(app: &Router, slug: &str) {
 #[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
 async fn fields_full_set_noop_errors_rollback_and_retired() {
     let db = db().await;
-    let app = app(db.clone(), callers::Callers::default());
+    let app = legacy_app(db.clone(), callers::Callers::default());
     new_person(&app, "pgf-alice").await;
     new_person(&app, "pgf-bob").await;
     for c in ["pgf-a", "pgf-b", "pgf-old"] {
@@ -442,7 +533,7 @@ async fn race(
 #[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
 async fn parallel_field_writes_queue_on_the_ticket_row() {
     let db = db().await;
-    let app = app(db.clone(), callers::Callers::default());
+    let app = legacy_app(db.clone(), callers::Callers::default());
     for h in ["pgr-alice", "pgr-bob", "pgr-carol"] {
         new_person(&app, h).await;
     }
@@ -517,7 +608,7 @@ async fn parallel_field_writes_queue_on_the_ticket_row() {
 #[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
 async fn seed_links_and_graph_layout() {
     let db = db().await;
-    let app = app(db.clone(), callers::Callers::default());
+    let app = legacy_app(db.clone(), callers::Callers::default());
     let files = chain_links();
     let links = graph_view::parse_link_files(&files).unwrap();
     let mut codes: Vec<&str> = links
@@ -603,7 +694,7 @@ async fn seed_links_and_graph_layout() {
 #[tokio::test]
 #[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
 async fn delivery_graph_returns_an_empty_page_for_an_unknown_repository() {
-    let app = app(db().await, callers::Callers::default());
+    let app = legacy_app(db().await, callers::Callers::default());
     let (status, graph) = call(
         &app,
         "GET",
@@ -626,7 +717,7 @@ async fn trusted_caller_imports_delivery_evidence_without_restarting_hub() {
         return;
     }
     let db = db().await;
-    let open = app(db.clone(), callers::Callers::default());
+    let open = legacy_app(db.clone(), callers::Callers::default());
     new_ticket(
         &open,
         "delivery import project",
@@ -634,7 +725,7 @@ async fn trusted_caller_imports_delivery_evidence_without_restarting_hub() {
     )
     .await;
     let secret = "delivery-fixture-secret-synthetic-material";
-    let signed = app(
+    let signed = legacy_app(
         db,
         callers::Callers::from_set(callers::CallerSet::new([("hub-delivery", secret)]).unwrap()),
     );
@@ -682,7 +773,7 @@ async fn delivery_seed_is_idempotent_and_graph_pages_pull_requests() {
         return;
     }
     let db = db().await;
-    let app = app(db.clone(), callers::Callers::default());
+    let app = legacy_app(db.clone(), callers::Callers::default());
     new_ticket(
         &app,
         "delivery project",
@@ -941,7 +1032,7 @@ async fn seed_repositories_add_and_never_delete() {
 #[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
 async fn seed_scopes_gives_the_scope_a_plan() {
     let db = db().await;
-    let app = app(db.clone(), callers::Callers::default());
+    let app = legacy_app(db.clone(), callers::Callers::default());
     let mut t = tx::begin(&db, &tx::Actor::seed("seed:test")).await.unwrap();
     for c in ["w2", "w3"] {
         sqlx::query("insert into tickets(project, code, summary) values ('widgets', $1, $1) on conflict do nothing")
@@ -1155,7 +1246,7 @@ async fn project_readiness_gates_execution_without_hiding_intake() {
     }
 
     let db = db().await;
-    let app = app(db.clone(), callers::Callers::default());
+    let app = legacy_app(db.clone(), callers::Callers::default());
     let policy = r#"[{"project":"readiness-fixture"}]"#;
     crate::seed::sync_ticket_readiness(&db, Some(policy))
         .await
@@ -1249,7 +1340,7 @@ async fn project_readiness_gates_execution_without_hiding_intake() {
         ],
     );
 
-    let signed = crate::app(
+    let signed = legacy_app(
         db.clone(),
         callers::Callers::from_set(
             callers::CallerSet::new([("hub-web", "readiness-fixture-auth-test-material")]).unwrap(),
@@ -1601,7 +1692,7 @@ fn plan_codes(plan: &Value, pred: impl Fn(&Value) -> bool) -> Vec<String> {
 #[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
 async fn plan_of_a_small_scope_through_the_router() {
     let db = db().await;
-    let app = app(db.clone(), callers::Callers::default());
+    let app = legacy_app(db.clone(), callers::Callers::default());
     new_person(&app, "pg-plan").await;
     new_person(&app, "pg-plan2").await;
     let r = plan_ticket(&app, "pg plan root", json!({})).await;
@@ -1979,7 +2070,7 @@ async fn plan_of_a_small_scope_through_the_router() {
         return;
     }
 
-    let signed = crate::app(
+    let signed = legacy_app(
         db.clone(),
         callers::Callers::from_set(
             callers::CallerSet::new([("hub-web", "wsjf-fixture-secret-synthetic-material")])
@@ -2078,7 +2169,7 @@ async fn plan_of_a_small_scope_through_the_router() {
 #[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
 async fn opposite_scope_writes_do_not_deadlock() {
     let db = db().await;
-    let app = app(db.clone(), callers::Callers::default());
+    let app = legacy_app(db.clone(), callers::Callers::default());
     let ra = plan_ticket(&app, "pg dl root a", json!({})).await;
     let rb = plan_ticket(&app, "pg dl root b", json!({})).await;
     let a = plan_ticket(&app, "pg dl a", json!({})).await;
@@ -2150,7 +2241,7 @@ async fn opposite_scope_writes_do_not_deadlock() {
 #[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
 async fn throttled_scopes_do_not_hold_the_dirty_queue() {
     let db = db().await;
-    let app = app(db.clone(), callers::Callers::default());
+    let app = legacy_app(db.clone(), callers::Callers::default());
     let ra = plan_ticket(&app, "pg throttle root a", json!({})).await;
     let rb = plan_ticket(&app, "pg throttle root b", json!({})).await;
     // Scope A is marked before B: without skipping, the deferred A would stand at the head of the queue.
@@ -2227,7 +2318,7 @@ async fn throttled_scopes_do_not_hold_the_dirty_queue() {
 async fn document_sync_binds_the_caller_to_its_repository_and_maps_errors() {
     let db = db().await;
     let secret = &"d".repeat(40);
-    let app = app(
+    let app = legacy_app(
         db.clone(),
         callers::Callers::from_set(
             callers::CallerSet::new([("docs-widgets", secret), ("hub-web", &"w".repeat(40))])
@@ -2772,7 +2863,10 @@ async fn today_follows_the_instance_timezone() {
         .connect(&format!("{base}/{name}"))
         .await
         .unwrap();
-    migrations::migrator().unwrap().run(&owner).await.unwrap();
+    historical_migrator(migrations::migrator().unwrap())
+        .run(&owner)
+        .await
+        .unwrap();
     let hub = PgPoolOptions::new()
         .max_connections(1)
         .after_connect(|conn, _| {
@@ -2975,7 +3069,18 @@ async fn today_follows_the_instance_timezone() {
 #[tokio::test]
 #[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
 async fn service_verifies_the_schema_and_refuses_a_lagging_one() {
-    let db = db().await;
+    let (admin, schema_owner, name) = latest_database("schema_verify").await;
+    let options = (*schema_owner.connect_options()).clone();
+    schema_owner.close().await;
+    if migrations::uses_baseline() {
+        // Even a test connection marked as historical cannot enable the old router on the current schema.
+        let tagged = runtime_pool(options.clone().application_name(HISTORICAL_APPLICATION)).await;
+        let historical = legacy_app(tagged.clone(), callers::Callers::default());
+        let (status, _) = call(&historical, "GET", "/api/tickets", "human", Value::Null).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        tagged.close().await;
+    }
+    let db = runtime_pool(options).await;
     migrations::verify(&db, &migrations::migrator().unwrap())
         .await
         .unwrap();
@@ -3017,6 +3122,11 @@ async fn service_verifies_the_schema_and_refuses_a_lagging_one() {
     let err = format!("{:#}", migrations::verify(&db, &edited).await.unwrap_err());
     assert!(err.contains(&format!("checksum changed [{low}]")), "{err}");
     std::fs::remove_dir_all(&dir).unwrap();
+    db.close().await;
+    sqlx::query(&format!("drop database {name}"))
+        .execute(&admin)
+        .await
+        .unwrap();
 }
 
 /// `sql` as role `role` on one owner connection: `Ok(rows)` or `Err(SQLSTATE)`.
@@ -3039,8 +3149,7 @@ async fn as_role(c: &mut sqlx::PgConnection, role: &str, sql: &str) -> Result<u6
 #[tokio::test]
 #[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
 async fn roles_keep_hub_and_hub_web_apart() {
-    db().await.close().await;
-    let owner = owner().await;
+    let (admin, owner, name) = latest_database("role_privileges").await;
     let mut c = owner.acquire().await.unwrap();
     let denied = Err("42501".to_owned());
     let id = format!("t15k{}", std::process::id());
@@ -3160,6 +3269,12 @@ async fn roles_keep_hub_and_hub_web_apart() {
     .await
     .unwrap();
     assert_eq!(n, 0, "session goes with its user (on delete cascade)");
+    drop(c);
+    owner.close().await;
+    sqlx::query(&format!("drop database {name}"))
+        .execute(&admin)
+        .await
+        .unwrap();
 }
 
 const DIRECTORY_FIXTURE_WEB: &str = "synthetic-directory-fixture-web-secret";
@@ -3167,7 +3282,7 @@ const DIRECTORY_TENANT: &str = "aa000000-0000-4000-8000-000000000001";
 
 fn directory_app(db: &PgPool) -> Router {
     let callers = callers::CallerSet::new([("hub-web", DIRECTORY_FIXTURE_WEB)]).unwrap();
-    app(db.clone(), callers::Callers::from_set(callers))
+    legacy_app(db.clone(), callers::Callers::from_set(callers))
 }
 
 async fn attest_directory_handle(handle: &str, object_id: &str) {
@@ -3287,7 +3402,7 @@ fn error_of(r: &(StatusCode, Value)) -> (StatusCode, String) {
 async fn logins_own_mailbox_keys() {
     let db = db().await;
     let directory = directory_app(&db);
-    let app = app(db.clone(), callers::Callers::default());
+    let app = legacy_app(db.clone(), callers::Callers::default());
     // A new installation expects no legacy mailbox import, so the mailbox is open without one.
     let expected: Option<String> =
         sqlx::query_scalar("select mailbox_legacy_import from public.instance where id")
@@ -3718,7 +3833,7 @@ async fn actor_meta_lands_in_the_journal_with_the_owner() {
     }
     let db = db().await;
     let directory = directory_app(&db);
-    let app = app(db.clone(), callers::Callers::default());
+    let app = legacy_app(db.clone(), callers::Callers::default());
     let pid = std::process::id();
     let (h, u) = (format!("pm{pid}"), format!("um{pid}"));
     new_person(&app, &h).await;
@@ -3834,7 +3949,7 @@ async fn unbound_agent_is_flagged_owner_unbound() {
         return;
     }
     let db = db().await;
-    let app = app(db.clone(), callers::Callers::default());
+    let app = legacy_app(db.clone(), callers::Callers::default());
     let u = format!("un{}", std::process::id());
     let (status, t) = with_meta(
         &app,
@@ -3878,7 +3993,7 @@ async fn unbound_agent_is_flagged_owner_unbound() {
 async fn actor_meta_from_an_untrusted_caller_is_403() {
     let db = db().await;
     let secret = "i".repeat(40);
-    let app = app(
+    let app = legacy_app(
         db.clone(),
         callers::Callers::from_set(
             callers::CallerSet::new([("hub-ingest", &secret), ("hub-web", &"w".repeat(40))])
@@ -4180,7 +4295,7 @@ mod adopt_tests {
 #[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
 async fn meeting_import_retries_reconcile_and_respect_readers() {
     let db = db().await;
-    let open = app(db.clone(), callers::Callers::default());
+    let open = legacy_app(db.clone(), callers::Callers::default());
     let directory = directory_app(&db);
     let person = format!("meeting-{}", std::process::id());
     let reader_id = format!("5d93cc37-ead6-4d80-aacc-{:012}", std::process::id());
@@ -4214,7 +4329,7 @@ async fn meeting_import_retries_reconcile_and_respect_readers() {
         ("hub-meetings", "meetings-fixture-secret-synthetic-material"),
     ])
     .unwrap();
-    let signed = app(db.clone(), callers::Callers::from_set(callers));
+    let signed = legacy_app(db.clone(), callers::Callers::from_set(callers));
     let request =
         |method: &'static str, path: String, caller: &'static str, user: String, body: Value| {
             let app = signed.clone();
@@ -5426,7 +5541,7 @@ async fn meeting_import_retains_mentions_until_the_ticket_has_a_canonical_key() 
     let db = db().await;
     let secret = "meeting-mentions-fixture-secret-synthetic-material";
     let callers = callers::CallerSet::new([("hub-meetings", secret)]).unwrap();
-    let signed = app(db.clone(), callers::Callers::from_set(callers));
+    let signed = legacy_app(db.clone(), callers::Callers::from_set(callers));
     let path = "/api/meetings/mention-fixture/synthetic";
     let request = |method, path, body: Value| {
         let signed = signed.clone();

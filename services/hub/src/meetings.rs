@@ -654,12 +654,21 @@ pub(crate) async fn read_scope(
         .execute(&mut *tx)
         .await
         .context("set meeting read snapshot")?;
-    sqlx::query("select set_config('hub.actor', $1, true), set_config('hub.actor_kind', $2, true)")
-        .bind(&actor.id)
-        .bind(&actor.kind)
-        .execute(&mut *tx)
-        .await
-        .context("set graph reader")?;
+    tx::set_identity(&mut tx, actor).await?;
+    Ok((tx, reader))
+}
+
+pub(crate) async fn read_graph_scope(
+    db: &PgPool,
+    caller: &Caller,
+    actor: &Actor,
+) -> Result<(Transaction<'static, Postgres>, String), AppError> {
+    let (mut tx, reader) = read_scope(db, caller, actor).await?;
+    let reader = reader.ok_or(AppError::Client(
+        StatusCode::FORBIDDEN,
+        "a verified sign-in is required",
+    ))?;
+    tx::require_graph_scope(&mut tx).await?;
     Ok((tx, reader))
 }
 

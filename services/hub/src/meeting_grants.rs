@@ -39,7 +39,7 @@ pub(crate) async fn set(
     };
     let meeting = node_id(&input.meeting)?;
     let person = node_id(&input.person)?;
-    let mut transaction = tx::begin(&db, &actor).await?;
+    let mut transaction = tx::begin_graph(&db, &actor).await?;
     let result = sqlx::query_scalar("select graph.set_meeting_knowledge_grant($1,$2,$3)")
         .bind(meeting)
         .bind(person)

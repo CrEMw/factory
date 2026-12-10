@@ -169,7 +169,7 @@ pub(crate) async fn write_graph(
     if !(1..=100).contains(&(input.nodes.len() + input.edges.len())) {
         return Err(bad("expected 1 to 100 graph records"));
     }
-    let mut tx = tx::begin(&db, &actor).await?;
+    let mut tx = tx::begin_graph(&db, &actor).await?;
     let mut refs = HashMap::new();
     let mut nodes = Vec::new();
     let mut edges = Vec::new();
@@ -240,7 +240,7 @@ pub(crate) async fn create_node(
             Json(record),
         ));
     }
-    let mut tx = tx::begin(&db, &actor).await?;
+    let mut tx = tx::begin_graph(&db, &actor).await?;
     let (created, node) = write_node(&mut tx, input).await?;
     tx.commit().await.context("commit graph record creation")?;
     Ok((
@@ -281,13 +281,24 @@ async fn write_node(
         return Err(bad("invalid stable graph key"));
     }
     let parent = prepare_parent(tx, &mut input).await?;
+    // Include the reader labels in the unique key so a hidden record cannot affect a visible write.
     let (labels, writer, key): (Option<Vec<String>>, Option<String>, String) = sqlx::query_as(
         "select coalesce($2,k.circle_labels), coalesce($3,k.writer_circle), \
             case when $4::text is null then gen_random_uuid()::text \
                 when $5::bigint is not null then 'meeting:' || $5 || ':' || $4 \
-                when graph.scoped() then 'record:' || graph.scope_writer(coalesce($3,k.writer_circle)) || ':' || $4 \
+                when graph.scoped() then coalesce(( \
+                    select n.key from graph.node n where (n.account,n.kind) = (k.account,k.kind) \
+                      and n.key in ('record:' || scope.writer || ':' || $4, 'record:' || $4) \
+                      and n.circle_labels @> scope.labels and n.circle_labels <@ scope.labels \
+                      and n.writer_circle = scope.writer \
+                    order by (n.key = 'record:' || scope.writer || ':' || $4) desc limit 1 \
+                ), 'scoped-record:' || scope.writer || ':' || encode(sha256(convert_to( \
+                    array(select distinct label collate \"C\" from unnest(scope.labels) label order by 1)::text, 'UTF8')), 'hex') \
+                    || ':' || $4) \
                 else 'record:' || $4 end \
-         from graph.node_kind k where k.account = public.instance_account() and k.kind = $1 \
+         from graph.node_kind k cross join lateral (select graph.scope_labels(coalesce($2,k.circle_labels)) as labels, \
+             graph.scope_writer(coalesce($3,k.writer_circle)) as writer) scope \
+         where k.account = public.instance_account() and k.kind = $1 \
            and graph.visible(k.circle_labels) and graph.writable(coalesce($2,k.circle_labels), coalesce($3,k.writer_circle)) \
            and case when $5 is not null then graph.node_parent_writable_kind(k.account,k.kind) \
                 else exists (select from graph.node_write_policy p where (p.account,p.kind) = (k.account,k.kind)) end",
@@ -384,7 +395,7 @@ pub(crate) async fn patch_node(
     if let Some(name) = &input.name {
         check_name(name)?;
     }
-    let mut tx = tx::begin(&db, &actor).await?;
+    let mut tx = tx::begin_graph(&db, &actor).await?;
     if input
         .properties
         .as_ref()

@@ -601,29 +601,16 @@ async fn list_documents(State(db): State<PgPool>) -> Result<Json<Vec<DocumentRow
 
 /// `/health` is open for probes; the other routes are only for known callers (callers.rs).
 fn app(db: PgPool, callers: callers::Callers) -> Router {
-    build_app(db, callers, true)
+    let legacy = legacy_api().route_layer(axum::middleware::from_fn(reject_legacy));
+    build_app(db, callers, legacy)
 }
 
-async fn legacy_routes(
-    State(db): State<PgPool>,
-    request: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Result<Response, AppError> {
-    let scoped: bool = sqlx::query_scalar("select graph.scoped()")
-        .fetch_one(&db)
-        .await
-        .context("read graph access mode")?;
-    if scoped {
-        return Err(AppError::Client(
-            StatusCode::FORBIDDEN,
-            "use the scoped graph API",
-        ));
-    }
-    Ok(next.run(request).await)
+async fn reject_legacy(_: axum::extract::Request, _: axum::middleware::Next) -> AppError {
+    AppError::Client(StatusCode::FORBIDDEN, "use the scoped graph API")
 }
 
-fn build_app(db: PgPool, callers: callers::Callers, monitor: bool) -> Router {
-    let legacy = Router::new()
+fn legacy_api() -> Router<PgPool> {
+    Router::new()
         .route("/api/tickets", get(list_tickets).post(create_ticket))
         .route("/api/tickets/{code}", get(get_ticket).patch(update_ticket))
         .route("/api/tickets/{code}/links", get(graph::ticket_links))
@@ -707,21 +694,21 @@ fn build_app(db: PgPool, callers: callers::Callers, monitor: bool) -> Router {
         .route("/api/mailbox/feed", get(mailbox::feed))
         // Forge calls through hub-web (tracker.rs): 404 without tracker.toml, 401 without a valid invocation token.
         .route("/api/jira/events", post(tracker::events))
-        .route("/api/jira/tick", post(tracker::tick));
-    let legacy = if monitor {
-        legacy.route_layer(axum::middleware::from_fn_with_state(
-            db.clone(),
-            legacy_routes,
-        ))
-    } else {
-        legacy
-    };
+        .route("/api/jira/tick", post(tracker::tick))
+}
+
+fn build_app(db: PgPool, callers: callers::Callers, legacy: Router<PgPool>) -> Router {
     let api = Router::new()
         .route(
             ontology::PATH,
             get(ontology::get).merge(
                 post(ontology::apply).layer(DefaultBodyLimit::max(ontology::EDIT_BODY_LIMIT)),
             ),
+        )
+        .route(
+            ontology::CIRCLE_POLICY_PATH,
+            post(ontology::apply_circle_policy)
+                .layer(DefaultBodyLimit::max(ontology::EDIT_BODY_LIMIT)),
         )
         .route(graph_events::PATH, get(graph_events::get))
         .route(property_graph::PATH, get(property_graph::get))
@@ -751,6 +738,10 @@ async fn shutdown() {
     }
 }
 
+#[expect(
+    dead_code,
+    reason = "Legacy domain dependencies are retained for their scoped migrations."
+)]
 async fn start_legacy(
     db: &PgPool,
     account: &str,
@@ -811,28 +802,17 @@ async fn run() -> anyhow::Result<()> {
         .parse()
         .context("PORT is not a port number")?;
 
-    // Caller secrets (callers.rs): the directory is re-read every 30 s. In the cluster HUB_CALLERS_REQUIRED=true,
-    // and hub does not start without secrets; the open mode remains only for local runs.
-    let required = matches!(
-        std::env::var("HUB_CALLERS_REQUIRED").as_deref(),
-        Ok("true" | "1")
-    );
+    // Caller secrets (callers.rs): the directory is re-read every 30 s.
     let dir = std::env::var_os("HUB_CALLERS_DIR").map(std::path::PathBuf::from);
     let set = match &dir {
         Some(dir) => callers::CallerSet::load(dir).context("load hub callers")?,
         None => callers::CallerSet::default(),
     };
     anyhow::ensure!(
-        !(required && set.is_empty()),
-        "HUB_CALLERS_REQUIRED=true, but HUB_CALLERS_DIR has no caller secrets"
+        set.names().contains(&"hub-web"),
+        "graph access requires a verified hub-web caller"
     );
-    if set.is_empty() {
-        tracing::warn!(
-            "no hub caller secrets (HUB_CALLERS_DIR unset or empty): /api is open to anyone who reaches the port"
-        );
-    } else {
-        tracing::info!(callers = ?set.names(), "hub callers required on /api");
-    }
+    tracing::info!(callers = ?set.names(), "hub callers required on /api");
     let callers = callers::Callers::from_set(set);
     if let Some(dir) = dir {
         callers.spawn_reload(dir);
@@ -852,27 +832,32 @@ async fn run() -> anyhow::Result<()> {
         .check_instance(&db)
         .await
         .context("check public.instance")?;
-    let scoped: bool = sqlx::query_scalar("select graph.scoped()")
+    let (scope_ready, policy_bootstrap, restricted_role): (bool, bool, bool) = sqlx::query_as(
+        "select graph.scope_ready(), graph.circle_policy_bootstrap_available(), \
+         current_user = 'hub' and not rolsuper and not rolbypassrls \
+         and current_setting('row_security') = 'on' from pg_catalog.pg_roles where rolname = current_user",
+    )
         .fetch_one(&db)
         .await
-        .context("read graph access mode")?;
-    let tracker = if scoped {
-        anyhow::ensure!(
-            callers.names().iter().any(|name| name == "hub-web"),
-            "circle mode requires a verified hub-web caller"
-        );
+        .context("check graph circle policy")?;
+    anyhow::ensure!(
+        restricted_role,
+        "graph access requires the restricted hub database role"
+    );
+    anyhow::ensure!(
+        scope_ready || policy_bootstrap,
+        "graph circle policy is missing or invalid"
+    );
+    if scope_ready {
         seed::sync_scoped_ticket_readiness(&db).await?;
-        None
-    } else {
-        start_legacy(&db, &config.account).await?
-    };
+    }
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("bind {addr}"))?;
     tracing::info!(%addr, version = env!("CARGO_PKG_VERSION"), "hub listening");
-    axum::serve(listener, app(db, callers).layer(axum::Extension(tracker)))
+    axum::serve(listener, app(db, callers))
         .with_graceful_shutdown(shutdown())
         .await
         .context("serve")
@@ -896,10 +881,11 @@ fn main() {
                 .as_slice()
             {
                 [] => run().await,
-                ["migrate"] => migrations::run(false).await,
-                ["migrate", "--adopt"] => migrations::run(true).await,
+                ["migrate"] => migrations::run(migrations::Action::Apply).await,
+                ["migrate", "--adopt"] => migrations::run(migrations::Action::Adopt).await,
+                ["migrate", "--local-demo"] => migrations::run(migrations::Action::LocalDemo).await,
                 other => Err(anyhow::anyhow!(
-                    "unknown command {other:?}: expected none, `migrate` or `migrate --adopt`"
+                    "unknown command {other:?}: expected none, `migrate`, `migrate --adopt`, or `migrate --local-demo`"
                 )),
             }
         });
@@ -927,9 +913,9 @@ mod tests {
             .unwrap()
     }
 
-    // Without caller secrets (local run): the API is open.
+    // The fixture exercises legacy routes without a verified caller.
     fn test_app() -> Router {
-        build_app(lazy_db(), callers::Callers::default(), false)
+        build_app(lazy_db(), callers::Callers::default(), legacy_api())
     }
 
     const WEB_SECRET: &str = "0123456789abcdef0123456789abcdef-web";
@@ -948,7 +934,7 @@ mod tests {
                 ])
                 .unwrap(),
             ),
-            false,
+            legacy_api(),
         )
     }
 

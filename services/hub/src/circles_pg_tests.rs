@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use tower::ServiceExt;
 
-use crate::{app, callers, migrations, tx};
+use crate::{app, callers, directory_identity::DirectoryIdentity, migrations, tx};
 
 const SECRET: &str = "synthetic-hub-web-secret-for-circles";
 const NODES: &str = "/api/property-graph/nodes";
@@ -66,23 +66,14 @@ async fn another_circle_does_not_change_the_visible_graph() {
     let scoped_uri = format!("{base}/{database}");
     let owner = PgPool::connect(&scoped_uri).await.unwrap();
     migrations::baseline().run(&owner).await.unwrap();
-    sqlx::raw_sql(
-        "select public.seed_instance('demo', 'Etc/UTC', 20, null, '{}');
-         insert into graph.circle (id, home) values ('home', true), ('alpha', false), ('beta', false);
-         insert into graph.circle_parent (child, parent) values ('alpha', 'home'), ('beta', 'home');
-         insert into graph.circle_member (circle, principal, can_write) values
-           ('alpha', 'user:alice', true), ('beta', 'user:bob', true);
-         insert into graph.node_kind (kind, circle_labels, writer_circle)
-           values ('shared_record', array['home'], 'home');
-         insert into graph.node_write_policy (kind) values ('shared_record');
-         insert into graph.rel_shape (rel, src_kind, dst_kind, acyclic)
-           values ('ordered_after', 'shared_record', 'shared_record', true),
-                  ('related_record', 'shared_record', 'shared_record', false);",
-    )
-    .execute(&owner)
-    .await
-    .unwrap();
-
+    sqlx::raw_sql(include_str!("../tests/mandatory_circle_authorization.sql"))
+        .execute(&owner)
+        .await
+        .unwrap();
+    sqlx::query("select public.seed_instance('demo', 'Etc/UTC', 20, null, '{}')")
+        .execute(&owner)
+        .await
+        .unwrap();
     let db = PgPoolOptions::new()
         .after_connect(|conn, _| {
             Box::pin(async move {
@@ -97,6 +88,101 @@ async fn another_circle_does_not_change_the_visible_graph() {
         db.clone(),
         callers::Callers::from_set(callers::CallerSet::new([("hub-web", SECRET)]).unwrap()),
     );
+    for (method, path, input) in [
+        ("GET", "/api/ontology", Value::Null),
+        ("GET", "/api/property-graph", Value::Null),
+        ("GET", "/api/graph-events", Value::Null),
+        ("GET", "/api/tickets", Value::Null),
+        (
+            "POST",
+            crate::ontology::CIRCLE_POLICY_PATH,
+            json!({"expected_revision": 0, "request_key": "unauthorized", "policy": {
+                "circles": [{"id": "home", "home": true}]
+            }}),
+        ),
+        (
+            "POST",
+            NODES,
+            json!({"label": "shared_record", "name": "Missing policy"}),
+        ),
+    ] {
+        let response = request(&hub, "alice", method, path, input).await;
+        assert_eq!(
+            response.0,
+            StatusCode::FORBIDDEN,
+            "{method} {path}: {response:?}"
+        );
+    }
+    sqlx::raw_sql(
+        "insert into auth.\"user\" (id, name, email, \"emailVerified\", \"updatedAt\") values
+           ('operator', 'Policy operator', 'operator@example.com', true, now()),
+           ('alice', 'Alice', 'alice@example.com', true, now()),
+           ('bob', 'Bob', 'bob@example.com', true, now());
+         insert into graph.circle_policy_admin (user_id) values ('operator');",
+    )
+    .execute(&owner)
+    .await
+    .unwrap();
+    assert_eq!(
+        read(&hub, "operator", "/api/ontology").await,
+        json!({"scoped":true,"control_only":true,"circle_policy_revision":0,"node_kinds":[],"edge_types":[]})
+    );
+    let operator_data = request(&hub, "operator", "GET", "/api/property-graph", Value::Null).await;
+    assert_eq!(operator_data.0, StatusCode::FORBIDDEN, "{operator_data:?}");
+    let operator_events = request(&hub, "operator", "GET", "/api/graph-events", Value::Null).await;
+    assert_eq!(
+        operator_events.0,
+        StatusCode::FORBIDDEN,
+        "{operator_events:?}"
+    );
+    let policy = json!({"expected_revision": 0, "request_key": "initial-policy", "policy": {
+        "circles": [{"id":"home","home":true},{"id":"alpha","home":false},{"id":"beta","home":false}],
+        "parents": [{"child":"alpha","parent":"home"},{"child":"beta","parent":"home"}],
+        "memberships": [
+            {"circle":"alpha","userId":"alice","canWrite":true,"agentRead":false,"canSchema":false,"isOwner":false},
+            {"circle":"beta","userId":"bob","canWrite":true,"agentRead":false,"canSchema":false,"isOwner":false},
+            {"circle":"home","userId":"alice","canWrite":false,"agentRead":false,"canSchema":false,"isOwner":false}
+        ]
+    }});
+    let path = crate::ontology::CIRCLE_POLICY_PATH;
+    let first = request(&hub, "operator", "POST", path, policy.clone()).await;
+    assert_eq!(first, (StatusCode::OK, json!({"revision": 1})), "{first:?}");
+    assert_eq!(
+        request(&hub, "operator", "POST", path, policy.clone()).await,
+        first
+    );
+    assert_eq!(
+        read(&hub, "operator", "/api/ontology").await["circle_policy_revision"],
+        1
+    );
+    sqlx::query("delete from graph.circle_policy_admin where user_id = 'operator'")
+        .execute(&owner)
+        .await
+        .unwrap();
+    let revoked_policy = request(&hub, "operator", "POST", path, policy).await;
+    assert_eq!(
+        revoked_policy.0,
+        StatusCode::FORBIDDEN,
+        "{revoked_policy:?}"
+    );
+    let revoked_catalog = request(&hub, "operator", "GET", "/api/ontology", Value::Null).await;
+    assert_eq!(
+        revoked_catalog.0,
+        StatusCode::FORBIDDEN,
+        "{revoked_catalog:?}"
+    );
+
+    sqlx::raw_sql(
+        "insert into graph.node_kind (kind, circle_labels, writer_circle)
+           values ('shared_record', array['home'], 'home');
+         insert into graph.node_write_policy (kind) values ('shared_record');
+         insert into graph.rel_shape (rel, src_kind, dst_kind, acyclic)
+           values ('ordered_after', 'shared_record', 'shared_record', true),
+                  ('related_record', 'shared_record', 'shared_record', false);",
+    )
+    .execute(&owner)
+    .await
+    .unwrap();
     let alice_record = json!({
         "label": "shared_record", "name": "Alpha record",
         "circle_labels": ["alpha"], "writer_circle": "alpha"
@@ -113,6 +199,17 @@ async fn another_circle_does_not_change_the_visible_graph() {
     }
     let graph = read(&hub, "alice", "/api/property-graph").await;
     assert_eq!(graph["total"], 1);
+    sqlx::query("delete from graph.circle_parent where child = 'beta' and parent = 'home'")
+        .execute(&owner)
+        .await
+        .unwrap();
+    let disconnected = request(&hub, "alice", "GET", "/api/property-graph", Value::Null).await;
+    assert_eq!(disconnected.0, StatusCode::FORBIDDEN, "{disconnected:?}");
+    sqlx::query("insert into graph.circle_parent (child, parent) values ('beta', 'home')")
+        .execute(&owner)
+        .await
+        .unwrap();
+    assert_eq!(graph, read(&hub, "alice", "/api/property-graph").await);
     let alice_before = read(&hub, "alice", "/api/graph-events").await;
     let bob_before = read(&hub, "bob", "/api/graph-events").await;
 
@@ -175,11 +272,23 @@ async fn another_circle_does_not_change_the_visible_graph() {
         read(&hub, "alice", &hidden).await,
         read(&hub, "alice", missing).await
     );
-    let outside = request(&hub, "outside", "GET", "/api/property-graph", Value::Null).await;
-    assert!(
-        outside.0 == StatusCode::FORBIDDEN || outside.1["total"] == 0,
-        "{outside:?}"
+    let historical_id: i64 =
+        sqlx::query_scalar("select id from graph.node where scope_id = $1::uuid")
+            .bind(private_id)
+            .fetch_one(&owner)
+            .await
+            .unwrap();
+    let historical = format!("/api/property-graph?id={historical_id}");
+    assert_eq!(
+        read(&hub, "bob", &historical).await,
+        read(&hub, "bob", &hidden).await
     );
+    assert_eq!(
+        read(&hub, "alice", &historical).await,
+        read(&hub, "alice", missing).await
+    );
+    let outside = request(&hub, "outside", "GET", "/api/property-graph", Value::Null).await;
+    assert_eq!(outside.0, StatusCode::FORBIDDEN, "{outside:?}");
     let legacy = request(&hub, "alice", "GET", "/api/tickets", Value::Null).await;
     assert_eq!(legacy.0, StatusCode::FORBIDDEN, "{legacy:?}");
 
@@ -251,24 +360,92 @@ async fn another_circle_does_not_change_the_visible_graph() {
     assert_eq!(read(&hub, "alice", related).await["items"], json!([typed]));
     assert_eq!(read(&hub, "bob", related).await["total"], 0);
 
+    sqlx::raw_sql(
+        "update graph.circle_member set can_write = true where (circle,principal) = ('home','user:alice');
+         insert into graph.circle_member (circle,principal,can_write) values ('home','user:bob',true);
+         insert into graph.node (kind,key,name,circle_labels,writer_circle)
+           values ('shared_record','record:home:historical-key','Historical record',array['home'],'home');",
+    )
+    .execute(&owner)
+    .await
+    .unwrap();
+    let alpha_keyed = json!({
+        "label": "shared_record", "name": "Alpha keyed record", "key": "reused-key",
+        "circle_labels": ["alpha", "home"], "writer_circle": "home"
+    });
+    let alpha = request(&hub, "alice", "POST", NODES, alpha_keyed.clone()).await;
+    assert_eq!(alpha.0, StatusCode::CREATED, "{alpha:?}");
+    let mut reordered = alpha_keyed;
+    reordered["circle_labels"] = json!(["home", "alpha"]);
+    assert_eq!(
+        request(&hub, "alice", "POST", NODES, reordered).await,
+        (StatusCode::OK, alpha.1.clone())
+    );
+    let home_keyed = json!({
+        "label": "shared_record", "name": "Home keyed record", "key": "reused-key",
+        "circle_labels": ["home"], "writer_circle": "home"
+    });
+    let home_record = request(&hub, "bob", "POST", NODES, home_keyed.clone()).await;
+    assert_eq!(home_record.0, StatusCode::CREATED, "{home_record:?}");
+    assert_ne!(home_record.1["id"], alpha.1["id"]);
+    assert_eq!(
+        request(&hub, "bob", "POST", NODES, home_keyed).await,
+        (StatusCode::OK, home_record.1)
+    );
+    let historical = json!({
+        "label": "shared_record", "name": "Historical record", "key": "historical-key",
+        "circle_labels": ["home"], "writer_circle": "home"
+    });
+    assert_eq!(
+        request(&hub, "bob", "POST", NODES, historical).await.0,
+        StatusCode::OK
+    );
+
+    let newest_alpha = request(
+        &hub,
+        "alice",
+        "POST",
+        NODES,
+        json!({"label":"shared_record","name":"Newest alpha record",
+            "circle_labels":["alpha"],"writer_circle":"alpha"}),
+    )
+    .await;
+    assert_eq!(newest_alpha.0, StatusCode::CREATED, "{newest_alpha:?}");
+    let alice_latest = read(&hub, "alice", "/api/graph-events").await;
     sqlx::query(
         "delete from graph.circle_member where (circle, principal) = ('alpha', 'user:alice')",
     )
     .execute(&owner)
     .await
     .unwrap();
+    let partial = read(&hub, "alice", &since(&alice_latest)).await;
+    assert_eq!(partial["items"], json!([]));
+    sqlx::query("insert into graph.circle_member (circle,principal,can_write) values ('alpha','user:alice',true)")
+        .execute(&owner)
+        .await
+        .unwrap();
+    let regranted = read(&hub, "alice", &since(&partial)).await;
+    assert_eq!(regranted["items"], json!([]));
+    sqlx::query("delete from graph.circle_member where principal = 'user:alice'")
+        .execute(&owner)
+        .await
+        .unwrap();
     assert_eq!(
         request(&hub, "alice", "GET", "/api/property-graph", Value::Null).await,
         outside
     );
-    let revoked = read(&hub, "alice", "/api/ontology").await;
-    assert!(schema.to_string().contains("shared_record"));
-    assert_eq!(revoked["node_kinds"], json!([]));
+    for path in ["/api/ontology", since(&alice_before).as_str()] {
+        let revoked = request(&hub, "alice", "GET", path, Value::Null).await;
+        assert_eq!(revoked.0, StatusCode::FORBIDDEN, "{path}: {revoked:?}");
+    }
 
     let mut transaction = owner.begin().await.unwrap();
     sqlx::raw_sql(
         "select set_config('hub.actor', 'fixture', true), set_config('hub.actor_kind', 'seed', true);
          insert into public.tickets (code, project, summary) values ('sc01', 'demo', 'Scoped ticket');
+         update graph.node n set circle_labels = array['home'], writer_circle = 'home'
+           from graph.ticket gt join public.tickets t on t.seq = gt.ticket_seq
+           where (n.account, n.id) = (gt.account, gt.node_id) and t.code = 'sc01';
          insert into plan.ticket_estimate (ticket_seq, effort_sp)
            select seq, 3 from public.tickets where code = 'sc01';
          insert into plan.ticket_wsjf (ticket_seq, business_value, time_criticality, risk_opportunity)
@@ -285,6 +462,42 @@ async fn another_circle_does_not_change_the_visible_graph() {
         request(&hub, "alice", "GET", "/api/property-graph", Value::Null).await,
         outside
     );
+
+    let bob = tx::resolve("hub-web", Some("human"), Some("user:bob")).unwrap();
+    let tenant = "aa000000-0000-4000-8000-000000000001";
+    let object = "bb000000-0000-4000-8000-000000000002";
+    let directory: DirectoryIdentity =
+        serde_json::from_value(json!({"tenant_id": tenant, "object_id": object})).unwrap();
+    let mut setup = owner.begin().await.unwrap();
+    tx::set_identity(&mut setup, &bob).await.unwrap();
+    tx::set_fresh(&mut setup).await.unwrap();
+    sqlx::raw_sql(
+        "with n as (insert into graph.node (kind, key, circle_labels, writer_circle)
+             values ('person', 'bob', array['beta'], 'beta') returning id)
+         insert into graph.person (node_id, handle, name) select id, 'bob', 'Bob' from n;",
+    )
+    .execute(&mut *setup)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into graph.person_directory_identity (handle, tenant_id, object_id, registered_by, registered_kind)
+         values ('bob', $1::text::uuid, $2::text::uuid, 'user:synthetic-directory-admin', 'human')",
+    )
+    .bind(tenant)
+    .bind(object)
+    .execute(&mut *setup)
+    .await
+    .unwrap();
+    directory.set_verified(&mut setup).await.unwrap();
+    sqlx::query("insert into graph.person_login (user_id, handle) values ('bob', 'bob')")
+        .execute(&mut *setup)
+        .await
+        .unwrap();
+    setup.commit().await.unwrap();
+    let mut actor_tx = db.begin().await.unwrap();
+    let handle = tx::set_actor(&mut actor_tx, &bob).await.unwrap();
+    assert_eq!(handle.as_deref(), Some("bob"));
+    actor_tx.rollback().await.unwrap();
 
     drop(hub);
     db.close().await;

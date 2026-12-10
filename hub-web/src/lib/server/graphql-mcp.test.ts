@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mock, test } from 'node:test';
 import type { ExecutionResult } from 'graphql';
 import { waitForGraphqlEvent } from '#lib/server/graphql-mcp';
+import { handleGraphqlHttp } from '#lib/server/graphql-transport';
 import { mcpHandler } from '#lib/server/mcp';
 
 test('bounded subscription wait cancels a pending source on timeout or request abort', async () => {
@@ -38,11 +39,17 @@ test('only query, mutate and subscribe register and operate with the MCP user', 
   const warn = mock.method(console, 'warn', () => {});
   type RequestInit = { method: string; headers: Record<string, string>; body?: string };
   const seen: (RequestInit & { url: string })[] = [];
+  let canManageCircles = true;
   const occurrence = '80a6e574b5ae0e204d43d5483496397f8655b4feb376b079bb1147e9d9a2dbd2';
   const imported = { series: 'planning', occurrence, unmatched_tickets: [] };
   const fetchMock = mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
     seen.push({ url, ...init });
     if (url.endsWith('/api/ontology')) {
+      if (init.headers['x-hub-actor'] === 'user:policy-operator') {
+        return canManageCircles
+          ? Response.json({ node_kinds: [], edge_types: [], scoped: true, control_only: true, circle_policy_revision: 0 })
+          : new Response('graph access is not authorized', { status: 403 });
+      }
       if (init.method === 'POST') {
         const { definitions } = JSON.parse(init.body ?? '');
         if (definitions.properties?.[0]?.key === 'Title') {
@@ -56,6 +63,7 @@ test('only query, mutate and subscribe register and operate with the MCP user', 
         edit_scopes: editor ? [{ circle: 'team-one', namespace: 'one', revision: 2 }] : []
       });
     }
+    if (url.endsWith('/api/ontology/circle-policy')) return Response.json({ revision: 1 });
     if (url.endsWith('/api/tickets')) return Response.json({ code: 'example-1' });
     if (url.endsWith(`/api/meetings/planning/${occurrence}`)) {
       return init.headers['x-hub-actor'] === 'user:writer'
@@ -157,6 +165,32 @@ test('only query, mutate and subscribe register and operate with the MCP user', 
     assert.equal(failure.errors[0].extensions.hub, 'ontology revision or definition conflict');
     const after = await tool('query', inspection, 'editor');
     assert.deepEqual(JSON.parse(after.result.content[0].text), JSON.parse(before.result.content[0].text));
+
+    const policy = { query: `mutation {
+      graphCommand(input: { applyCirclePolicy: { expectedRevision: 0, requestKey: "bootstrap", policy: {
+        circles: [{ id: "home", home: true }]
+      } } }) { applyCirclePolicy { revision } }
+    }`, claim: provenance };
+    const deniedPolicy = await tool('mutate', policy, 'editor');
+    assert.match(JSON.parse(deniedPolicy.result.content[0].text).errors[0].message, /graphCommand/);
+    assert.equal(seen.at(-1)?.method, 'GET');
+    const appliedPolicy = await tool('mutate', policy, 'policy-operator');
+    const expected = { data: { graphCommand: { applyCirclePolicy: { revision: 1 } } } };
+    assert.deepEqual(JSON.parse(appliedPolicy.result.content[0].text), expected);
+    const sentPolicy = seen.at(-1)!;
+    assert.equal(sentPolicy.headers['x-hub-actor-kind'], 'agent');
+    assert.deepEqual(JSON.parse(sentPolicy.headers['x-hub-actor-meta']), { client: 'test-client', claim: provenance });
+    const origin = 'https://hub.example.com';
+    const response = await handleGraphqlHttp(new Request(`${origin}/api/graphql`, {
+      method: 'POST', headers: { origin, 'content-type': 'application/json' }, body: JSON.stringify({ query: policy.query })
+    }), { origin, userId: 'policy-operator' });
+    assert.deepEqual(await response.json(), expected);
+    assert.equal(seen.at(-1)?.headers['x-hub-actor-kind'], 'human');
+    assert.equal(seen.at(-1)?.body, sentPolicy.body);
+    canManageCircles = false;
+    const revokedPolicy = await tool('mutate', policy, 'policy-operator');
+    assert.equal(JSON.parse(revokedPolicy.result.content[0].text).errors[0].extensions.httpStatus, 403);
+    assert.equal(seen.at(-1)?.method, 'GET');
   } finally {
     fetchMock.mock.restore();
     warn.mock.restore();

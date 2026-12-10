@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { migrationFiles, migrationSql } from './hub-migrations.mjs';
 
-const migrations = await migrationFiles();
+// Replay project-mode planning up to the migration that makes circles mandatory.
+const migrations = await migrationFiles(1029);
 const { PGlite } = await import('../.tools/node_modules/@electric-sql/pglite/dist/index.js');
 
 await test('project flow derives committed work and stable transitions from existing source events', {

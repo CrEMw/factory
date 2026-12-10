@@ -75,6 +75,9 @@ decimal 10. A scoped ID whose Crockford spelling would also be a valid old UUID 
 `O` for `0` and `I` or `L` for `1` when the spelling is unambiguous. Derived read-only edges have stable IDs
 that start with `0` and contain 21 characters.
 
+After circle provisioning, `node(id:)` and `edges(node:)` accept historical integer IDs for visible records.
+Read results return their current IDs. Use those IDs for scoped writes.
+
 #### Extending the ontology
 
 The installation owner registers node labels in `graph.node_kind` and directed edge shapes in `graph.rel_shape` for
@@ -223,25 +226,61 @@ messages carry the handoff reference so the receiver can read authorized source 
 
 #### Circles in one home
 
-Provision circles while Hub is stopped, then start a build that supports circle access. The installation owner sets one home in
-`graph.circle`, parent links in `graph.circle_parent`, and membership in `graph.circle_member` using verified Hub
-identities (`user:<id>`). Membership grants access to ancestor circles. Reading a fact requires membership in every
-circle on its label. Writing also requires a direct write grant in its writer circle. Without a home, the installation
-uses the original graph behavior.
+Circle authorization is required. A valid policy has one home circle and connects every other circle to it. The runtime
+uses the unprivileged `hub` database role with row-level security enabled. Without a valid policy, graph access is denied.
+Migration 1030 keeps circle authorization active when an older Hub runs against the migrated database.
+
+The installation owner authorizes a verified Hub user in `graph.circle_policy_admin` with the schema owner connection.
+This separate capability permits circle policy administration. Graph reads still require circle membership and source access.
+An authorized operator can initialize or repair the policy through MCP while graph access is denied.
+
+Read `ontology { circlePolicyRevision }` before writing. Apply the desired changes with the existing MCP `mutate` tool
+and a write claim. The following example initializes a home with one member:
+
+```graphql
+mutation InitializeHome {
+  graphCommand(input: { applyCirclePolicy: {
+    expectedRevision: 0
+    requestKey: "initialize-example-home"
+    policy: {
+      circles: [{ id: "example", home: true }]
+      memberships: [{ circle: "example", userId: "alice-hub-id", canWrite: true,
+        agentRead: true, canSchema: false, isOwner: false }]
+    }
+  } }) {
+    applyCirclePolicy { revision }
+  }
+}
+```
+
+Use `parents` to connect child circles, `memberships` to grant or replace access, and `revokeMemberships` to withdraw it.
+Use the signed-in user's immutable Hub ID in membership entries. Reuse the same request key and payload on retry.
+The command applies the changes atomically and rejects a different write against an old revision.
+
+Membership grants access to ancestor circles. Reading a fact requires access to every label and any source-specific
+permission. Writing also requires a direct write grant in the fact's writer circle.
+
+For an existing installation, rehearse the migration and classification on an isolated database copy. Use a reviewed
+mapping with `classifyNodes` and `classifyEdges` to assign labels and writer circles to existing facts. The command
+classifies nodes before their edges and preserves their database IDs. PostgreSQL keeps unclassified facts out of reads,
+writes, counts, relation traversal, and subscription events.
 
 The scoped API supports the same MCP tools and exposes available circles through `ontology { circles }`. Specify
 `circleLabels` and `writerCircle` when creating a custom node. Links derive their labels from the endpoints and shape.
+Retry keys are scoped to the writer and the reader labels. A retry in the same scope returns the original record.
 Required properties apply to records whose labels cover the definition's label. Scoped GraphQL output fields are
 nullable so a query can return records from several circles at once. The database enforces required values at commit.
 
-In circle mode, the graph routes serve scoped data and the other Hub API routes return 403. Only humans can write
-records. MCP readers need an explicit `agent_read` grant. This mode uses owner-provisioned membership within one home.
-Relations with account-wide cycle or cardinality rules are read-only through the scoped API.
-In circle mode Hub skips legacy startup imports, planning and tracker sync.
+The graph API serves scoped data. Legacy API routes return 403. Only humans can write records, and MCP readers need an
+explicit `agent_read` grant. Polling a saved subscription cursor checks current membership and source access. Relations
+with account-wide cycle or cardinality rules are read-only through the scoped API. The runtime skips legacy startup
+imports, planning, and tracker sync.
+
+Graph ticket reads expose WSJF for visible tickets. `Ticket.readiness` stays empty until the graph can exclude restricted
+inputs from that calculation. The planning module still owns readiness checks for workflow transitions.
 
 #### Editing the ontology through MCP
 
-The installation owner grants an identified Hub account schema access in `graph.ontology_admin` when circles are off.
 For a circle, the installation owner registers its namespace in `graph.circle_ontology` and assigns ownership
 by setting `is_owner` on a direct membership in `graph.circle_member`. This grants schema editing within that circle.
 The installation owner can also delegate schema editing with `can_schema` on a direct membership. Removing
@@ -258,8 +297,8 @@ mutation EditOntology($circle: String, $revision: Int!, $definitions: JSON!) {
 }
 ```
 
-Omit `circle` to edit the installation-wide ontology when circles are off. For a circle whose namespace is `review`,
-send new labels with the `review_` prefix. A declaration can add node kinds, edge shapes, and typed fields together:
+Pass the target `circle` with the edit. For a namespace named `review`, send new labels with the `review_` prefix.
+A declaration can add node kinds, edge shapes, and typed fields together:
 
 ```json
 {

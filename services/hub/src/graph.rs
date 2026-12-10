@@ -431,10 +431,17 @@ async fn insert_edge(
     new: &NewEdge,
     replay: bool,
 ) -> Result<(i64, bool), AppError> {
-    let conflict = if replay {
-        "on conflict (account,src,rel,dst) where valid_to is null do nothing"
-    } else {
-        ""
+    #[cfg(test)]
+    let historical = replay && crate::pg_tests::replaying_history(tx).await?;
+    #[cfg(not(test))]
+    let historical = false;
+    let conflict = match (replay, historical) {
+        (true, true) => "on conflict (account,src,rel,dst) where valid_to is null do nothing",
+        (true, false) => {
+            "on conflict (account,src,rel,dst,(graph.canonical_edge_labels(circle_labels))) \
+                         where valid_to is null do nothing"
+        }
+        (false, _) => "",
     };
     let evidence = new
         .evidence
@@ -463,16 +470,23 @@ async fn insert_edge(
     if let Some(id) = created {
         return Ok((id, true));
     }
-    let id = sqlx::query_scalar(
+    let audience = if historical {
+        ""
+    } else {
+        "and graph.canonical_edge_labels(e.circle_labels) =
+               graph.edge_audience(e.account,e.src,e.rel,e.dst,e.src_kind,e.dst_kind)"
+    };
+    let id = sqlx::query_scalar(&format!(
         "select e.id from graph.edge e join graph.rel_shape r using (account,rel,src_kind,dst_kind)
          where e.account = public.instance_account() and e.src = $1 and e.dst = $2 and e.rel = $3
            and e.valid_to is null and graph.writable(e.circle_labels,e.writer_circle)
+           {audience}
            and e.state = case when $4 = 'confirmed' and r.needs_confirm
                 and current_setting('hub.actor_kind',true) not in ('human','seed')
                 then 'proposed' else $4 end
            and e.evidence is not distinct from $5::text::jsonb and e.name is not distinct from $6
-           and e.properties = coalesce($7, '{}'::jsonb)",
-    )
+           and e.properties = coalesce($7, '{{}}'::jsonb)"
+    ))
     .bind(src)
     .bind(dst)
     .bind(&new.rel)
@@ -495,7 +509,7 @@ pub(crate) async fn create_edge_by_id(
     Json(new): Json<NewEdgeById>,
 ) -> Result<(StatusCode, Json<Value>), AppError> {
     graph_records::check_writer(&caller, &actor)?;
-    let mut tx = tx::begin(&db, &actor).await?;
+    let mut tx = tx::begin_graph(&db, &actor).await?;
     let graph_representation = matches!(query.representation, Some(EdgeRepresentation::Graph));
     let (created, result) = write_edge_by_id(&mut tx, new, graph_representation).await?;
     tx.commit().await.context("commit graph link")?;
@@ -745,7 +759,7 @@ pub(crate) async fn close_edge_by_id(
     if id <= 0 {
         return Err(bad("invalid edge id"));
     }
-    let mut tx = tx::begin(&db, &actor).await?;
+    let mut tx = tx::begin_graph(&db, &actor).await?;
     let linkable = edge_linkable_catalog();
     let occurrence_policy = if migrations::uses_baseline() {
         "graph.meeting_knowledge_edge_writable(e.account,e.src,e.dst)"

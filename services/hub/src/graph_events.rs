@@ -15,7 +15,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
-use crate::{AppError, bad, callers::Caller, meetings, property_graph::visible_nodes, tx::Actor};
+use crate::{
+    AppError, bad,
+    callers::Caller,
+    meetings,
+    property_graph::visible_nodes,
+    tx::{self, Actor},
+};
 
 pub(crate) const PATH: &str = "/api/graph-events";
 const CURSOR_PREFIX: &str = "v2.";
@@ -159,13 +165,15 @@ pub(crate) async fn get(
         .begin_with("begin isolation level read committed")
         .await
         .context("begin graph event publication")?;
+    tx::set_identity(&mut publish, &actor).await?;
+    tx::require_graph_scope(&mut publish).await?;
     let tail: i64 = sqlx::query_scalar("select graph.publish_events()")
         .fetch_one(&mut *publish)
         .await
         .context("publish committed graph events")?;
     publish.commit().await.context("commit graph events")?;
 
-    let (mut tx, _) = meetings::read_scope(&db, &caller, &actor).await?;
+    let (mut tx, _) = meetings::read_graph_scope(&db, &caller, &actor).await?;
     let (secret, scoped): (Vec<u8>, bool) =
         sqlx::query_as("select secret, graph.scoped() from graph.event_cursor_key")
             .fetch_one(&mut *tx)
@@ -190,8 +198,15 @@ pub(crate) async fn get(
             json!({"cursor":encode(&key, &cursor_reader, &start, scoped)?, "items":[]}),
         ));
     };
-    let mut position = decode(&key, &cursor_reader, after)?;
-    if position.delivered > tail {
+    // The current transaction already checked membership. Older cursors authenticated only the reader.
+    let mut position = decode(&key, &cursor_reader, after).or_else(|error| {
+        if scoped {
+            decode(&key, &reader, after)
+        } else {
+            Err(error)
+        }
+    })?;
+    if !scoped && position.delivered > tail {
         return Err(invalid_cursor());
     }
     let legacy = position.legacy.as_ref();
@@ -215,8 +230,8 @@ pub(crate) async fn get(
         items.push(json!({"cursor":cursor, "kind":kind, "nodeId":node_id}));
     }
     if items.len() < limit as usize {
-        // A short page scanned the published prefix, including positions hidden from this reader.
-        position.delivered = tail;
+        // The visible tail may move backward when membership changes or a node retires.
+        position.delivered = position.delivered.max(tail);
     }
     let cursor = encode(&key, &cursor_reader, &position, scoped)?;
     Ok(Json(json!({"cursor":cursor, "items":items})))
@@ -229,7 +244,12 @@ mod pg_tests {
     use super::*;
     use crate::{migrations, tx};
 
-    async fn poll(db: &PgPool, reader: &str, after: Option<&Value>, limit: i64) -> Value {
+    async fn try_poll(
+        db: &PgPool,
+        reader: &str,
+        after: Option<&Value>,
+        limit: i64,
+    ) -> Result<Value, AppError> {
         get(
             State(db.clone()),
             Extension(Caller("hub-web".into())),
@@ -244,8 +264,11 @@ mod pg_tests {
             }),
         )
         .await
-        .unwrap()
-        .0
+        .map(|response| response.0)
+    }
+
+    async fn poll(db: &PgPool, reader: &str, after: Option<&Value>, limit: i64) -> Value {
+        try_poll(db, reader, after, limit).await.unwrap()
     }
 
     async fn assert_planning_events(db: &PgPool, owner: &PgPool) {
@@ -254,8 +277,8 @@ mod pg_tests {
             kind: "human".into(),
             meta: None,
         };
-        let (seq, node_id, scoped_id): (i64, String, String) = sqlx::query_as(
-            "select t.seq, n.id::text, n.scope_id::text from public.tickets t \
+        let (seq, scoped_id): (i64, String) = sqlx::query_as(
+            "select t.seq, n.scope_id::text from public.tickets t \
              join graph.ticket gt on gt.ticket_seq = t.seq \
              join graph.node n on (n.account, n.id) = (gt.account, gt.node_id) \
              where t.code = 'edge-source'",
@@ -269,7 +292,7 @@ mod pg_tests {
             assert_eq!(items[0]["kind"], "ticket");
             assert_eq!(items[0]["nodeId"], id);
         };
-        let mut writer = tx::begin(db, &reader).await.unwrap();
+        let mut writer = tx::begin(owner, &reader).await.unwrap();
         sqlx::query("insert into plan.ticket_estimate (ticket_seq, effort_sp) values ($1, 5)")
             .bind(seq)
             .execute(&mut *writer)
@@ -278,7 +301,7 @@ mod pg_tests {
         writer.commit().await.unwrap();
 
         let before = poll(db, "reader", None, 100).await;
-        let mut writer = tx::begin(db, &reader).await.unwrap();
+        let mut writer = tx::begin(owner, &reader).await.unwrap();
         sqlx::query(
             "insert into plan.ticket_wsjf (ticket_seq, business_value, time_criticality, risk_opportunity) \
              values ($1, 5, 3, 2)",
@@ -291,15 +314,8 @@ mod pg_tests {
         assert_eq!(pending["items"], json!([]));
         writer.commit().await.unwrap();
         let changed = poll(db, "reader", Some(&pending["cursor"]), 100).await;
-        check_event(&changed, &node_id);
+        check_event(&changed, &scoped_id);
 
-        sqlx::raw_sql(
-            "insert into graph.circle (id, home) values ('home', true); \
-             insert into graph.circle_member (circle, principal) values ('home','user:reader');",
-        )
-        .execute(owner)
-        .await
-        .unwrap();
         let signed_in = poll(db, "reader", None, 100).await;
         let outsider = poll(db, "outside", None, 100).await;
         let mut writer = tx::begin(owner, &reader).await.unwrap();
@@ -352,11 +368,17 @@ mod pg_tests {
             .execute(&owner)
             .await
             .unwrap();
-        sqlx::query("create table graph.future_table_privilege_fixture (id integer)")
-            .execute(&owner)
-            .await
-            .unwrap();
-        owner.close().await;
+        sqlx::raw_sql(
+            "create table graph.future_table_privilege_fixture (id integer);
+             insert into graph.circle (id,home) values ('home',true),('meetings',false),('source',false);
+             insert into graph.circle_parent (child,parent) values ('meetings','home'),('source','meetings');
+             insert into graph.circle_member (circle,principal) values
+               ('source','user:reader'), ('meetings','user:colleague'),
+               ('home','user:outside'), ('meetings','user:other');",
+        )
+        .execute(&owner)
+        .await
+        .unwrap();
         let db = PgPoolOptions::new()
             .after_connect(|conn, _| {
                 Box::pin(async move {
@@ -404,17 +426,21 @@ mod pg_tests {
             .execute(&mut *unrelated)
             .await
             .unwrap();
-        let mut slow = db.begin().await.unwrap();
+        let mut slow = owner.begin().await.unwrap();
         let late_id: String = sqlx::query_scalar(
-            "insert into graph.node (kind, key) values ('project', 'slow') returning id::text",
+            "insert into graph.node (kind,key,circle_labels,writer_circle)
+             values ('project','slow',array['home'],'home') returning scope_id::text",
         )
         .fetch_one(&mut *slow)
         .await
         .unwrap();
-        sqlx::query("insert into graph.node (kind, key) values ('project', 'history')")
-            .execute(&db)
-            .await
-            .unwrap();
+        sqlx::query(
+            "insert into graph.node (kind,key,circle_labels,writer_circle)
+            values ('project','history',array['home'],'home')",
+        )
+        .execute(&owner)
+        .await
+        .unwrap();
         let (secret, snapshot, xmin): (Vec<u8>, String, String) = sqlx::query_as(
             "select secret, s::text, pg_snapshot_xmin(s)::text from graph.event_cursor_key \
              cross join (select pg_current_snapshot() as s) snapshot",
@@ -432,13 +458,15 @@ mod pg_tests {
         .append_bytes(&mut legacy_bytes);
         let legacy = json!(seal(&key, "reader", legacy_bytes).unwrap());
         let start = poll(&db, "reader", None, 100).await;
-        let outside = poll(&db, "outside", None, 100).await;
         assert_eq!(start["items"], json!([]));
+        let initial = decode(&key, "reader/human", start["cursor"].as_str().unwrap()).unwrap();
+        let pre_circle = json!(encode(&key, "reader", &initial, false).unwrap());
 
         let fast_id: String = sqlx::query_scalar(
-            "insert into graph.node (kind, key) values ('project', 'fast') returning id::text",
+            "insert into graph.node (kind,key,circle_labels,writer_circle)
+             values ('project','fast',array['home'],'home') returning scope_id::text",
         )
-        .fetch_one(&db)
+        .fetch_one(&owner)
         .await
         .unwrap();
         let (page, resumed) = tokio::join!(
@@ -447,6 +475,24 @@ mod pg_tests {
         );
         assert_eq!(page["items"][0]["nodeId"], fast_id);
         assert_eq!(resumed["items"][0]["nodeId"], fast_id);
+        let upgraded = poll(&db, "reader", Some(&pre_circle), 1).await;
+        assert_eq!(upgraded["items"][0]["nodeId"], fast_id);
+        for cursor in [&upgraded["cursor"], &upgraded["items"][0]["cursor"]] {
+            let cursor = cursor.as_str().unwrap();
+            assert!(decode(&key, "reader/human", cursor).is_ok());
+            assert!(decode(&key, "reader", cursor).is_err());
+        }
+        for cursor in [
+            &pre_circle,
+            &legacy,
+            &upgraded["cursor"],
+            &json!("v2.invalid"),
+        ] {
+            assert!(matches!(
+                try_poll(&db, "other", Some(cursor), 1).await,
+                Err(AppError::Client(StatusCode::BAD_REQUEST, _))
+            ));
+        }
         assert!(
             resumed["cursor"]
                 .as_str()
@@ -454,11 +500,14 @@ mod pg_tests {
                 .starts_with(CURSOR_PREFIX)
         );
 
-        let mut rolled_back = db.begin().await.unwrap();
-        sqlx::query("insert into graph.node (kind, key) values ('project', 'rolled-back')")
-            .execute(&mut *rolled_back)
-            .await
-            .unwrap();
+        let mut rolled_back = owner.begin().await.unwrap();
+        sqlx::query(
+            "insert into graph.node (kind,key,circle_labels,writer_circle)
+            values ('project','rolled-back',array['home'],'home')",
+        )
+        .execute(&mut *rolled_back)
+        .await
+        .unwrap();
         rolled_back.rollback().await.unwrap();
         slow.commit().await.unwrap();
         let next = poll(&db, "reader", Some(&page["items"][0]["cursor"]), 100).await;
@@ -471,9 +520,9 @@ mod pg_tests {
 
         // An older server delivered the slow write first. Its cursor must still find fast.
         let (xid, id): (String, i64) =
-            sqlx::query_as("select xid::text, id from graph.event where node_id::text = $1")
+            sqlx::query_as("select e.xid::text,e.id from graph.event e join graph.node n on e.node_id=n.id where n.scope_id::text=$1")
                 .bind(&late_id)
-                .fetch_one(&db)
+                .fetch_one(&owner)
                 .await
                 .unwrap();
         let mut legacy_bytes = Vec::new();
@@ -488,16 +537,24 @@ mod pg_tests {
         assert_eq!(resumed["items"].as_array().unwrap().len(), 1);
         assert_eq!(resumed["items"][0]["nodeId"], fast_id);
 
-        let fixture = PgPool::connect(&scoped_uri).await.unwrap();
-        let mut writer = tx::begin(&fixture, &Actor::seed("seed:graph-events"))
+        let outside = poll(&db, "outside", None, 100).await;
+        let other = poll(&db, "other", None, 100).await;
+        let mut writer = tx::begin(&owner, &Actor::seed("seed:graph-events"))
             .await
             .unwrap();
         sqlx::raw_sql(
             "insert into public.tickets (project, code, summary) values ('sample', 'edge-source', 'Task'); \
-             with n as (insert into graph.node (kind, key) values ('meeting_series','private') returning id) \
+             update graph.node set circle_labels=array['home'],writer_circle='home' \
+             where (kind,key)=('project','sample'); \
+             update graph.node n set circle_labels=array['meetings'],writer_circle='meetings' \
+             from graph.ticket gt join public.tickets t on gt.ticket_seq=t.seq \
+             where n.id=gt.node_id and t.code='edge-source'; \
+             with n as (insert into graph.node (kind,key,circle_labels,writer_circle) \
+               values ('meeting_series','private',array['meetings'],'meetings') returning id) \
              insert into graph.meeting_series (series, node_id, title, readers, properties) \
-             select 'private', id, 'Private', array['reader','colleague'], '[]' from n; \
-             with n as (insert into graph.node (kind, key) values ('meeting','private:first') returning id) \
+             select 'private', id, 'Private', array['reader','colleague','outside'], '[]' from n; \
+             with n as (insert into graph.node (kind,key,circle_labels,writer_circle) \
+               values ('meeting','private:first',array['meetings'],'meetings') returning id) \
              insert into graph.meeting_occurrence (series, occurrence, node_id, title, starts_at, properties) \
              select 'private', 'first', id, 'Private', now(), '[]' from n; \
              insert into graph.edge (src, src_kind, rel, dst, dst_kind) \
@@ -515,35 +572,54 @@ mod pg_tests {
                 .any(|e| e["kind"] == "edge")
         );
         let denied = poll(&db, "outside", Some(&outside["cursor"]), 100).await;
+        let project_id: String = sqlx::query_scalar(
+            "select scope_id::text from graph.node where (kind,key)=('project','sample')",
+        )
+        .fetch_one(&owner)
+        .await
+        .unwrap();
         assert!(
             denied["items"]
                 .as_array()
                 .unwrap()
                 .iter()
+                .any(|e| e["nodeId"] == project_id)
+        );
+        assert!(
+            denied["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|e| e["kind"] == "node" && e["nodeId"] == project_id)
+        );
+        let denied_by_source = poll(&db, "other", Some(&other["cursor"]), 100).await;
+        assert!(
+            denied_by_source["items"]
+                .as_array()
+                .unwrap()
+                .iter()
                 .all(|e| e["kind"] == "node")
         );
-        // The ticket also creates its project node. The series, meeting and edge stay hidden.
-        assert_eq!(denied["items"].as_array().unwrap().len(), 4);
-        fixture.close().await;
 
         let colleague = poll(&db, "colleague", None, 100).await;
-        let mut reader = tx::begin(
-            &db,
-            &Actor {
-                id: "user:reader".into(),
-                kind: "human".into(),
-                meta: None,
-            },
-        )
-        .await
-        .unwrap();
-        let transcript_id: String = sqlx::query_scalar(
+        let mut writer = tx::begin(&owner, &Actor::seed("seed:graph-events"))
+            .await
+            .unwrap();
+        let transcript_key: i64 = sqlx::query_scalar(
             "insert into graph.meeting_capture (series, occurrence, external_id, source, segments, private_owner)
              values ('private', 'first', 'personal', 'personal',
                '[{\"start_ms\":0,\"end_ms\":1,\"text\":\"personal\"}]', 'user:reader')
-             returning node_id::text",
+             returning node_id",
         )
-        .fetch_one(&mut *reader)
+        .fetch_one(&mut *writer)
+        .await
+        .unwrap();
+        let transcript_id: String = sqlx::query_scalar(
+            "update graph.node set circle_labels=array['meetings'],writer_circle='meetings'
+             where id=$1 returning scope_id::text",
+        )
+        .bind(transcript_key)
+        .fetch_one(&mut *writer)
         .await
         .unwrap();
         sqlx::query(
@@ -551,10 +627,10 @@ mod pg_tests {
              select 'private', 'first', seq, 'discussed_in', 'personal', 0
              from public.tickets where code = 'edge-source'",
         )
-        .execute(&mut *reader)
+        .execute(&mut *writer)
         .await
         .unwrap();
-        reader.commit().await.unwrap();
+        writer.commit().await.unwrap();
         let personal = poll(&db, "reader", Some(&allowed["cursor"]), 100).await;
         let personal = personal["items"].as_array().unwrap();
         for kind in ["transcript", "edge"] {
@@ -578,8 +654,8 @@ mod pg_tests {
         .await
         .unwrap();
         let private_event_count: i64 =
-            sqlx::query_scalar("select count(*) from graph.event where node_id::text = $1")
-                .bind(&transcript_id)
+            sqlx::query_scalar("select count(*) from graph.event where node_id=$1")
+                .bind(transcript_key)
                 .fetch_one(&mut *teammate)
                 .await
                 .unwrap();
@@ -587,16 +663,9 @@ mod pg_tests {
         teammate.commit().await.unwrap();
 
         let before_teams = poll(&db, "colleague", None, 100).await;
-        let mut worker = tx::begin(
-            &db,
-            &Actor {
-                id: "hub-meetings".into(),
-                kind: "service:hub-meetings".into(),
-                meta: None,
-            },
-        )
-        .await
-        .unwrap();
+        let mut worker = tx::begin(&owner, &Actor::seed("seed:graph-events"))
+            .await
+            .unwrap();
         let teams_parts: Vec<i64> = sqlx::query_scalar(
             "insert into graph.meeting_capture (series, occurrence, external_id, source, segments)
              values ('private', 'first', 'part-a', 'teams', '[]'),
@@ -605,8 +674,18 @@ mod pg_tests {
         .fetch_all(&mut *worker)
         .await
         .unwrap();
+        sqlx::query("update graph.node set circle_labels=array['meetings'],writer_circle='meetings' where id=any($1)")
+            .bind(&teams_parts)
+            .execute(&mut *worker)
+            .await
+            .unwrap();
+        let canonical: String =
+            sqlx::query_scalar("select scope_id::text from graph.node where id=$1")
+                .bind(teams_parts.iter().min().unwrap())
+                .fetch_one(&mut *worker)
+                .await
+                .unwrap();
         worker.commit().await.unwrap();
-        let canonical = teams_parts.iter().min().unwrap().to_string();
         let teams_events = poll(&db, "colleague", Some(&before_teams["cursor"]), 100).await;
         let transcript_events: Vec<_> = teams_events["items"]
             .as_array()
@@ -617,31 +696,91 @@ mod pg_tests {
             .collect();
         assert_eq!(transcript_events, [&json!(canonical), &json!(canonical)]);
 
+        let reader_before_evidence = poll(&db, "reader", None, 100).await;
+        let colleague_before_evidence = poll(&db, "colleague", None, 100).await;
+        let mut writer = tx::begin(&owner, &Actor::seed("seed:graph-events"))
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "insert into graph.meeting_capture (series, occurrence, external_id, source, segments)
+             values ('private', 'first', 'restricted-part', 'teams',
+               '[{\"start_ms\":0,\"end_ms\":1,\"text\":\"restricted\"}]');
+             update graph.node n set circle_labels=array['source'],writer_circle='source'
+             from graph.meeting_capture c where n.id=c.node_id and c.external_id='restricted-part';
+             insert into graph.meeting_ticket (series, occurrence, ticket_seq, relation, capture_id, segment_index)
+             select 'private', 'first', seq, 'discussed_in', 'restricted-part', 0
+             from public.tickets where code='edge-source';",
+        )
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+        writer.commit().await.unwrap();
+        let visible_evidence =
+            poll(&db, "reader", Some(&reader_before_evidence["cursor"]), 100).await;
+        assert!(
+            visible_evidence["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["kind"] == "edge")
+        );
+        let hidden_evidence = poll(
+            &db,
+            "colleague",
+            Some(&colleague_before_evidence["cursor"]),
+            100,
+        )
+        .await;
+        assert_eq!(hidden_evidence["items"], json!([]));
+
         sqlx::raw_sql(
             "select public.import_document_repositories('[{\"repo\":\"acme/widget\",\"project\":\"sample\",\"caller\":\"docs-widget\"}]'); \
              insert into public.documents (repo,path,role,title,body,sha256,created_at,synced_at) \
-             values ('acme/widget','docs/spec.md','spec','Before','x','digest',now(),now());",
+             values ('acme/widget','docs/spec.md','spec','Before','x','digest',now(),now()); \
+             update graph.node n set circle_labels=array['meetings'],writer_circle='meetings' from graph.document d \
+             where n.id=d.node_id and (d.repo,d.path)=('acme/widget','docs/spec.md');",
         )
-        .execute(&db)
+        .execute(&owner)
         .await
         .unwrap();
         let document_id: String = sqlx::query_scalar(
-            "select node_id::text from graph.document where repo = 'acme/widget' and path = 'docs/spec.md'",
+            "select n.scope_id::text from graph.document d join graph.node n on n.id=d.node_id \
+             where (d.repo,d.path)=('acme/widget','docs/spec.md')",
         )
-        .fetch_one(&db)
+        .fetch_one(&owner)
         .await
         .unwrap();
         let before_edit = poll(&db, "reader", None, 100).await;
         sqlx::query("update public.documents set title = 'After' where repo = 'acme/widget' and path = 'docs/spec.md'")
-            .execute(&db)
+            .execute(&owner)
             .await
             .unwrap();
         let edited = poll(&db, "reader", Some(&before_edit["cursor"]), 100).await;
         assert_eq!(edited["items"].as_array().unwrap().len(), 1);
         assert_eq!(edited["items"][0]["nodeId"], document_id);
 
-        let owner = PgPool::connect(&scoped_uri).await.unwrap();
         assert_planning_events(&db, &owner).await;
+
+        let stale_position = Position {
+            delivered: i64::MAX,
+            legacy: None,
+        };
+        let stale_pre_circle = json!(encode(&key, "reader", &stale_position, false).unwrap());
+        let stale = poll(&db, "reader", Some(&stale_pre_circle), 100).await;
+        assert_eq!(stale["items"], json!([]));
+        let cursor = decode(&key, "reader/human", stale["cursor"].as_str().unwrap()).unwrap();
+        assert_eq!(cursor.delivered, stale_position.delivered);
+
+        sqlx::query("delete from graph.circle_member where principal='user:reader'")
+            .execute(&owner)
+            .await
+            .unwrap();
+        for cursor in [&edited["cursor"], &pre_circle] {
+            assert!(matches!(
+                try_poll(&db, "reader", Some(cursor), 100).await,
+                Err(AppError::Client(StatusCode::FORBIDDEN, _))
+            ));
+        }
         owner.close().await;
         db.close().await;
         sqlx::query(&format!("drop database {name}"))

@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use super::*;
-use crate::{app, callers, ticket_seed};
+use crate::{callers, pg_tests::legacy_app, ticket_seed};
 
 const SITE: &str = "0f1e2d3c-0000-4000-8000-000000000001";
 const WEB: &str = "web-sprint-fixture-secret-synthetic-material";
@@ -171,7 +171,7 @@ async fn jira_sprint_graph_reconciles_source_membership() {
     .await
     .unwrap();
     let callers = callers::CallerSet::new([("hub-web", WEB), ("hub-meetings", MEETING)]).unwrap();
-    let hub = app(db.clone(), callers::Callers::from_set(callers));
+    let hub = legacy_app(db.clone(), callers::Callers::from_set(callers));
 
     let phase = Arc::new(AtomicU8::new(0));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
