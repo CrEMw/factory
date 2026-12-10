@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
-use sqlx::{PgPool, Postgres, Transaction, postgres::PgPoolOptions};
+use sqlx::{PgPool, Postgres, Transaction};
 
-use crate::{graph, migrations, tx};
+use crate::{graph, migrations, pg_tests, tx};
 
 async fn editor(db: &PgPool, id: &str, kind: &str) -> Transaction<'static, Postgres> {
     tx::begin(
@@ -50,21 +50,15 @@ async fn ontology_edits_require_independent_grants_and_isolate_circle_fields() {
     let (base, _) = uri.rsplit_once('/').unwrap();
     let uri = format!("{base}/{database}");
     let owner = PgPool::connect(&uri).await.unwrap();
-    migrations::baseline().run(&owner).await.unwrap();
+    pg_tests::historical_migrator(migrations::baseline())
+        .run(&owner)
+        .await
+        .unwrap();
     sqlx::query("select public.seed_instance('acme', 'Etc/UTC', 20, null, '{}')")
         .execute(&owner)
         .await
         .unwrap();
-    let runtime = PgPoolOptions::new()
-        .after_connect(|conn, _| {
-            Box::pin(async move {
-                sqlx::query("set role hub").execute(conn).await?;
-                Ok(())
-            })
-        })
-        .connect(&uri)
-        .await
-        .unwrap();
+    let runtime = pg_tests::historical_runtime(&uri).await;
 
     let mut outsider = editor(&runtime, "user:bob", "agent").await;
     assert_eq!(scopes(&mut outsider).await, json!([]));

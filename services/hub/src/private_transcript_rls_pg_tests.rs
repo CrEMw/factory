@@ -1,7 +1,7 @@
 use axum::{Json, extract::State};
-use sqlx::{PgPool, Postgres, Transaction, postgres::PgPoolOptions};
+use sqlx::{PgPool, Postgres, Transaction};
 
-use crate::{graph, migrations, tx};
+use crate::{graph, migrations, pg_tests, tx};
 
 async fn reader(db: &PgPool, kind: &str, id: &str) -> Transaction<'static, Postgres> {
     tx::begin(
@@ -29,7 +29,10 @@ async fn private_transcript_and_graph_rls_enforce_the_reader_and_both_endpoints(
     let (base, _) = uri.rsplit_once('/').unwrap();
     let uri = format!("{base}/{database}");
     let owner = PgPool::connect(&uri).await.unwrap();
-    migrations::baseline().run(&owner).await.unwrap();
+    pg_tests::historical_migrator(migrations::baseline())
+        .run(&owner)
+        .await
+        .unwrap();
     let mut setup = tx::begin(&owner, &tx::Actor::seed("seed:privacy-fixture"))
         .await
         .unwrap();
@@ -53,16 +56,7 @@ async fn private_transcript_and_graph_rls_enforce_the_reader_and_both_endpoints(
     ).execute(&mut *setup).await.unwrap();
     setup.commit().await.unwrap();
 
-    let runtime = PgPoolOptions::new()
-        .after_connect(|conn, _| {
-            Box::pin(async move {
-                sqlx::query("set role hub").execute(conn).await?;
-                Ok(())
-            })
-        })
-        .connect(&uri)
-        .await
-        .unwrap();
+    let runtime = pg_tests::historical_runtime(&uri).await;
     let active: (bool, bool) = sqlx::query_as(
         "select row_security_active('graph.node'), row_security_active('graph.edge')",
     )

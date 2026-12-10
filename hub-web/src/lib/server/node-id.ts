@@ -93,6 +93,14 @@ function decodeBigint(id: string): bigint | undefined {
   }
 }
 
+export function decodeNodeLookupId(id: unknown, scoped: boolean): string {
+  if (scoped && typeof id === 'string') {
+    const historical = decodeBigint(id);
+    if (historical !== undefined) return historical.toString();
+  }
+  return decodeNodeId(id, scoped);
+}
+
 export function decodeNodeId(id: unknown, scoped: boolean): string {
   if (typeof id !== 'string') throw new GraphQLError('Invalid node ID');
   if (!scoped) {

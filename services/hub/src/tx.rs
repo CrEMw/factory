@@ -8,11 +8,10 @@
 //! hub-web claims a human or an agent with the [`ACTOR_HEADER`] and [`ACTOR_KIND_HEADER`] headers: `human` only for
 //! a form action with a live page session, `agent` for any MCP call. Other callers may not claim `human` or
 //! `agent` (403): their kind is `service:<name>` and the actor is their name. hub-web without headers (a form without a session) writes as
-//! `service:hub-web`. In open mode (local run without secrets, caller `unauthenticated`) the headers
-//! are trusted the same way as from hub-web: there is nobody to verify.
+//! `service:hub-web`. Legacy fixtures also use an unauthenticated caller to exercise the old API.
 //!
 //! Write provenance: with `human` or `agent` hub-web may add [`ACTOR_META_HEADER`], a JSON object (for an agent its OAuth
-//! client and the `claim` the agent states: model, effort, ultracode, session, why). The first command also sets
+//! client and the `claim` the agent states: model, effort, ultracode, session, why). The transaction also sets
 //! `hub.actor_meta`, which the `meta` column of `ticket_change`, `plan.ticket_estimate` and `plan.ticket_wsjf` takes as
 //! its default (1001_actor_meta.sql). The hub adds `owner`: the person handle bound to the actor's login
 //! (`graph.person_login`, actor `user:<id>`), stamped at write time; an agent without a bound owner gets `owner: null`
@@ -264,18 +263,64 @@ pub async fn begin(db: &PgPool, actor: &Actor) -> Result<Transaction<'static, Po
     Ok(tx)
 }
 
-/// Sets actor, kind and meta in one command; returns the owner: the live person handle bound to a `human` or `agent`
-/// actor `user:<id>` (other kinds have none).
+pub(crate) async fn begin_graph(
+    db: &PgPool,
+    actor: &Actor,
+) -> Result<Transaction<'static, Postgres>, AppError> {
+    let mut tx = begin(db, actor).await?;
+    require_graph_scope(&mut tx).await?;
+    Ok(tx)
+}
+
+/// Check policy and membership in the transaction that will read or write graph records.
+pub(crate) async fn require_graph_scope(
+    tx: &mut Transaction<'_, Postgres>,
+) -> Result<(), AppError> {
+    #[cfg(test)]
+    if crate::pg_tests::replaying_history(tx).await? {
+        return Ok(());
+    }
+    let allowed: bool = sqlx::query_scalar(
+        "select graph.scope_ready() and cardinality(graph.visible_circles()) > 0",
+    )
+    .fetch_one(&mut **tx)
+    .instrument(telemetry::db_span("check graph scope"))
+    .await
+    .context("check graph scope")?;
+    if !allowed {
+        return Err(AppError::Client(
+            StatusCode::FORBIDDEN,
+            "graph access is not authorized",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) async fn set_identity(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &Actor,
+) -> anyhow::Result<()> {
+    sqlx::query("select set_config('hub.actor', $1, true), set_config('hub.actor_kind', $2, true)")
+        .bind(&actor.id)
+        .bind(&actor.kind)
+        .execute(&mut **tx)
+        .instrument(telemetry::db_span("set actor identity"))
+        .await
+        .context("set actor identity")?;
+    Ok(())
+}
+
+/// Set the identity before resolving its owner, so the owner lookup uses the actor's row policies.
 pub async fn set_actor(
     tx: &mut Transaction<'_, Postgres>,
     actor: &Actor,
 ) -> anyhow::Result<Option<String>> {
+    set_identity(tx, actor).await?;
     sqlx::query_scalar(
         "with o as (select case when $2 in ('human', 'agent') then \
            (select l.handle from graph.person_login l where l.account = public.instance_account() \
               and $1 like 'user:%' and l.user_id = substr($1, 6) and l.retired_at is null) end as handle) \
-         select o.handle from o, lateral (select set_config('hub.actor', $1, true), set_config('hub.actor_kind', $2, true), \
-           set_config('hub.actor_meta', case when $2 in ('human', 'agent') then coalesce(nullif( \
+         select o.handle from o, lateral (select set_config('hub.actor_meta', case when $2 in ('human', 'agent') then coalesce(nullif( \
              coalesce($3::text::jsonb, '{}') || case when o.handle is not null then jsonb_build_object('owner', o.handle) \
                when $2 = 'agent' then '{\"owner\": null, \"owner_unbound\": true}' else '{}' end, \
              '{}')::text, '') else '' end, true)) s",

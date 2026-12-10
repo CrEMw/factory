@@ -114,7 +114,7 @@ fn db_error(error: sqlx::Error) -> AppError {
 }
 
 async fn begin(db: &PgPool, actor: &Actor) -> Result<Tx<'static>, AppError> {
-    let mut tx = tx::begin(db, actor).await?;
+    let mut tx = tx::begin_graph(db, actor).await?;
     sqlx::query("select set_config('hub.handoff_write', 'on', true)")
         .execute(&mut *tx)
         .await

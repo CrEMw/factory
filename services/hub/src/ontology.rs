@@ -3,8 +3,8 @@
 use anyhow::Context;
 use axum::{Extension, Json, extract::State, http::StatusCode};
 use serde::Deserialize;
-use serde_json::Value;
-use sqlx::{PgPool, types::Json as DbJson};
+use serde_json::{Value, json};
+use sqlx::{PgPool, Postgres, Transaction, types::Json as DbJson};
 use tracing::Instrument;
 
 use crate::{
@@ -15,7 +15,20 @@ use crate::{
 };
 
 pub(crate) const PATH: &str = "/api/ontology";
+pub(crate) const CIRCLE_POLICY_PATH: &str = "/api/ontology/circle-policy";
 pub(crate) const EDIT_BODY_LIMIT: usize = 64 * 1024;
+
+async fn circle_policy_revision(tx: &mut Transaction<'_, Postgres>) -> anyhow::Result<Option<i32>> {
+    #[cfg(test)]
+    if crate::pg_tests::replaying_history(tx).await? {
+        return Ok(None);
+    }
+    sqlx::query_scalar("select graph.circle_policy_revision()")
+        .fetch_one(&mut **tx)
+        .instrument(telemetry::db_span("read circle policy revision"))
+        .await
+        .context("read circle policy revision")
+}
 
 /// A single snapshot of the type catalog. It does not read node or edge instances.
 pub(crate) async fn get(
@@ -24,16 +37,28 @@ pub(crate) async fn get(
     actor: Actor,
 ) -> Result<Json<Value>, AppError> {
     let (mut tx, reader) = meetings::read_scope(&db, &caller, &actor).await?;
-    if reader.is_none() {
-        return Err(AppError::Client(
-            StatusCode::FORBIDDEN,
-            "a verified sign-in is required",
-        ));
+    reader.ok_or(AppError::Client(
+        StatusCode::FORBIDDEN,
+        "a verified sign-in is required",
+    ))?;
+    let revision = circle_policy_revision(&mut tx).await?;
+    if let Err(error) = tx::require_graph_scope(&mut tx).await {
+        let Some(revision) =
+            revision.filter(|_| matches!(&error, AppError::Client(StatusCode::FORBIDDEN, _)))
+        else {
+            return Err(error);
+        };
+        tx.commit().await.context("close circle policy snapshot")?;
+        return Ok(Json(json!({
+            "scoped": true, "control_only": true, "circle_policy_revision": revision,
+            "node_kinds": [], "edge_types": []
+        })));
     }
     let catalog = sqlx::query_scalar(&format!(
         r#"
         select jsonb_build_object(
             'scoped', graph.scoped(),
+            'circle_policy_revision', $1::integer,
             'circles', graph.visible_circles(),
             'edit_scopes', graph.ontology_edit_scopes(),
             'node_kinds', (
@@ -90,6 +115,7 @@ pub(crate) async fn get(
             "false"
         },
     ))
+    .bind(revision)
     .fetch_one(&mut *tx)
     .instrument(telemetry::db_span("select ontology catalog"))
     .await
@@ -137,7 +163,7 @@ pub(crate) async fn apply(
         StatusCode::FORBIDDEN,
         "a verified sign-in is required",
     ))?;
-    let mut tx = tx::begin(&db, &actor).await?;
+    let mut tx = tx::begin_graph(&db, &actor).await?;
     let result = sqlx::query_scalar("select graph.apply_ontology($1, $2, $3)")
         .bind(input.scope)
         .bind(input.expected_revision)
@@ -146,6 +172,58 @@ pub(crate) async fn apply(
         .await
         .map_err(edit_error)?;
     tx.commit().await.map_err(edit_error)?;
+    Ok(Json(result))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CirclePolicyEdit {
+    expected_revision: i32,
+    request_key: String,
+    policy: Value,
+}
+
+fn policy_error(error: sqlx::Error) -> AppError {
+    if let Some(cause) = error.as_database_error() {
+        match cause.code().as_deref() {
+            Some("GRDEN" | "42501") => {
+                return AppError::Client(
+                    StatusCode::FORBIDDEN,
+                    "circle policy change not authorized",
+                );
+            }
+            Some("GRCFL" | "23505") => {
+                return AppError::Client(
+                    StatusCode::CONFLICT,
+                    "circle policy revision or request conflict",
+                );
+            }
+            Some("22023" | "GRCIR") => return bad("invalid circle policy"),
+            _ => (),
+        }
+    }
+    anyhow::Error::new(error)
+        .context("apply circle policy")
+        .into()
+}
+
+pub(crate) async fn apply_circle_policy(
+    State(db): State<PgPool>,
+    Extension(caller): Extension<Caller>,
+    actor: Actor,
+    Json(input): Json<CirclePolicyEdit>,
+) -> Result<Json<Value>, AppError> {
+    crate::graph_records::check_writer(&caller, &actor)?;
+    let mut tx = tx::begin(&db, &actor).await?;
+    let result = sqlx::query_scalar("select graph.apply_circle_policy($1, $2, $3)")
+        .bind(input.expected_revision)
+        .bind(input.request_key)
+        .bind(DbJson(input.policy))
+        .fetch_one(&mut *tx)
+        .instrument(telemetry::db_span("apply circle policy"))
+        .await
+        .map_err(policy_error)?;
+    tx.commit().await.map_err(policy_error)?;
     Ok(Json(result))
 }
 

@@ -57,6 +57,46 @@ function fixture(): GraphqlContext {
   };
 }
 
+test('circle policy bootstrap generates a control-only schema and normalizes record IDs', async () => {
+  const context = fixture();
+  const scopedEdgeId = 'c2120fa8-ddc3-401a-b247-6ba9756c00fe';
+  context.request = async (method, path, body) => {
+    assert.equal(method, 'POST');
+    assert.equal(path, '/api/ontology/circle-policy');
+    assert.deepEqual(JSON.parse(JSON.stringify(body)), { expected_revision: 0, request_key: 'initial-policy', policy: {
+      circles: [{ id: 'home', home: true }],
+      classifyNodes: [{ recordId: '5998', circleLabels: ['home'], writerCircle: 'home' }],
+      classifyEdges: [{ recordId: '10', circleLabels: ['home'], writerCircle: 'home' },
+        { recordId: scopedEdgeId, circleLabels: ['home'], writerCircle: 'home' }]
+    } });
+    return { revision: 1 };
+  };
+  const schema = createGraphqlSchema({ scoped: true, control_only: true, circle_policy_revision: 0,
+    node_kinds: [], edge_types: [] });
+  assert.deepEqual(Object.keys(schema.getQueryType()!.getFields()), ['ontology']);
+  assert.deepEqual(Object.keys(schema.getMutationType()!.getFields()), ['graphCommand']);
+  assert.equal(schema.getSubscriptionType(), undefined);
+  assert.equal(schema.getType('Node'), undefined);
+  const catalog = await graphql({ schema, source: '{ ontology { circlePolicyRevision commands { name } } }' });
+  assert.deepEqual(JSON.parse(JSON.stringify(catalog.data)), { ontology: {
+    circlePolicyRevision: 0, commands: [{ name: 'applyCirclePolicy' }]
+  } });
+  const change = await graphql({ schema, contextValue: context, source: `mutation {
+    graphCommand(input: { applyCirclePolicy: { expectedRevision: 0, requestKey: "initial-policy", policy: {
+      circles: [{ id: "home", home: true }],
+      classifyNodes: [{ recordId: "5ve", circleLabels: ["home"], writerCircle: "home" }],
+      classifyEdges: [{ recordId: "A", circleLabels: ["home"], writerCircle: "home" },
+        { recordId: "${encodeNodeId(scopedEdgeId)}", circleLabels: ["home"], writerCircle: "home" }]
+    } } }) { applyCirclePolicy { revision } }
+  }` });
+  assert.equal(change.errors, undefined);
+  assert.deepEqual(JSON.parse(JSON.stringify(change.data)), { graphCommand: { applyCirclePolicy: { revision: 1 } } });
+  const ordinary = createGraphqlSchema({ ...ontology, scoped: true, circle_policy_revision: null });
+  assert.equal(ordinary.getMutationType()?.getFields().graphCommand, undefined);
+  const allowed = await graphql({ schema: ordinary, source: '{ ontology { circlePolicyRevision } }' });
+  assert.deepEqual(JSON.parse(JSON.stringify(allowed.data)), { ontology: { circlePolicyRevision: null } });
+});
+
 test('ontology editors can submit a declarative change through the GraphQL mutation', async () => {
   const definitions = { edgeTypes: [{ label: 'product_owner', from: 'person', to: 'project' }] };
   const context = fixture();
@@ -229,6 +269,29 @@ test('a UUID with an old RFC spelling gets a distinct canonical Crockford ID', (
   assert.equal(encodeNodeId(maxUuid), maxEncoded);
   assert.equal(decodeNodeId(maxEncoded, true), maxUuid);
   assert.throws(() => decodeNodeId(`8${'Z'.repeat(25)}`, true), /Invalid node ID/);
+});
+
+test('scoped GraphQL reads accept historical integer IDs as aliases', async () => {
+  const scopedId = '11223344-5566-4777-8888-001122334455';
+  const paths: string[] = [];
+  const contextValue: GraphqlContext = {
+    ...fixture(),
+    async request(_, path) {
+      paths.push(path);
+      const { searchParams } = new URL(path, 'https://example.com');
+      return searchParams.get('id') === '5998'
+        ? { items: [{ id: scopedId, name: 'Meeting', label: 'meeting', properties: {} }], total: 1 }
+        : { items: [], total: 0 };
+    }
+  };
+  const result = await graphql({ schema: createGraphqlSchema({ ...ontology, scoped: true }), contextValue,
+    source: '{ node(id: "5ve") { id } edges(node: "AAAAAAAAAALW4") { total } }' });
+  assert.equal(result.errors, undefined);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.data)), {
+    node: { id: encodeNodeId(scopedId) }, edges: { total: 0 }
+  });
+  assert.ok(paths.some((path) => path.includes('id=5998')));
+  assert.ok(paths.some((path) => path.includes('node=5998')));
 });
 
 test('fragments, variables and directives select graph data through its scoped endpoints', async () => {

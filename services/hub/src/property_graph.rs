@@ -4,7 +4,6 @@ use anyhow::Context;
 use axum::{
     Extension, Json,
     extract::{Query, State},
-    http::StatusCode,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -70,8 +69,10 @@ const PROJECTED: &str = "
     where a.canonical_id is null or a.canonical_id = v.id
 ), node_filter as (
     select coalesce((
-        select canonical.public_id from visible source join node_aliases a on a.source_id = source.id
-        join visible canonical on canonical.id = a.canonical_id where source.public_id = $5
+        select coalesce(canonical.public_id, source.public_id)
+        from visible source left join node_aliases a on a.source_id = source.id
+        left join visible canonical on canonical.id = a.canonical_id
+        where source.public_id = $5 or source.id::text = $5
     ), $5::text) as id
 )";
 
@@ -205,11 +206,7 @@ pub(crate) async fn get(
         ));
     }
     let (offset, limit) = meetings::bounds(filter.offset, filter.limit, 50, 100)?;
-    let (mut tx, reader) = meetings::read_scope(&db, &caller, &actor).await?;
-    let reader = reader.ok_or(AppError::Client(
-        StatusCode::FORBIDDEN,
-        "a verified sign-in is required",
-    ))?;
+    let (mut tx, reader) = meetings::read_graph_scope(&db, &caller, &actor).await?;
     let mut query = visible_nodes();
     query.push_str(PROJECTED);
     let (kind, node_filter) = match filter.kind {

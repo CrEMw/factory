@@ -340,7 +340,8 @@ mod pg_tests {
             ("hub-web", web_secret),
         ])
         .unwrap();
-        let app = crate::app(db.clone(), crate::callers::Callers::from_set(callers));
+        let app =
+            crate::pg_tests::legacy_app(db.clone(), crate::callers::Callers::from_set(callers));
         let call = |method, path: &str, user: Option<&str>, body: Value| {
             let (caller, secret) = if user.is_some() {
                 ("hub-web", web_secret)

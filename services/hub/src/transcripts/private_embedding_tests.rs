@@ -54,7 +54,7 @@ async fn private_embedding_only_updates_the_owners_unchanged_capture() {
     .await
     .unwrap();
     let callers = callers::CallerSet::new([("hub-web", WEB), ("hub-meetings", WORKER)]).unwrap();
-    let app = crate::app(db.clone(), callers::Callers::from_set(callers));
+    let app = crate::pg_tests::legacy_app(db.clone(), callers::Callers::from_set(callers));
     let call = |method, path: &str, user: Option<&str>, body: Value| {
         let (caller, secret) = if user.is_some() {
             ("hub-web", WEB)

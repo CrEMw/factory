@@ -14,9 +14,11 @@ export const hasChain = existsSync(new URL('services/hub/migrations/', root));
 export const migrationsDir =
   process.env.HUB_MIGRATIONS === 'baseline' || !hasChain ? 'services/hub/baseline/' : 'services/hub/migrations/';
 
-/** File names of the migrations in sqlx order (NNNN_name.sql; other files of the directory are not migrations). */
-export const migrationFiles = async () =>
-  (await readdir(new URL(migrationsDir, root))).filter((f) => /^\d+_.+\.sql$/.test(f)).sort();
+/** File names of the migrations in sqlx order, with an optional cutoff for historical replay. */
+export const migrationFiles = async (lastVersion = Infinity) =>
+  (await readdir(new URL(migrationsDir, root)))
+    .filter((f) => /^\d+_.+\.sql$/.test(f) && Number(f.split('_', 1)[0]) <= lastVersion)
+    .sort();
 
 /** The SQL text of one migration file. */
 export const migrationSql = (file) => readFile(new URL(migrationsDir + file, root), 'utf8');

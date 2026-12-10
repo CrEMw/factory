@@ -159,6 +159,7 @@ hub-web/src/lib/server/auth-pg.test.ts
 hub-web/src/lib/server/auth.ts
 hub-web/src/lib/server/browser-meetings.test.ts
 hub-web/src/lib/server/browser-meetings.ts
+hub-web/src/lib/server/graphql-circle-domain.ts
 hub-web/src/lib/server/graphql-content-domain.test.ts
 hub-web/src/lib/server/graphql-content-domain.ts
 hub-web/src/lib/server/graphql-domain.ts
@@ -270,6 +271,8 @@ services/hub/baseline/1026_project_flow.sql
 services/hub/baseline/1027_occurrence_write_grants.sql
 services/hub/baseline/1028_parent_record_writes.sql
 services/hub/baseline/1029_directory_person_identity.sql
+services/hub/baseline/1030_mandatory_circle_authorization.sql
+services/hub/baseline/1031_circle_policy_control.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/pg-schema.sql
@@ -340,6 +343,8 @@ services/hub/src/transcripts/private.rs
 services/hub/src/transcripts/private_embedding_tests.rs
 services/hub/src/transcripts/teams.rs
 services/hub/src/tx.rs
+services/hub/tests/circle_policy_mcp.sql
+services/hub/tests/mandatory_circle_authorization.sql
 services/rust-toolchain.toml
 tools/Dockerfile
 tools/canonical-bodies.sh

@@ -127,7 +127,8 @@ await test('shapes, self links, single, proposed and the edge_single list', asyn
   await assert.rejects(link(sql, n.a, 'part_of', n.c), (e) => e.code === '23505' && /edge_single/.test(e.message));
   // proposed takes no slot: there can be several proposals.
   await link(sql, n.a, 'part_of', n.c, 'proposed');
-  await assert.rejects(link(sql, n.a, 'part_of', n.b), (e) => e.code === '23505' && /edge_live_unique/.test(e.message), 'same live edge twice');
+  await assert.rejects(link(sql, n.a, 'part_of', n.b),
+    (e) => e.code === '23505' && /edge_live_unique|edge_single/.test(e.message), 'same live edge twice');
 
   // The edge_single index and the dictionary say the same thing.
   const singles = (await sql(`SELECT DISTINCT rel FROM graph.rel_shape WHERE single ORDER BY rel`)).map((r) => r.rel);

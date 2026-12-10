@@ -83,8 +83,9 @@ await test('a new assignee closes the old one with superseded in the same transa
     { key: 'alice', state: 'confirmed', live: false, close_reason: 'superseded', closed_by: 'user:1' },
     { key: 'bob', state: 'confirmed', live: true, close_reason: null, closed_by: null }
   ]);
-  // The same assignee a second time: exists by edge_live_unique, not a close and a new row.
-  await assert.rejects(assign(sql, a, bob), (e) => e.code === '23505' && /edge_live_unique/.test(e.message));
+  // The same assignee a second time violates both live-edge constraints and leaves the existing edge open.
+  await assert.rejects(assign(sql, a, bob), (e) => e.code === '23505' && /edge_live_unique|edge_single/.test(e.message));
+  assert.equal((await assignees(sql, a)).filter((r) => r.live).length, 1);
   // A proposal takes no slot and does not close the previous one; a person's confirmation closes it.
   await as('user:1', 'human');
   const p = await assign(sql, a, alice, 'proposed');

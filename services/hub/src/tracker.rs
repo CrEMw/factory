@@ -2183,7 +2183,7 @@ mod pg_tests {
         *t.token.lock().unwrap() = None;
         let cfg = t.cfg.clone();
         let t = Arc::new(t);
-        let hub = crate::app(db.clone(), crate::callers::Callers::default())
+        let hub = crate::pg_tests::legacy_app(db.clone(), crate::callers::Callers::default())
             .layer(Extension(Some(t.clone())));
         let call = |fit: Option<String>, body: &str| {
             let mut r =
@@ -2221,7 +2221,7 @@ mod pg_tests {
         assert_eq!(t.token.lock().unwrap().as_deref(), Some("fresh-token"));
         assert!(t.inbox.lock().unwrap()["WID-9"].created);
         // No tracker: 404.
-        let off = crate::app(db, crate::callers::Callers::default())
+        let off = crate::pg_tests::legacy_app(db, crate::callers::Callers::default())
             .layer(Extension(None::<Arc<Tracker>>));
         let req = axum::http::Request::post("/api/jira/tick")
             .body(axum::body::Body::empty())
