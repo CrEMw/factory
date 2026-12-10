@@ -284,6 +284,7 @@ services/hub/baseline/1035_node_anchored_circles.sql
 services/hub/baseline/1036_circle_team_roster.sql
 services/hub/baseline/1037_policy_virtual_team_registration.sql
 services/hub/baseline/1038_scoped_domain_api.sql
+services/hub/baseline/1039_circle_policy_seed.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/pg-schema.sql
@@ -313,6 +314,7 @@ services/hub/src/ccpm/next.rs
 services/hub/src/ccpm/schedule.rs
 services/hub/src/ccpm/tests.rs
 services/hub/src/ccpm/wsjf.rs
+services/hub/src/circle_policy_seed_pg_tests.rs
 services/hub/src/circles_pg_tests.rs
 services/hub/src/config.rs
 services/hub/src/delivery_graph.rs
