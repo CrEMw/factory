@@ -20,10 +20,15 @@ env:
   GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
 jobs:
   dagger:
-    if: github.repository == 'CrEMw/factory'
+    needs: jira-sprint-sync
+    if: always() && github.repository == 'CrEMw/factory'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
+      - name: Require the Aspire synchronization checks
+        env:
+          ASPIRE_RESULT: ${{ needs.jira-sprint-sync.result }}
+        run: test "$ASPIRE_RESULT" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -41,6 +46,37 @@ jobs:
         env:
           DAGGER_NO_NAG: "1"
         run: dagger call check --source=.
+
+  jira-sprint-sync:
+    if: github.repository == 'CrEMw/factory'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          dotnet-version: '10.0.x'
+      - name: Install Aspire 17
+        run: dotnet tool install --global Aspire.Cli --version 17.0.0
+      - name: Fetch Rust dependencies
+        working-directory: services
+        run: cargo fetch --locked
+      - name: Check Jira sprint synchronization with synthetic credentials and source
+        run: |
+          set -euo pipefail
+          apphost="$PWD/apphost/jira-sprint-sync-tests/apphost.cs"
+          start_log="$(mktemp)"
+          aspire start --isolated --non-interactive --apphost "$apphost" --format Json >"$start_log"
+          apphost_pid="$(sed -n '/^{/,$p' "$start_log" | jq -er .appHostPid)"
+          trap 'aspire stop --non-interactive --apphost "$apphost" --pid "$apphost_pid"' EXIT
+          for resource in sprint-graph jira-http jira-oauth; do
+            aspire wait "$resource" --status down --timeout 1200 --non-interactive --apphost "$apphost"
+            aspire logs "$resource" --non-interactive --apphost "$apphost"
+            aspire describe "$resource" --format Json --non-interactive --apphost "$apphost" |
+              jq -e '[.resources[] | select(.state == "Finished" and .exitCode == 0)] | length == 1'
+          done
 
   leak:
     if: github.repository == 'CrEMw/factory'

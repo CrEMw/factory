@@ -12,7 +12,8 @@ anyhow = "1"
 # base64url of the JWT, and the HTTP client opentelemetry-otlp already pulls in.
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 base64 = "0.22"
-reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["form", "rustls"] }
+restate-sdk = { version = "=0.13.0", default-features = false, features = ["http_server", "aws_lc_rs"] }
 axum = "0.8"
 chrono = { version = "0.4", default-features = false, features = ["serde"] }
 serde = { version = "1", features = ["derive"] }

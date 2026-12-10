@@ -17,6 +17,7 @@ SECURITY.md
 apphost/.gitignore
 apphost/apphost.mts
 apphost/eslint.config.mjs
+apphost/jira-sprint-sync-tests/apphost.cs
 apphost/package-lock.json
 apphost/package.json
 apphost/tsconfig.apphost.json
@@ -54,6 +55,7 @@ deploy/chart/templates/hub/db-podmonitor.tpl
 deploy/chart/templates/hub/db.yaml
 deploy/chart/templates/hub/delivery-sync.tpl
 deploy/chart/templates/hub/deployment.yaml
+deploy/chart/templates/hub/jira-sprints-service.tpl
 deploy/chart/templates/hub/meeting-sync.tpl
 deploy/chart/templates/hub/seed.yaml
 deploy/chart/templates/hub/service.yaml
@@ -81,6 +83,7 @@ deploy/overlay/templates/hub/db-podmonitor.tpl
 deploy/overlay/templates/hub/db.yaml
 deploy/overlay/templates/hub/delivery-sync.tpl
 deploy/overlay/templates/hub/deployment.yaml
+deploy/overlay/templates/hub/jira-sprints-service.tpl
 deploy/overlay/templates/hub/meeting-sync.tpl
 deploy/overlay/templates/hub/seed.yaml
 deploy/overlay/values.yaml
@@ -273,6 +276,8 @@ services/hub/baseline/1028_parent_record_writes.sql
 services/hub/baseline/1029_directory_person_identity.sql
 services/hub/baseline/1030_mandatory_circle_authorization.sql
 services/hub/baseline/1031_circle_policy_control.sql
+services/hub/baseline/1032_jira_sprint_source_access.sql
+services/hub/baseline/1033_jira_sprint_graph_write.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/pg-schema.sql
@@ -312,6 +317,9 @@ services/hub/src/graph_events.rs
 services/hub/src/graph_records.rs
 services/hub/src/graph_view.rs
 services/hub/src/handoffs.rs
+services/hub/src/jira_sprint_sync.rs
+services/hub/src/jira_sprint_sync_tests.rs
+services/hub/src/jira_sprint_workflow.rs
 services/hub/src/logins.rs
 services/hub/src/mailbox.rs
 services/hub/src/main.rs
@@ -335,7 +343,9 @@ services/hub/src/telemetry.rs
 services/hub/src/ticket_seed.rs
 services/hub/src/tracker.rs
 services/hub/src/tracker/sprints.rs
+services/hub/src/tracker/sprints/http_tests.rs
 services/hub/src/tracker/sprints/pg_tests.rs
+services/hub/src/tracker_oauth.rs
 services/hub/src/transcripts.rs
 services/hub/src/transcripts/graph.rs
 services/hub/src/transcripts/import.rs
@@ -344,6 +354,7 @@ services/hub/src/transcripts/private_embedding_tests.rs
 services/hub/src/transcripts/teams.rs
 services/hub/src/tx.rs
 services/hub/tests/circle_policy_mcp.sql
+services/hub/tests/jira_sprint_source_access.sql
 services/hub/tests/mandatory_circle_authorization.sql
 services/rust-toolchain.toml
 tools/Dockerfile

@@ -15,6 +15,8 @@ mod graph_events;
 mod graph_records;
 mod graph_view;
 mod handoffs;
+mod jira_sprint_sync;
+mod jira_sprint_workflow;
 mod logins;
 mod mailbox;
 mod meeting_grants;
@@ -37,6 +39,7 @@ mod seed;
 mod telemetry;
 mod ticket_seed;
 mod tracker;
+mod tracker_oauth;
 mod transcripts;
 mod tx;
 
@@ -857,10 +860,17 @@ async fn run() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("bind {addr}"))?;
     tracing::info!(%addr, version = env!("CARGO_PKG_VERSION"), "hub listening");
-    axum::serve(listener, app(db, callers))
-        .with_graceful_shutdown(shutdown())
-        .await
-        .context("serve")
+    let restate = jira_sprint_sync::serve(&db).await?;
+    let hub = axum::serve(listener, app(db, callers)).with_graceful_shutdown(shutdown());
+    if let Some((listener, restate)) = restate {
+        tokio::try_join!(async { hub.await.context("serve Hub") }, async {
+            restate.serve_with_cancel(listener, shutdown()).await;
+            Ok::<_, anyhow::Error>(())
+        })?;
+        Ok(())
+    } else {
+        hub.await.context("serve Hub")
+    }
 }
 
 // The runtime is built by hand: telemetry starts before it and flushes the rest after it.

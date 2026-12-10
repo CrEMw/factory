@@ -514,6 +514,9 @@ Set `deliverySync.suspend: true` before disabling the feature in an installation
 
 ### Tracker sync
 
+The Forge tracker below describes historical operation. In circle-scoped installations, use
+[scoped Jira sprint polling](#scoped-jira-sprint-polling) for a read-only sprint mirror.
+
 Two-way sync of hub tickets with the issues of an outside tracker; Jira Cloud is the only kind so far. It is off unless
 the seed directory has `tracker.toml` (in the chart: `hub.seed.files`); without the file no worker runs and the routes
 answer 404, so other installs are unaffected. Code: `services/hub/src/tracker.rs`, the outbox in
@@ -859,3 +862,58 @@ web:
   env:
     HUB_LOCALE: en
 ```
+
+## Scoped Jira sprint polling
+
+Factory can mirror one Jira board into one explicitly configured graph circle. This
+worker is disabled unless `HUB_JIRA_SPRINT_CONFIG` points to a TOML file. It uses
+a read-only Jira Cloud service account for the snapshot and separately verifies
+delegated Jira credentials before granting each Hub reader visibility. The Jira
+sprint data and ticket links require both current source proof and circle
+membership, including when accessed from MCP. The worker sends only GET requests to the
+Jira API.
+
+```toml
+bind = "0.0.0.0:9091"
+signing_keys = ["<Restate public request identity key>"]
+site = "00000000-0000-4000-8000-000000000001"
+board_id = 11
+circle = "engineering"
+service_credentials_file = "/var/run/factory/jira-sprints/service.json"
+
+[projects]
+WID = "widgets"
+
+[[readers]]
+principal = "alice"
+jira_account_id = "<verified Atlassian account ID>"
+token_file = "/var/run/factory/jira-sprints/alice.token"
+```
+
+The service credentials JSON file supplies `client_id` and `client_secret`. Each
+reader file supplies a rotating, delegated Jira access token for the verified
+Hub-to-Jira account binding. Provision those files through the installation's
+secret manager. Verify that readers can access `/myself`, the board, its sprints
+and sprint issues on the source. Authorize the service account only to read the
+selected data. The worker pins a reader token for each proof refresh. Proofs
+expire after ten minutes, and an unavailable or denied delegated source
+removes that reader's proof on the next completed refresh. Previously observed
+issues are checked again through Jira's issue search so an issue leaving the board
+does not by itself hide its history.
+
+For Helm, set `hub.jiraSprintSync.secretName` to an existing Secret in the
+installation namespace. Include `config.toml`, the service credentials JSON
+and the delegated token files as separate keys. The chart mounts the Secret
+read-only and creates the internal `hub-jira-sprints` service on port 9091.
+
+Register the private HTTP/2 endpoint with a request-signing Restate installation,
+then use its restricted ingress to invoke `JiraSprintSync/default/start`.
+The object polls every five minutes and recognizes `JiraSprintSync/default/stop`.
+An incomplete service snapshot leaves the last complete graph and membership
+history intact. Reclassify any existing Jira records with the circle-policy
+operator before attaching a previously populated source. A source already
+assigned to a different site, board, project mapping or circle requires an explicit migration.
+
+The test AppHost is `apphost/jira-sprint-sync-tests/apphost.cs`. Start it with
+Aspire 17 or newer. It supplies isolated PostgreSQL and starts the same
+synthetic HTTP and graph tests used in CI.
