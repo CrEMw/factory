@@ -109,12 +109,21 @@ test('hub refusals in human words; empty 404 of an old hub = still rolling out',
     const other = await bindLogin(answer(500, 'internal error'), fresh, 'alice', directoryIdentity, NOW);
     assert.equal(!other.ok && other.message, 'hub: 500 internal error');
 
-    assert.equal(await listLogins(answer(404, '')), 'missing');
-    assert.equal(await listLogins(answer(500, 'x')), 'failed');
+    assert.equal(await listLogins(answer(404, ''), formActor(fresh, NOW)), 'missing');
+    assert.equal(await listLogins(answer(500, 'x'), formActor(fresh, NOW)), 'failed');
     assert.equal(await myHandle(answer(404, ''), fresh), null, 'old hub: no login, page lives');
     const one = '[{"user_id":"u1","handle":"alice","actor":"user:u1","created_at":"2030-01-13T10:00:00Z"}]';
     assert.equal(await myHandle(answer(200, one), fresh), 'alice');
     assert.equal(await myHandle(answer(200, one), { user: null }), null);
+    // Reads go as the session person: hub with circles refuses a legacy read without an actor.
+    const hub = fakeHub(() => new Response(one, { status: 200 }));
+    await myHandle(hub.fetch, fresh);
+    await listLogins(hub.fetch, formActor(locals(NOW - FRESH_MS - 1), NOW));
+    assert.equal(hub.seen[0].url, 'http://hub.test/api/people/logins?user_id=u1');
+    assert.equal(hub.seen[0].headers['x-hub-actor-kind'], 'human');
+    assert.equal(hub.seen[0].headers['x-hub-actor'], 'user:u1');
+    assert.equal(hub.seen[1].headers['x-hub-actor'], 'user:u1');
+    assert.equal(hub.seen[1].headers['x-hub-fresh'], undefined, 'a stale session reads without the fresh flag');
   } finally {
     restore();
   }

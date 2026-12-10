@@ -218,8 +218,9 @@ export function createGraphqlSchema(ontology: Ontology): GraphQLSchema {
   const controlOnly = ontology?.control_only === true;
   const circlePolicyRevision = ontology?.circle_policy_revision ?? undefined;
   const { view, command } = domainFields(
-    scoped || controlOnly ? {} : { ...contentViews, ...meetingViews, ...planningViews },
-    { ...(!scoped && !controlOnly && { ...contentCommands, ...meetingCommands, ...planningCommands }),
+    // Meetings stay out of circle schemas: hub does not serve them under circles yet.
+    controlOnly ? {} : { ...contentViews, ...planningViews, ...(!scoped && meetingViews) },
+    { ...(!controlOnly && { ...contentCommands, ...planningCommands, ...(!scoped && meetingCommands) }),
       ...(circlePolicyRevision !== undefined && circlePolicyCommands) }, GraphJson, GraphDateTime
   );
   if (controlOnly) {

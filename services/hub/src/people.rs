@@ -463,7 +463,7 @@ pub async fn set_fields(
     if f.is_empty() {
         return Err(bad("fields: assignee or components"));
     }
-    let mut tx = tx::begin(&db, &actor).await?;
+    let mut tx = tx::begin_graph(&db, &actor).await?;
     // Like PATCH: a field update moves updated_at (sort by updated) and immediately takes the ticket row lock.
     let seq: Option<(i64,)> =
         sqlx::query_as("update tickets set updated_at = now() where code = $1 returning seq")
@@ -481,7 +481,11 @@ pub async fn set_fields(
     Ok(Json(FieldsOut { code, fields }))
 }
 
-pub async fn list_people(State(db): State<PgPool>) -> Result<Json<Vec<Person>>, AppError> {
+pub async fn list_people(
+    State(db): State<PgPool>,
+    actor: tx::Actor,
+) -> Result<Json<Vec<Person>>, AppError> {
+    let mut tx = tx::begin_graph(&db, &actor).await?;
     let rows = sqlx::query_as(
         "select gp.handle, gp.name, gp.email, gp.aliases, gp.is_agent, n.retired_at is not null as retired, \
                 count(t.seq) as tickets, count(t.seq) filter (where t.status in ('open', 'doing')) as active \
@@ -494,14 +498,18 @@ pub async fn list_people(State(db): State<PgPool>) -> Result<Json<Vec<Person>>, 
          where gp.account = (select public.instance_account()) \
          group by gp.node_id, n.retired_at order by gp.handle",
     )
-    .fetch_all(&db)
+    .fetch_all(&mut *tx)
     .instrument(telemetry::db_span("select people"))
     .await
     .context("select people")?;
     Ok(Json(rows))
 }
 
-pub async fn list_components(State(db): State<PgPool>) -> Result<Json<Vec<Component>>, AppError> {
+pub async fn list_components(
+    State(db): State<PgPool>,
+    actor: tx::Actor,
+) -> Result<Json<Vec<Component>>, AppError> {
+    let mut tx = tx::begin_graph(&db, &actor).await?;
     let rows = sqlx::query_as(
         "select gc.slug, gc.title, gc.description, pr.key as project, n.retired_at is not null as retired, \
                 count(t.seq) as tickets, count(t.seq) filter (where t.status in ('open', 'doing')) as active \
@@ -517,7 +525,7 @@ pub async fn list_components(State(db): State<PgPool>) -> Result<Json<Vec<Compon
          where gc.account = (select public.instance_account()) \
          group by gc.node_id, n.retired_at, pr.key order by pr.key nulls last, gc.slug",
     )
-    .fetch_all(&db)
+    .fetch_all(&mut *tx)
     .instrument(telemetry::db_span("select components"))
     .await
     .context("select components")?;
@@ -562,7 +570,7 @@ pub async fn create_person(
 ) -> Result<(StatusCode, Json<NewPerson>), AppError> {
     p.check().map_err(bad)?;
     require_human(&actor)?;
-    let mut tx = tx::begin(&db, &actor).await?;
+    let mut tx = tx::begin_graph(&db, &actor).await?;
     let id = new_node(&mut tx, "person", &p.handle).await?;
     sqlx::query(
         "insert into graph.person (node_id, handle, name, email, aliases, is_agent) values ($1, $2, $3, $4, $5, $6)",
@@ -596,7 +604,7 @@ pub async fn create_component(
         return Err(bad("tags: only in services/hub/seed/components.toml"));
     }
     require_human(&actor)?;
-    let mut tx = tx::begin(&db, &actor).await?;
+    let mut tx = tx::begin_graph(&db, &actor).await?;
     let id = new_node(&mut tx, "component", &c.slug).await?;
     sqlx::query(
         "insert into graph.component (node_id, slug, title, description) values ($1, $2, $3, $4)",

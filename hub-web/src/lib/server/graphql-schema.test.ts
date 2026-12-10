@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { graphql, parse, subscribe } from 'graphql';
+import { graphql, parse, subscribe, type GraphQLInputObjectType } from 'graphql';
 import { createGraphqlSchema, type GraphqlContext, type Ontology } from '#lib/server/graphql-schema';
 import { decodeNodeId, encodeEdgeId, encodeNodeId } from '#lib/server/node-id';
 
@@ -65,6 +65,10 @@ test('circle policy bootstrap generates a control-only schema and normalizes rec
     assert.equal(path, '/api/ontology/circle-policy');
     assert.deepEqual(JSON.parse(JSON.stringify(body)), { expected_revision: 0, request_key: 'initial-policy', policy: {
       circles: [{ id: 'home', home: true }],
+      memberships: [
+        { circle: 'home', userId: 'alice', canWrite: true, agentRead: true, agentWrite: true, canSchema: true, isOwner: true },
+        { circle: 'home', userId: 'bob', canWrite: true, agentRead: false, canSchema: false, isOwner: false }
+      ],
       classifyNodes: [{ recordId: '5998', circleLabels: ['home'], writerCircle: 'home' }],
       classifyEdges: [{ recordId: '10', circleLabels: ['home'], writerCircle: 'home' },
         { recordId: scopedEdgeId, circleLabels: ['home'], writerCircle: 'home' }]
@@ -84,6 +88,10 @@ test('circle policy bootstrap generates a control-only schema and normalizes rec
   const change = await graphql({ schema, contextValue: context, source: `mutation {
     graphCommand(input: { applyCirclePolicy: { expectedRevision: 0, requestKey: "initial-policy", policy: {
       circles: [{ id: "home", home: true }],
+      memberships: [
+        { circle: "home", userId: "alice", canWrite: true, agentRead: true, agentWrite: true, canSchema: true, isOwner: true },
+        { circle: "home", userId: "bob", canWrite: true, agentRead: false, canSchema: false, isOwner: false }
+      ],
       classifyNodes: [{ recordId: "5ve", circleLabels: ["home"], writerCircle: "home" }],
       classifyEdges: [{ recordId: "A", circleLabels: ["home"], writerCircle: "home" },
         { recordId: "${encodeNodeId(scopedEdgeId)}", circleLabels: ["home"], writerCircle: "home" }]
@@ -92,7 +100,9 @@ test('circle policy bootstrap generates a control-only schema and normalizes rec
   assert.equal(change.errors, undefined);
   assert.deepEqual(JSON.parse(JSON.stringify(change.data)), { graphCommand: { applyCirclePolicy: { revision: 1 } } });
   const ordinary = createGraphqlSchema({ ...ontology, scoped: true, circle_policy_revision: null });
-  assert.equal(ordinary.getMutationType()?.getFields().graphCommand, undefined);
+  const commands = ordinary.getType('Graph_CommandInput') as GraphQLInputObjectType;
+  assert.ok(commands.getFields().createTicket, 'planning commands stay in a circle schema');
+  assert.equal(commands.getFields().applyCirclePolicy, undefined, 'only an authorized operator gets the circle policy command');
   const allowed = await graphql({ schema: ordinary, source: '{ ontology { circlePolicyRevision } }' });
   assert.deepEqual(JSON.parse(JSON.stringify(allowed.data)), { ontology: { circlePolicyRevision: null } });
 });
@@ -465,13 +475,13 @@ test('graph records and generated commands share the authenticated mutation cont
   ]);
 });
 
-test('a scoped schema exposes only graph operations and discoverable circles', async () => {
+test('a scoped schema exposes graph and domain operations and discoverable circles', async () => {
   const catalog = { ...ontology, scoped: true, circles: ['reviewers'] };
   const schema = createGraphqlSchema(catalog);
   assert.deepEqual(Object.keys(schema.getQueryType()!.getFields()).sort(),
-    ['changeCursor', 'edges', 'node', 'nodeByReference', 'nodes', 'ontology']);
+    ['changeCursor', 'edges', 'graphView', 'node', 'nodeByReference', 'nodes', 'ontology']);
   assert.deepEqual(Object.keys(schema.getMutationType()!.getFields()).sort(),
-    ['createNode', 'updateNode', 'writeGraph']);
+    ['createNode', 'graphCommand', 'updateNode', 'writeGraph']);
   const current = createGraphqlSchema({ ...catalog, edge_types: catalog.edge_types.map(edge => ({ ...edge, linkable: true })) });
   assert.ok(current.getMutationType()!.getFields().connectNodes);
   assert.ok(current.getMutationType()!.getFields().disconnectEdge);
@@ -543,7 +553,7 @@ test('importMeeting forwards the existing meeting payload with a stable occurren
     assert.match((await execute({ iCalUid: invalid })).errors?.[0]?.message ?? '', /Invalid iCalUid/);
   }
   assert.match((await execute({ series: '..' })).errors?.[0]?.message ?? '', /Invalid meeting identifier/);
-  assert.match((await execute({}, true)).errors?.map(error => error.message).join() ?? '', /Cannot query field "graphCommand"/);
+  assert.match((await execute({}, true)).errors?.map(error => error.message).join() ?? '', /unknown field "importMeeting"/);
   assert.deepEqual(requests, [['PUT', `/api/meetings/planning%3Areview/${occurrence}`, {
     title: 'Planning', starts_at: '2026-01-02T03:04:05Z', series_revision: 2,
     captures: [{ source: 'teams', external_id: 'Transcript-1', segments: [{ start_ms: 0, end_ms: 1000, text: 'Hello' }] }],

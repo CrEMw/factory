@@ -27,7 +27,8 @@ const ACTIVE_CAP = 500;
 // View and filters live in the URL: ?view=board|prio|list, ?project, ?status (list), ?priority,
 // ?tag, ?q, ?assignee (handle or none), ?component (slug), ?sort, ?offset. hub filters and counts, the page gets only what is shown.
 // ?t=<code> is the old Roadmap link to a ticket.
-export const load: PageServerLoad = async ({ fetch, url }) => {
+export const load: PageServerLoad = async ({ fetch, url, locals }) => {
+  const actor = formActor(locals);
   const sp = url.searchParams;
   const legacy = sp.get('t')?.trim();
   if (legacy) redirect(308, `/t/${encodeURIComponent(legacy)}`);
@@ -49,7 +50,7 @@ export const load: PageServerLoad = async ({ fetch, url }) => {
     for (const [k, v] of Object.entries({ ...filters, ...extra })) {
       if (v !== '' && v !== undefined) q.set(k, String(v));
     }
-    return getJson<TicketPage>(fetch, `/api/ticket-page?${q}`);
+    return getJson<TicketPage>(fetch, `/api/ticket-page?${q}`, actor);
   };
   const statsQuery = new URLSearchParams();
   for (const k of ['project', 'tag', 'q', 'assignee', 'component'] as const) if (f[k]) statsQuery.set(k, f[k]);
@@ -68,11 +69,11 @@ export const load: PageServerLoad = async ({ fetch, url }) => {
       : view === 'prio'
         ? page({ status: f.status, sort: 'prio', limit: ACTIVE_CAP })
         : page({ status: f.status, sort: f.sort, limit: PAGE, offset: f.offset }),
-    getJson<TicketStats>(fetch, `/api/ticket-stats?${statsQuery}`),
-    getJson<ProjectCount[]>(fetch, '/api/projects'),
+    getJson<TicketStats>(fetch, `/api/ticket-stats?${statsQuery}`, actor),
+    getJson<ProjectCount[]>(fetch, '/api/projects', actor),
     // Assignee and component filters: the page works without them (hub rollout, failure).
-    getOptionalJson<Person[]>(fetch, '/api/people'),
-    getOptionalJson<Component[]>(fetch, '/api/components')
+    getOptionalJson<Person[]>(fetch, '/api/people', actor),
+    getOptionalJson<Component[]>(fetch, '/api/components', actor)
   ]);
   return {
     view,

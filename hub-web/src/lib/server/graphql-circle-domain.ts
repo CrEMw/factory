@@ -5,7 +5,7 @@ const circle = object('CirclePolicyCircle', { id: required('string'), home: requ
 const parent = object('CirclePolicyParent', { child: required('string'), parent: required('string') });
 const member = { circle: required('string'), userId: required('string') };
 const membership = object('CirclePolicyMembership', {
-  ...member, canWrite: required('boolean'), agentRead: required('boolean'),
+  ...member, canWrite: required('boolean'), agentRead: required('boolean'), agentWrite: 'boolean',
   canSchema: required('boolean'), isOwner: required('boolean')
 });
 const revokeMembership = object('CirclePolicyRevokeMembership', member);

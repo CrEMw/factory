@@ -115,6 +115,10 @@ pub(crate) async fn db() -> PgPool {
         .unwrap();
     // Like the hub-db-migrate Job: after the migrations, the instance row (a repeat by parallel tests changes nothing).
     migrations::seed_instance(&owner, &install()).await.unwrap();
+    sqlx::raw_sql(HISTORICAL_SHIMS)
+        .execute(&owner)
+        .await
+        .unwrap();
     owner.close().await;
     let uri = std::env::var("HUB_TEST_DB_URI").expect(IGNORE);
     let db = historical_runtime(&uri).await;
@@ -126,6 +130,31 @@ pub(crate) async fn db() -> PgPool {
     people::seed(&db, &example_seeds()).await.unwrap();
     db
 }
+
+/// The schema before 1030 has no circles. These stand-ins give the handlers the database functions of migration 1038 with
+/// the rules of that time: every actor is a home member, and a docs caller writes the repository it registered.
+const HISTORICAL_SHIMS: &str = "begin;
+select pg_advisory_xact_lock(hashtext('hub historical shims'));
+create or replace function graph.home_member() returns boolean language sql as 'select true';
+create or replace function mailbox.login_owner(p_handle text, out own text, out taken boolean) language sql as $$
+    select (select handle from graph.person_login where account = public.instance_account()
+              and 'user:' || user_id = current_setting('hub.actor') and retired_at is null),
+           exists (select from graph.person_login where account = public.instance_account() and handle = p_handle
+              and 'user:' || user_id <> current_setting('hub.actor') and retired_at is null) $$;
+create or replace function mailbox.handle_bound(p_handle text) returns boolean language sql as $$
+    select exists (select from graph.person_login where account = public.instance_account()
+              and handle = p_handle and retired_at is null) $$;
+create or replace function public.sync_caller_documents(p_snapshot jsonb) returns jsonb language plpgsql as $$
+begin
+    if not exists (select from public.document_repository
+                   where caller = current_setting('hub.actor') and repo = p_snapshot->>'repo') then
+        raise exception 'caller does not write this repository' using errcode = 'DSCAL';
+    end if;
+    return public.sync_repository_documents(p_snapshot);
+end $$;
+grant execute on function graph.home_member(), mailbox.login_owner(text), mailbox.handle_bound(text),
+    public.sync_caller_documents(jsonb) to hub;
+commit;";
 
 /// The document repository registry of these tests: acme/widgets (as in the example seed) and acme/apps.
 const REPOSITORIES: &str = "[[repository]]\nrepo = \"acme/widgets\"\nproject = \"widgets\"\ncaller = \"docs-widgets\"\n\n\
@@ -3360,11 +3389,13 @@ async fn as_user_with_directory(
 
 /// Mailbox MCP exchange from an account (like hub-web for the mailbox tool).
 async fn mcp_exchange(app: &Router, user: &str, agent: &str) -> (StatusCode, Value) {
-    call(
+    as_user(
         app,
         "POST",
         "/api/mailbox/exchange-user",
         "agent",
+        user,
+        false,
         json!({"user_id": user, "agent": agent, "msg": "hi"}),
     )
     .await

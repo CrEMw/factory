@@ -14,15 +14,16 @@ const TABS = ['gantt', 'fever', 'people'] as const;
 type Tab = (typeof TABS)[number];
 
 export const load: PageServerLoad = async ({ fetch, params, url, locals }) => {
+  const actor = formActor(locals);
   const root = params.root.trim().toLowerCase();
   if (!CODE.test(root)) error(400, 'bad scope root');
   const want = url.searchParams.get('tab') ?? 'gantt';
   const tab: Tab = (TABS as readonly string[]).includes(want) ? (want as Tab) : 'gantt';
   const r = encodeURIComponent(root);
   const [plan, fever, graph] = await Promise.all([
-    getJson<PlanResponse>(fetch, `/api/plan/${r}`),
-    tab === 'fever' ? getOptionalJson<FeverResponse>(fetch, `/api/plan/${r}/fever`) : Promise.resolve(null),
-    tab === 'fever' ? Promise.resolve(null) : getOptionalJson<Graph>(fetch, `/api/graph?root=${r}&depth=10`)
+    getJson<PlanResponse>(fetch, `/api/plan/${r}`, actor),
+    tab === 'fever' ? getOptionalJson<FeverResponse>(fetch, `/api/plan/${r}/fever`, actor) : Promise.resolve(null),
+    tab === 'fever' ? Promise.resolve(null) : getOptionalJson<Graph>(fetch, `/api/graph?root=${r}&depth=10`, actor)
   ]);
   return {
     root,

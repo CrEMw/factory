@@ -21,19 +21,20 @@ import type { TicketPlanFields } from '#lib/plan/types';
 import { t } from '#lib/i18n/index';
 
 export const load: PageServerLoad = async ({ fetch, params, locals }) => {
+  const actor = formActor(locals);
   const code = encodeURIComponent(params.code);
   const [ticket, projects, got, people, components, planGot, historyGot] = await Promise.all([
-    getJson<Ticket>(fetch, `/api/tickets/${code}`),
-    getJson<ProjectCount[]>(fetch, '/api/projects'),
+    getJson<Ticket>(fetch, `/api/tickets/${code}`, actor),
+    getJson<ProjectCount[]>(fetch, '/api/projects', actor),
     // Links are optional: hub without the graph yet (rollout) or a graph failure does not break the ticket page.
-    getOptionalJson<TicketLinks>(fetch, `/api/tickets/${code}/links`),
+    getOptionalJson<TicketLinks>(fetch, `/api/tickets/${code}/links`, actor),
     // People and components likewise: without them only the assignee and components form is missing.
-    getOptionalJson<Person[]>(fetch, '/api/people'),
-    getOptionalJson<Component[]>(fetch, '/api/components'),
+    getOptionalJson<Person[]>(fetch, '/api/people', actor),
+    getOptionalJson<Component[]>(fetch, '/api/components', actor),
     // Current estimate and WSJF for the forms; without them the forms are empty.
-    getOptionalJson<TicketPlanFields>(fetch, `/api/tickets/${code}/plan`),
+    getOptionalJson<TicketPlanFields>(fetch, `/api/tickets/${code}/plan`, actor),
     // Write history: optional too (a hub before it, or a database without its column).
-    getOptionalJson<HistoryRow[]>(fetch, `/api/tickets/${code}/history`)
+    getOptionalJson<HistoryRow[]>(fetch, `/api/tickets/${code}/history`, actor)
   ]);
   const links = typeof got === 'string' ? null : got;
   const fields =

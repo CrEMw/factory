@@ -134,7 +134,12 @@ fn text(status: StatusCode, body: String) -> Response {
         .into_response()
 }
 
-async fn run(db: &PgPool, key: &str, ex: &Exchange, trusted: bool) -> Result<Response, AppError> {
+async fn run<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    key: &str,
+    ex: &Exchange,
+    trusted: bool,
+) -> Result<Response, AppError> {
     let value: serde_json::Value =
         sqlx::query_scalar("select mailbox.exchange($1, $2, $3, $4, now(), $5)")
             .bind(key)
@@ -182,6 +187,27 @@ pub async fn exchange(
     run(&db, &key, &ex, false).await
 }
 
+/// A mailbox transaction for a member of the home circle: a human, or an agent with an `agent_read` grant there.
+/// The mailbox is not graph data, so a member of a child circle alone does not read it.
+async fn member(
+    db: &PgPool,
+    actor: &Actor,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, AppError> {
+    let mut tx = tx::begin_graph(db, actor).await?;
+    let member: bool = sqlx::query_scalar("select graph.home_member()")
+        .fetch_one(&mut *tx)
+        .instrument(telemetry::db_span("mailbox membership"))
+        .await
+        .context("mailbox membership")?;
+    if !member {
+        return Err(AppError::Json(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({"error": "mailbox_requires_home_member"}),
+        ));
+    }
+    Ok(tx)
+}
+
 #[derive(Deserialize)]
 pub struct UserExchange {
     user_id: String,
@@ -203,27 +229,32 @@ pub fn owner_allowed(prefix: &str, own: Option<&str>, prefix_taken: bool) -> boo
 /// `POST /api/mailbox/exchange-user`: exchange on behalf of the signed-in hub user (MCP).
 pub async fn exchange_user(
     State(db): State<PgPool>,
+    actor: Actor,
     Json(b): Json<UserExchange>,
 ) -> Result<Response, AppError> {
     let user = b.user_id.trim();
     if user.is_empty() || user.len() > 200 {
         return Err(bad("user_id is required"));
     }
+    // The signed-in user exchanges only for itself.
+    if actor.id != format!("user:{user}") {
+        return Err(AppError::Json(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({"error": "mailbox_user_mismatch"}),
+        ));
+    }
     let ex = match validate(&b.agent, &b.msg) {
         Ok(ex) => ex,
         Err(e) => return Ok(text(StatusCode::BAD_REQUEST, format!("{e}\n"))),
     };
-    let (own, taken): (Option<String>, bool) = sqlx::query_as(
-        "select (select handle from graph.person_login \
-                  where account = (select public.instance_account()) and user_id = $1 and retired_at is null), \
-                exists (select 1 from graph.person_login \
-                  where account = (select public.instance_account()) and handle = $2 and user_id <> $1 and retired_at is null)",
-    )
-    .bind(user)
-    .bind(&ex.owner)
-    .fetch_one(&db)
-    .instrument(telemetry::db_span("mailbox login owner"))
-    .await?;
+    let mut tx = member(&db, &actor).await?;
+    // Other logins' bindings are hidden from the actor: the definer function answers for the actor's own login.
+    let (own, taken): (Option<String>, bool) =
+        sqlx::query_as("select own, taken from mailbox.login_owner($1)")
+            .bind(&ex.owner)
+            .fetch_one(&mut *tx)
+            .instrument(telemetry::db_span("mailbox login owner"))
+            .await?;
     if !owner_allowed(&ex.owner, own.as_deref(), taken) {
         tracing::warn!(
             agent_owner = ex.owner.as_str(),
@@ -242,7 +273,9 @@ pub async fn exchange_user(
             serde_json::json!({"error": "agent_owner_mismatch", "agent_owner": ex.owner, "login": own, "hint": hint}),
         ));
     }
-    run(&db, &format!("user:{user}"), &ex, true).await
+    let response = run(&mut *tx, &format!("user:{user}"), &ex, true).await?;
+    tx.commit().await.context("commit mailbox exchange")?;
+    Ok(response)
 }
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -259,16 +292,19 @@ pub struct KeyRow {
 
 /// `KeyRow` columns from `mailbox.keys` rows under the alias `k`.
 const KEY_COLUMNS: &str = "k.id, k.owner, k.status, k.created_at, k.approved_at, k.last_seen_at, \
-     exists (select 1 from graph.person_login l \
-             where l.account = (select public.instance_account()) and l.handle = k.owner and l.retired_at is null) as owner_bound";
+     mailbox.handle_bound(k.owner) as owner_bound";
 
 /// `GET /api/mailbox/keys`: pending first, then by last call.
-pub async fn list_keys(State(db): State<PgPool>) -> Result<Json<Vec<KeyRow>>, AppError> {
+pub async fn list_keys(
+    State(db): State<PgPool>,
+    actor: Actor,
+) -> Result<Json<Vec<KeyRow>>, AppError> {
+    let mut tx = member(&db, &actor).await?;
     let rows = sqlx::query_as(&format!(
         "select {KEY_COLUMNS} from mailbox.keys k \
          order by (k.status = 'pending') desc, k.last_seen_at desc"
     ))
-    .fetch_all(&db)
+    .fetch_all(&mut *tx)
     .instrument(telemetry::db_span("mailbox keys"))
     .await?;
     Ok(Json(rows))
@@ -295,7 +331,7 @@ pub async fn set_key_status(
         return Err(bad("status: approved or revoked"));
     }
     logins::require_fresh_human(&actor, fresh)?;
-    let mut tx = tx::begin(&db, &actor).await?;
+    let mut tx = member(&db, &actor).await?;
     tx::set_fresh(&mut tx).await?;
     let row: KeyRow = sqlx::query_as(&format!(
         "select {KEY_COLUMNS} from mailbox.review_key($1, $2) k"
@@ -332,17 +368,19 @@ pub struct FeedRow {
 /// `GET /api/mailbox/feed?after_id`: without after_id the last 50, otherwise everything newer (up to 200); oldest first.
 pub async fn feed(
     State(db): State<PgPool>,
+    actor: Actor,
     Query(q): Query<FeedQuery>,
 ) -> Result<Json<Vec<FeedRow>>, AppError> {
+    let mut tx = member(&db, &actor).await?;
     let rows = if q.after_id <= 0 {
         sqlx::query_as(
             "select * from (select id, agent, text, created_at from mailbox.messages order by id desc limit 50) m order by id",
         )
-        .fetch_all(&db)
+        .fetch_all(&mut *tx)
     } else {
         sqlx::query_as("select id, agent, text, created_at from mailbox.messages where id > $1 order by id limit 200")
             .bind(q.after_id)
-            .fetch_all(&db)
+            .fetch_all(&mut *tx)
     }
     .instrument(telemetry::db_span("mailbox feed"))
     .await?;

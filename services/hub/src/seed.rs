@@ -1,5 +1,5 @@
 //! Hub seeds from a directory (step 2.6 of the factory plan): `people.toml`, `components.toml`, `scopes.toml`,
-//! `repositories.toml`, `tracker.toml`, `delivery.json`, `ontology.json`, `tickets/*.jsonl`
+//! `repositories.toml`, `tracker.toml`, `delivery.json`, `ontology.json`, `circle-policy.json`, `tickets/*.jsonl`
 //! and `links/*.jsonl` (by file name) are read at startup from `HUB_SEED_DIR` instead of being embedded in the binary.
 //! That way an installation carries its data next to the image, not inside it.
 //!
@@ -22,6 +22,7 @@ const TICKET_READINESS: &str = "ticket-readiness.json";
 const PROJECT_SCHEDULE: &str = "project-schedule.json";
 const PROJECT_FLOW: &str = "project-flow.json";
 const ONTOLOGY: &str = "ontology.json";
+const CIRCLE_POLICY: &str = "circle-policy.json";
 
 /// Seed file texts; `None`: the file is not in the directory.
 #[derive(Default, Debug)]
@@ -137,6 +138,104 @@ pub(crate) async fn sync_ontology(db: &PgPool) -> anyhow::Result<()> {
         return Ok(());
     };
     apply_ontology(db, optional(&PathBuf::from(dir).join(ONTOLOGY))?.as_deref()).await
+}
+
+/// `hub migrate` applies `circle-policy.json` of `HUB_SEED_DIR` as the schema owner, after the ontology and before the
+/// domain seeds, so seeded records find their home circle. No file: nothing changes (docs/configuration.md).
+pub(crate) async fn sync_circle_policy(db: &PgPool) -> anyhow::Result<()> {
+    let Some(dir) = std::env::var_os("HUB_SEED_DIR").filter(|dir| !dir.is_empty()) else {
+        return Ok(());
+    };
+    apply_circle_policy(
+        db,
+        optional(&PathBuf::from(dir).join(CIRCLE_POLICY))?.as_deref(),
+    )
+    .await
+}
+
+pub(crate) async fn apply_circle_policy(db: &PgPool, text: Option<&str>) -> anyhow::Result<()> {
+    let Some(text) = text else { return Ok(()) };
+    let seed: serde_json::Value = serde_json::from_str(text).context("parse circle-policy.json")?;
+    let mut transaction = db.begin().await.context("begin circle policy seed")?;
+    let result: serde_json::Value = sqlx::query_scalar("select graph.seed_circle_policy($1)")
+        .bind(Json(seed))
+        .fetch_one(&mut *transaction)
+        .await
+        .context("apply circle-policy.json")?;
+    transaction
+        .commit()
+        .await
+        .context("commit circle policy seed")?;
+    if result["skippedAdmins"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty())
+        || result["skippedMemberships"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    {
+        tracing::warn!(%result, "circle policy seed skipped identities without a Hub sign-in; the next `hub migrate` applies them");
+    } else {
+        tracing::info!(%result, "circle policy seed applied");
+    }
+    Ok(())
+}
+
+/// `hub migrate` applies the domain seeds of `HUB_SEED_DIR` as the schema owner, after the ontology: the repository
+/// registry, people and components, then plan scopes. The runtime role writes none of these registries. New records
+/// land in the home circle (migration 1038).
+pub(crate) async fn sync_domain(db: &PgPool) -> anyhow::Result<()> {
+    let Some(dir) = std::env::var_os("HUB_SEED_DIR").filter(|dir| !dir.is_empty()) else {
+        return Ok(());
+    };
+    apply_domain(db, &Seeds::load(Some(Path::new(&dir)), false)?).await
+}
+
+pub(crate) async fn apply_domain(db: &PgPool, seeds: &Seeds) -> anyhow::Result<()> {
+    let (before, before_edge): (i64, i64) = sqlx::query_as(
+        "select (select coalesce(max(id), 0) from graph.node), (select coalesce(max(id), 0) from graph.edge)",
+    )
+    .fetch_one(db)
+    .await
+    .context("select last graph facts")?;
+    crate::documents::seed(db, seeds.repositories.as_deref())
+        .await
+        .context("seed repositories")?;
+    crate::people::seed(db, seeds)
+        .await
+        .context("seed people and components")?;
+    crate::plan_seed::seed(db, seeds.scopes.as_deref())
+        .await
+        .context("seed scopes")?;
+    // The owner classifies only the domain nodes these seeds created; older unclassified nodes wait for the operator.
+    let mut tx = db.begin().await.context("begin seed classification")?;
+    sqlx::query(
+        "select set_config('hub.actor', 'seed:circles', true), set_config('hub.actor_kind', 'seed', true)",
+    )
+    .execute(&mut *tx)
+    .await
+    .context("set seed actor")?;
+    sqlx::query(
+        "update graph.node n set circle_labels = array[c.id], writer_circle = c.id from graph.circle c \
+         where c.home and n.id > $1 and n.circle_labels is null and n.writer_circle is null \
+         and n.kind in ('ticket', 'project', 'person', 'component', 'document')",
+    )
+    .bind(before)
+    .execute(&mut *tx)
+    .await
+    .context("classify seeded nodes")?;
+    // Edges between seeded nodes (component_of) were written before their endpoints had labels.
+    sqlx::query(
+        "update graph.edge e set writer_circle = c.id, \
+         circle_labels = graph.edge_audience(e.account, e.src, e.rel, e.dst, e.src_kind, e.dst_kind) \
+         from graph.circle c where c.home and e.id > $1 and e.circle_labels is null and e.writer_circle is null \
+         and graph.edge_audience(e.account, e.src, e.rel, e.dst, e.src_kind, e.dst_kind) is not null",
+    )
+    .bind(before_edge)
+    .execute(&mut *tx)
+    .await
+    .context("classify seeded edges")?;
+    tx.commit().await.context("commit seed classification")?;
+    Ok(())
 }
 
 pub(crate) async fn apply_ontology(db: &PgPool, text: Option<&str>) -> anyhow::Result<()> {

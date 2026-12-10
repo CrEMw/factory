@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tracing::Instrument;
 
-use crate::{AppError, bad, non_empty, telemetry, valid_project};
+use crate::{AppError, bad, non_empty, telemetry, tx, valid_project};
 
 /// The page reads no more nodes and a phone draws no more.
 pub const MAX_NODES: usize = 300;
@@ -376,9 +376,11 @@ fn parse(q: &GraphQuery) -> Result<(Option<String>, Option<String>, usize), AppE
 
 pub async fn get_graph(
     State(db): State<PgPool>,
+    actor: tx::Actor,
     Query(q): Query<GraphQuery>,
 ) -> Result<Json<Graph>, AppError> {
     let (project, root, depth) = parse(&q)?;
+    let mut tx = tx::begin_graph(&db, &actor).await?;
     let mut rows: Vec<EdgeRow> = sqlx::query_as(
         "select e.id, e.rel, e.state, gs.ticket_seq as src, gd.ticket_seq as dst from graph.edge e \
          join graph.ticket gs on gs.node_id = e.src and gs.account = e.account \
@@ -387,7 +389,7 @@ pub async fn get_graph(
          order by e.id limit $1",
     )
     .bind(MAX_EDGES + 1)
-    .fetch_all(&db)
+    .fetch_all(&mut *tx)
     .instrument(telemetry::db_span("select graph edges"))
     .await
     .context("select graph edges")?;
@@ -400,7 +402,7 @@ pub async fn get_graph(
         Some(code) => {
             let seq: Option<(i64,)> = sqlx::query_as("select seq from tickets where code = $1")
                 .bind(code)
-                .fetch_optional(&db)
+                .fetch_optional(&mut *tx)
                 .instrument(telemetry::db_span("select root ticket"))
                 .await
                 .context("select root ticket")?;
@@ -422,7 +424,7 @@ pub async fn get_graph(
             )
             .bind(project.as_deref())
             .bind(&ends)
-            .fetch_one(&db)
+            .fetch_one(&mut *tx)
             .instrument(telemetry::db_span("select project graph tickets"))
             .await
             .context("select project graph tickets")?;
@@ -448,7 +450,7 @@ pub async fn get_graph(
         "select seq, code, project, summary, status, priority from tickets where seq = any($1)",
     )
     .bind(&picked)
-    .fetch_all(&db)
+    .fetch_all(&mut *tx)
     .instrument(telemetry::db_span("select graph tickets"))
     .await
     .context("select graph tickets")?;

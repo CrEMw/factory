@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { graphql, parse, subscribe } from 'graphql';
+import { graphql, parse, subscribe, type GraphQLInputObjectType } from 'graphql';
 import { createGraphqlSchema, type GraphqlContext, type Ontology } from '#lib/server/graphql-schema';
 
 const ontology: Ontology = {
@@ -135,15 +135,26 @@ test('planner commands write inputs and generated reads share the planner score 
   assert.ok(directScore.errors?.length);
 });
 
-test('project-only planner and ticket domain branches stay unavailable in circle schemas', async () => {
+test('circle schemas keep planner and ticket operations; meetings stay out', async () => {
   const schema = createGraphqlSchema({ ...ontology, scoped: true });
-  const ctx = context(async () => assert.fail('Scoped compatibility operation reached a legacy REST handler'));
-  for (const source of [
-    '{ graphView(input: { backlog: {} }) { backlog { total } } }',
-    'mutation { graphCommand(input: { setEstimate: { code: "abc", input: { effortSp: 1 } } }) { setEstimate { effortSp } } }'
-  ]) {
-    assert.ok((await graphql({ schema, contextValue: ctx, source })).errors?.length);
+  const calls: string[] = [];
+  const ctx = context(async (method, path) => {
+    calls.push(`${method} ${path}`);
+    return path === '/api/backlog' ? { total: 0, items: [] } : { code: 'abc', effort_sp: 1 };
+  });
+  assert.deepEqual(data(await graphql({ schema, contextValue: ctx,
+    source: '{ graphView(input: { backlog: {} }) { backlog { total } } }' })), { graphView: { backlog: { total: 0 } } });
+  assert.deepEqual(data(await graphql({ schema, contextValue: ctx, source:
+    'mutation { graphCommand(input: { setEstimate: { code: "abc", input: { effortSp: 1 } } }) { setEstimate { effortSp } } }' })),
+  { graphCommand: { setEstimate: { effortSp: 1 } } });
+  assert.deepEqual(calls, ['GET /api/backlog', 'PUT /api/tickets/abc/estimate']);
+  const names = (type: string) => Object.keys((schema.getType(type) as GraphQLInputObjectType).getFields());
+  for (const name of ['createTicket', 'updateTicket', 'setTicketFields', 'setEstimate', 'setWsjf', 'exchangeMailbox']) {
+    assert.ok(names('Graph_CommandInput').includes(name), name);
   }
+  for (const name of ['backlog', 'nextTask', 'plan', 'ticket', 'documents', 'mailbox']) assert.ok(names('Graph_ViewInput').includes(name), name);
+  assert.ok(!names('Graph_ViewInput').includes('meetings'));
+  assert.ok(!names('Graph_CommandInput').includes('importMeeting'));
 });
 
 test('generated CCPM views preserve native half-days, resource order and layout', async () => {

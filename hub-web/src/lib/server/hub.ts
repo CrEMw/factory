@@ -276,8 +276,9 @@ export function parseHubJson(text: string, path: string, ok = true): unknown {
 }
 
 // 400 and 404 from hub pass through as is, the rest becomes 502: the page is not to blame for a hub failure.
-export async function getJson<T>(fetch: typeof globalThis.fetch, path: string): Promise<T> {
-  const res = await hubFetch(fetch, path);
+// A page load passes formActor(locals): with circles hub shows only what the signed-in person may read.
+export async function getJson<T>(fetch: typeof globalThis.fetch, path: string, actor?: Actor): Promise<T> {
+  const res = await hubFetch(fetch, path, { headers: actorHeaders(actor) });
   if (!res.ok) {
     await refused(`GET ${path}`, res);
     error(res.status === 400 || res.status === 404 ? res.status : 502, `hub answered ${res.status}`);
@@ -289,9 +290,13 @@ export async function getJson<T>(fetch: typeof globalThis.fetch, path: string): 
  * Optional part of a page (ticket links): the page lives without it. Route not in hub yet (rollout):
  * 'missing'; any other failure (5xx, lock timeout, network, bad JSON): 'failed' and a log line.
  */
-export async function getOptionalJson<T>(fetch: typeof globalThis.fetch, path: string): Promise<T | 'missing' | 'failed'> {
+export async function getOptionalJson<T>(
+  fetch: typeof globalThis.fetch,
+  path: string,
+  actor?: Actor
+): Promise<T | 'missing' | 'failed'> {
   try {
-    const res = await hubFetch(fetch, path);
+    const res = await hubFetch(fetch, path, { headers: actorHeaders(actor) });
     if (await missingRoute(res)) return 'missing';
     if (!res.ok) {
       await refused(`GET ${path}`, res);

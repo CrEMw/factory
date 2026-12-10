@@ -16,7 +16,7 @@
 
 use anyhow::Context;
 use axum::{
-    Extension, Json,
+    Json,
     body::Bytes,
     extract::{Path, Query, State},
     http::StatusCode,
@@ -28,10 +28,7 @@ use std::sync::LazyLock;
 use tracing::Instrument;
 
 use crate::{
-    AppError,
-    callers::Caller,
-    callers::UNAUTHENTICATED,
-    non_empty,
+    AppError, non_empty,
     query::valid_repo,
     telemetry,
     tx::{self, Actor},
@@ -176,7 +173,6 @@ fn db_error(e: sqlx::Error) -> AppError {
 
 pub async fn sync(
     State(db): State<PgPool>,
-    caller: Option<Extension<Caller>>,
     actor: Actor,
     body: Bytes,
 ) -> Result<Json<Value>, AppError> {
@@ -188,26 +184,9 @@ pub async fn sync(
     };
     let text = std::str::from_utf8(&body).map_err(|_| invalid())?;
     let head: Head = serde_json::from_str(text).map_err(|_| invalid())?;
-    let caller = caller.map_or(UNAUTHENTICATED.to_owned(), |Extension(c)| c.0);
-    // A caller writes only its own repository. Open mode (local run without secrets) has nobody to check.
-    if caller != UNAUTHENTICATED {
-        let own: Option<(String,)> =
-            sqlx::query_as("select repo from document_repository where caller = $1")
-                .bind(&caller)
-                .fetch_optional(&db)
-                .instrument(telemetry::db_span("select document repository"))
-                .await
-                .context("select document repository")?;
-        if own.as_ref().map(|r| r.0.as_str()) != Some(head.repo.as_str()) {
-            tracing::warn!(caller = %caller, "document sync for a repository the caller does not own");
-            return Err(err(
-                StatusCode::FORBIDDEN,
-                json!({"error": "repo_not_allowed", "detail": format!("{caller} does not write this repository")}),
-            ));
-        }
-    }
+    // The database binds the verified `docs-<repo>` caller (its actor) to the repository it registered.
     let mut tx = tx::begin(&db, &actor).await?;
-    let (result,): (Value,) = sqlx::query_as("select public.sync_repository_documents($1::jsonb)")
+    let (result,): (Value,) = sqlx::query_as("select public.sync_caller_documents($1::jsonb)")
         .bind(text)
         .fetch_one(&mut *tx)
         .instrument(telemetry::db_span("sync documents"))
@@ -280,18 +259,20 @@ pub struct DocumentQuery {
 
 pub async fn get_document(
     State(db): State<PgPool>,
+    actor: tx::Actor,
     Path(path): Path<String>,
     Query(q): Query<DocumentQuery>,
 ) -> Result<Json<DocumentDetail>, AppError> {
     // Without repo: the installation default repository, for the sake of old links.
     let repo = resolve_repo(q.repo.as_deref(), DEFAULT_REPO.as_deref())?;
+    let mut tx = tx::begin_graph(&db, &actor).await?;
     let document: Option<Document> = sqlx::query_as(
         "select repo, path, role, title, body, sha256, source_revision, created_at, synced_at, retired_at \
          from documents where repo = $1 and path = $2",
     )
     .bind(repo)
     .bind(&path)
-    .fetch_optional(&db)
+    .fetch_optional(&mut *tx)
     .instrument(telemetry::db_span("select document"))
     .await
     .context("select document")?;
@@ -305,7 +286,7 @@ pub async fn get_document(
     )
     .bind(repo)
     .bind(&path)
-    .fetch_all(&db)
+    .fetch_all(&mut *tx)
     .instrument(telemetry::db_span("select document tickets"))
     .await
     .context("select document tickets")?;
@@ -318,7 +299,7 @@ pub async fn get_document(
     )
     .bind(repo)
     .bind(&path)
-    .fetch_one(&db)
+    .fetch_one(&mut *tx)
     .instrument(telemetry::db_span("select document project"))
     .await
     .context("select document project")?;
@@ -333,7 +314,7 @@ pub async fn get_document(
     )
     .bind(repo)
     .bind(&path)
-    .fetch_all(&db)
+    .fetch_all(&mut *tx)
     .instrument(telemetry::db_span("select document links"))
     .await
     .context("select document links")?;

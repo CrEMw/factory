@@ -35,7 +35,7 @@ against that row at startup.
 | `HUB_ADOPT_CHECKSUMS` | none | `hub migrate --adopt` | Expected journal of the migration chain, one `<version> <sha384 hex>` per line, see [migrations.md](migrations.md). |
 | `HUB_CALLERS_DIR` | unset | `hub` | Directory of caller secrets: one file per caller, the file name is the caller name, the content its secret. Reread every 30 seconds. The chart mounts it at `/var/run/secrets/hub-callers`. |
 | `HUB_CALLERS_REQUIRED` | `false` | `hub` | `true` or `1`: refuse to start without caller secrets. Without secrets and without this flag, `/api` is open to anyone who reaches the port (local runs only). The chart sets `true`. |
-| `HUB_SEED_DIR` | unset | `hub` | Directory with seed files (`people.toml`, `components.toml`, `scopes.toml`, `repositories.toml`, `tracker.toml`, `delivery.json`, `ontology.json`, `ticket-readiness.json`, `project-schedule.json`, `project-flow.json`, `tickets/*.jsonl`, `links/*.jsonl`), see `examples/seed` and [Tracker sync](#tracker-sync). |
+| `HUB_SEED_DIR` | unset | `hub` | Directory with seed files (`people.toml`, `components.toml`, `scopes.toml`, `repositories.toml`, `tracker.toml`, `delivery.json`, `ontology.json`, `circle-policy.json`, `ticket-readiness.json`, `project-schedule.json`, `project-flow.json`, `tickets/*.jsonl`, `links/*.jsonl`), see `examples/seed` and [Tracker sync](#tracker-sync). |
 | `HUB_SEED_REQUIRED` | `false` | `hub` | `true` or `1`: fail the start when the seed directory is missing or empty. |
 | `HUB_DEFAULT_DOCS_REPO` | unset | `hub` | `owner/name` used by `GET /api/documents/<path>` without `?repo=`. Unset: such a request answers 400 `repo_required`. A bad shape fails the start. |
 
@@ -289,7 +289,7 @@ mutation InitializeHome {
     policy: {
       circles: [{ id: "example", home: true }]
       memberships: [{ circle: "example", userId: "alice-hub-id", canWrite: true,
-        agentRead: true, canSchema: false, isOwner: false }]
+        agentRead: true, agentWrite: true, canSchema: false, isOwner: false }]
     }
   } }) {
     applyCirclePolicy { revision }
@@ -304,6 +304,11 @@ The command applies the changes atomically and rejects a different write against
 Membership grants access to ancestor circles. Reading a fact requires access to every label and any source-specific
 permission. Writing also requires a direct write grant in the fact's writer circle.
 
+`agentWrite` is optional and defaults to `false`. With `agentWrite: true` an MCP agent of that login writes in the
+circle, as the human does. It requires `canWrite: true` in the same entry. Without it the agent reads, if it has
+`agentRead`, and every write is refused. The circle policy stores `agentWrite` only when it is `true`, so earlier
+requests stay equal to their retries.
+
 A personal scope is anchored to the existing `person` node. A team scope is anchored to a `virtual_team` node.
 Use `node-` followed by the canonical scoped Crockford ID of that node in the existing circle `id` and scope
 references. The policy validates the anchor against the active graph node in the current installation. The personal
@@ -316,6 +321,44 @@ and the same existing circle for its sole `circleLabels` entry and its `writerCi
 the node-anchored team scope. A read-only team roster can reference an existing `person` node by supplying `person-`
 followed by its canonical scoped ID in the existing membership `userId` field. The Person must already exist, and
 the grant becomes usable through that Person's active verified login. Use the same identifier to revoke the grant.
+
+#### Declaring the circle policy in the seed
+
+After migration 1030 the service starts only with a valid circle policy or a policy admin. An installation that
+deploys through GitOps can declare both in the optional seed file `circle-policy.json` of `HUB_SEED_DIR`.
+`hub migrate` applies it as the schema owner after `ontology.json` and before the domain seeds, so the service starts
+in the same rollout and seeded records land in the home circle. In the chart `hub.seed.files` is mounted into the
+`hub-db-migrate` Job.
+
+```json
+{
+  "admins": ["alice-hub-id"],
+  "policy": {
+    "circles": [{ "id": "example", "home": true }],
+    "parents": [],
+    "memberships": [{ "circle": "example", "userId": "alice-hub-id", "canWrite": true,
+      "agentRead": true, "agentWrite": false, "canSchema": false, "isOwner": false }]
+  },
+  "classifyUnlabeled": { "circleLabels": ["example"], "writerCircle": "example" }
+}
+```
+
+- `admins` is required and must not be empty. It is the exact set of `graph.circle_policy_admin`: an admin that is
+  not in the list loses the capability. The Job fails if no listed admin has a Hub identity while an admin exists.
+- `policy` takes `circles`, `parents` and `memberships` in the shape of `applyCirclePolicy`, including `agentWrite`.
+  Circles and parents are only added. A `memberships` list is the exact set of memberships: the run revokes every
+  membership that is not in it, including grants made through MCP. Without `memberships`, or without `policy`,
+  no membership is revoked.
+- An admin or a membership of a Hub user ID that does not exist yet is skipped with a warning in the Job log. A fresh
+  installation therefore starts with its circles before the first sign-in. Run the Job again (the next sync) after
+  that person signs in.
+- `classifyUnlabeled` is optional. It labels every node without labels with `circleLabels` and `writerCircle`, then
+  every edge without labels with the labels of its endpoints and type. Labelled facts are not changed. It uses the
+  same classification path as `classifyNodes` and `classifyEdges`.
+
+A repeat run with the same file changes nothing and adds no revision. A changed file applies the difference as one
+new policy revision, journaled in `graph.circle_policy_request` with the user `seed:circle-policy` and the actor kind
+`seed`. Removing the file changes nothing. The runtime role `hub` cannot run the seed. Migration 1039.
 
 For an existing installation, rehearse the migration and classification on an isolated database copy. Use a reviewed
 mapping with `classifyNodes` and `classifyEdges` to assign labels and writer circles to existing facts. The command
@@ -333,13 +376,44 @@ Retry keys are scoped to the writer and the reader labels. A retry in the same s
 Required properties apply to records whose labels cover the definition's label. Scoped GraphQL output fields are
 nullable so a query can return records from several circles at once. The database enforces required values at commit.
 
-The graph API serves scoped data. Legacy API routes return 403. Only humans can write records, and MCP readers need an
-explicit `agent_read` grant. Polling a saved subscription cursor checks current membership and source access. Relations
-with account-wide cycle or cardinality rules are read-only through the scoped API. The runtime skips legacy startup
-imports, planning, and tracker sync.
+The graph API serves scoped data. Humans with `canWrite` write records, and MCP agents also need `agentWrite`. MCP
+readers need an explicit `agent_read` grant. Polling a saved subscription cursor checks current membership and source
+access. Relations with account-wide cycle or cardinality rules (`blocks`, `part_of`, `duplicates`, `assigned_to`,
+`component_of`) are writable only by an actor who sees every active circle. Their checks could otherwise reveal hidden
+facts. A personal or team circle that the actor does not see keeps these relations read-only for that actor.
 
-Graph ticket reads expose WSJF for visible tickets. `Ticket.readiness` stays empty until the graph can exclude restricted
-inputs from that calculation. The planning module still owns readiness checks for workflow transitions.
+The domain routes (tickets, ticket fields, estimates, WSJF, scopes, plans, `next`, backlog, ticket pages and statistics,
+the ticket graph, the delivery graph, edges, documents, people, components, meetings and the mailbox) work under circle
+authorization. hub-web calls them for a signed-in human or an MCP agent. Each route checks the circle policy and runs its
+queries in a transaction with that actor, so row-level security decides what it reads and writes:
+
+- A ticket, its estimate, its WSJF and its journal are written by an actor who may write the ticket node. A new ticket,
+  project, person, component or document without labels lands in the home circle. Only a writer of the home circle
+  creates one.
+- A login binding is created and retired only by its own human user, for a person that the user sees.
+- A scope, its plan, its baselines, its fever chart and its plan queue entry are visible to anyone who sees the scope's
+  root ticket. A scope or a baseline is written by an actor who may write its root ticket. A baseline is refused when
+  the approver sees a planning relation of the scope (`part_of`, `duplicates`, `assigned_to`, `blocks`,
+  `requires_resource`) in a circle beyond the root ticket's labels. Readiness is not enforced: `Ticket.readiness` stays
+  empty until the graph can exclude restricted inputs from that calculation.
+- The plan service recomputes scopes in the background as the actor `hub-plan` (kind `service:plan`). It sees exactly
+  what a reader of only the home circle sees, so a stored plan never contains a fact of a narrower circle. A member
+  who sees more gets the same stored plan. The plan service writes only derived plans and fever points. It runs only
+  while the circle policy is valid.
+- `hub migrate` applies the seeds `repositories.toml`, `people.toml`, `components.toml` and `scopes.toml` of
+  `HUB_SEED_DIR` as the schema owner, after `ontology.json`, and labels the domain nodes it created with the home
+  circle, and the edges between them with the labels of their endpoints. Older unclassified nodes keep waiting for
+  the operator or for `classifyUnlabeled` in `circle-policy.json`. The runtime role does not write these registries.
+- Document sync stays open only to the `docs-<repo>` caller of a repository in the registry. A definer function checks
+  the caller against `repositories.toml` and labels new documents with the home circle. It links only tickets of the
+  home circle. A code of a ticket in a narrower circle is reported as `unknown_code`, like a missing code. The
+  repository list and its sync state are visible to anyone who sees the home circle.
+- The mailbox is not graph data. `exchange-user`, the feed and the key list require a direct membership in the home
+  circle: a human, or an agent with `agentRead` there. A user exchanges only for its own login. The exchange by curl
+  key keeps working, because the key is its identity.
+
+The tracker sync (`/api/jira/*`) and the delivery graph import stay off under circle authorization. They answer 403,
+and the runtime does not start the tracker worker, even with `tracker.toml`.
 
 #### Editing the ontology through MCP
 

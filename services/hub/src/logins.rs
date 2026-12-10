@@ -103,6 +103,7 @@ pub struct LoginQuery {
 
 pub async fn list_logins(
     State(db): State<PgPool>,
+    actor: tx::Actor,
     Query(q): Query<LoginQuery>,
 ) -> Result<Json<Vec<Login>>, AppError> {
     let user = q
@@ -113,13 +114,14 @@ pub async fn list_logins(
     if user.is_some_and(|u| u.len() > 200) {
         return Err(bad("user_id: up to 200 bytes"));
     }
+    let mut tx = tx::begin_graph(&db, &actor).await?;
     let rows = sqlx::query_as(&format!(
         "select {LOGIN_COLUMNS} from graph.person_login \
          where account = (select public.instance_account()) and retired_at is null and ($1::text is null or user_id = $1) \
          order by handle"
     ))
     .bind(user)
-    .fetch_all(&db)
+    .fetch_all(&mut *tx)
     .instrument(telemetry::db_span("select logins"))
     .await
     .context("select logins")?;
@@ -157,7 +159,7 @@ pub async fn bind_login(
     let Some(user) = login_user(&actor) else {
         return Err(err(StatusCode::FORBIDDEN, "not_your_login"));
     };
-    let mut tx = tx::begin(&db, &actor).await?;
+    let mut tx = tx::begin_graph(&db, &actor).await?;
     tx::set_fresh(&mut tx).await?;
     identity.set_verified(&mut tx).await?;
     let person: Option<(bool, bool)> = sqlx::query_as(
@@ -207,7 +209,7 @@ pub async fn retire_login(
     let Some(user) = login_user(&actor) else {
         return Err(err(StatusCode::FORBIDDEN, "not_your_login"));
     };
-    let mut tx = tx::begin(&db, &actor).await?;
+    let mut tx = tx::begin_graph(&db, &actor).await?;
     tx::set_fresh(&mut tx).await?;
     // retired_by is set by a trigger (the transaction actor); here only a non-empty value for the CHECK.
     let login: Option<Login> = sqlx::query_as(&format!(
@@ -223,8 +225,10 @@ pub async fn retire_login(
     .map_err(|e| identity_error(e, "retire login"))?;
     let Some(login) = login else {
         let held_by_another_user: bool = sqlx::query_scalar(
+            // Row security hides other users' bindings; mailbox.login_owner reads them for a home member.
             "select exists (select from graph.person_login
-             where account = public.instance_account() and handle = $1 and user_id <> $2 and retired_at is null)",
+             where account = public.instance_account() and handle = $1 and user_id <> $2 and retired_at is null)
+             or coalesce((select taken from mailbox.login_owner($1)), false)",
         )
         .bind(&handle)
         .bind(user)

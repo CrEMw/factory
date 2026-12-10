@@ -3,7 +3,7 @@
 // database (services/hub/src/logins.rs, 0022_person_login.sql); here only the human behind the form, sign-in freshness
 // and hub answers in human words. hub-web rolls out before hub: an empty 404 means "still rolling out".
 import { t, type Key } from '#lib/i18n/index';
-import { actorHeaders, formActor, hubFetch, missingRoute, refused, sendJson } from '#lib/server/hub';
+import { actorHeaders, formActor, hubFetch, missingRoute, refused, sendJson, type Actor } from '#lib/server/hub';
 import type { DirectoryIdentity } from '#lib/server/identity/index';
 
 /** A live link from GET /api/people/logins. */
@@ -124,12 +124,13 @@ export async function reviewKey(
 }
 
 /**
- * Live links (all or of one account). 'missing': hub has no route yet; 'failed': an error (the page lives without them).
+ * Live links (all or of one account), read as the session person (actor): with circles hub refuses a read without one.
+ * 'missing': hub has no route yet; 'failed': an error (the page lives without them).
  */
-export async function listLogins(fetch: typeof globalThis.fetch, userId?: string): Promise<Login[] | 'missing' | 'failed'> {
+export async function listLogins(fetch: typeof globalThis.fetch, actor: Actor | undefined, userId?: string): Promise<Login[] | 'missing' | 'failed'> {
   const path = `/api/people/logins${userId ? `?user_id=${encodeURIComponent(userId)}` : ''}`;
   try {
-    const res = await hubFetch(fetch, path);
+    const res = await hubFetch(fetch, path, { headers: actorHeaders(actor) });
     if (await missingRoute(res)) return 'missing';
     if (!res.ok) {
       await refused(`GET ${path}`, res);
@@ -145,6 +146,6 @@ export async function listLogins(fetch: typeof globalThis.fetch, userId?: string
 /** handle linked to the session account, or null (no session, no link, old hub, error). */
 export async function myHandle(fetch: typeof globalThis.fetch, locals: App.Locals): Promise<string | null> {
   if (!locals.user) return null;
-  const got = await listLogins(fetch, locals.user.id);
+  const got = await listLogins(fetch, formActor(locals), locals.user.id);
   return typeof got === 'string' ? null : (got.find((l) => l.user_id === locals.user?.id)?.handle ?? null);
 }

@@ -6,11 +6,12 @@ import { renderMarkdown } from '#lib/server/markdown';
 import { t } from '#lib/i18n/index';
 
 // /d/<path in the repository>?repo=<owner/name>; without repo: documents of the hub default repository.
-export const load: PageServerLoad = async ({ fetch, params, url }) => {
+export const load: PageServerLoad = async ({ fetch, params, url, locals }) => {
+  const actor = formActor(locals);
   const path = params.path.split('/').map(encodeURIComponent).join('/');
   const repo = url.searchParams.get('repo');
   const qs = repo ? `?repo=${encodeURIComponent(repo)}` : '';
-  const document = await getJson<Document>(fetch, `/api/documents/${path}${qs}`);
+  const document = await getJson<Document>(fetch, `/api/documents/${path}${qs}`, actor);
   return { document, html: renderMarkdown(document.body) };
 };
 

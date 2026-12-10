@@ -6,6 +6,39 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+### Added
+
+- Declare the circle policy, its admins and the classification of unlabeled facts in the optional seed file
+  `circle-policy.json`. `hub migrate` applies it as the schema owner before the domain seeds, so a GitOps
+  installation starts without a manual MCP command. A repeat run adds no revision. Migration 1039.
+- Grant MCP agents write access per circle membership with the optional `agentWrite` flag of the circle policy. An agent
+  writes only where its login has both `canWrite` and `agentWrite`. Migration 1038.
+- Serve the domain routes under circle authorization: tickets, ticket fields, estimates, WSJF, scopes, plans, `next`,
+  backlog, ticket pages, documents, people, components, meetings and the mailbox. Each route runs in a transaction with
+  the signed-in actor, and row-level security decides what it reads and writes.
+- Recompute scope plans in the background as the plan service actor. It reads only facts of the home circle and
+  writes only derived plan tables.
+- Apply the `repositories.toml`, `people.toml`, `components.toml` and `scopes.toml` seeds in `hub migrate` as the
+  schema owner. New domain records without labels land in the home circle.
+- The circle policy command in `hub-web` accepts the optional `agentWrite` membership flag next to `agentRead`. It
+  defaults to `false`.
+
+### Changed
+
+- Bind document sync to the registered `docs-<repo>` caller in the database. New documents land in the home circle.
+  Document sync links only tickets of the home circle.
+- Show a scope's plan, baselines and fever chart to readers of its root ticket. Refuse a baseline whose approver sees
+  planning relations beyond the root ticket's circles.
+- Require a direct home circle membership for the user mailbox exchange, the feed and the key list. A user exchanges
+  only for its own login. Key owner checks read other logins' bindings in the database instead of through row security.
+- Allow relations with account-wide cycle or cardinality rules only for an actor who sees every active circle.
+- Keep the tracker sync and the delivery graph import off under circle authorization.
+- `hub-web` keeps the planning and content views and commands in a circle schema. Tickets, estimates, WSJF, backlog,
+  next task, plan, documents and the agent mailbox are available through `graphView` and `graphCommand`. Meeting
+  operations stay out of a circle schema.
+- `hub-web` page loads send the signed-in person as the actor. Hub can then apply circle authorization to page reads.
+  A request without a session still goes without an actor.
+
 ## [0.19.0] - 2026-12-10
 
 ### Added

@@ -20,8 +20,9 @@ async function verifiedDirectoryIdentity(request: Request, locals: App.Locals) {
 }
 
 export const load: PageServerLoad = async ({ fetch, locals, request }) => {
+  const actor = formActor(locals);
   const [people, logins, directoryIdentity] = await Promise.all([
-    getOptionalJson<Person[]>(fetch, '/api/people'), listLogins(fetch), verifiedDirectoryIdentity(request, locals)
+    getOptionalJson<Person[]>(fetch, '/api/people', actor), listLogins(fetch, actor), verifiedDirectoryIdentity(request, locals)
   ]);
   const list = typeof logins === 'string' ? null : logins;
   return {

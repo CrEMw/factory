@@ -172,7 +172,7 @@ test('only query, mutate and subscribe register and operate with the MCP user', 
       } } }) { applyCirclePolicy { revision } }
     }`, claim: provenance };
     const deniedPolicy = await tool('mutate', policy, 'editor');
-    assert.match(JSON.parse(deniedPolicy.result.content[0].text).errors[0].message, /graphCommand/);
+    assert.match(JSON.parse(deniedPolicy.result.content[0].text).errors[0].message, /unknown field "applyCirclePolicy"/);
     assert.equal(seen.at(-1)?.method, 'GET');
     const appliedPolicy = await tool('mutate', policy, 'policy-operator');
     const expected = { data: { graphCommand: { applyCirclePolicy: { revision: 1 } } } };

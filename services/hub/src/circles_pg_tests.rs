@@ -299,8 +299,9 @@ async fn another_circle_does_not_change_the_visible_graph() {
     );
     let outside = request(&hub, "outside", "GET", "/api/property-graph", Value::Null).await;
     assert_eq!(outside.0, StatusCode::FORBIDDEN, "{outside:?}");
-    let legacy = request(&hub, "alice", "GET", "/api/tickets", Value::Null).await;
-    assert_eq!(legacy.0, StatusCode::FORBIDDEN, "{legacy:?}");
+    // The domain routes serve the same scope: alice sees no ticket of the private circle.
+    let domain = request(&hub, "alice", "GET", "/api/tickets", Value::Null).await;
+    assert_eq!(domain, (StatusCode::OK, json!([])), "{domain:?}");
 
     let since = |page: &Value| {
         format!(

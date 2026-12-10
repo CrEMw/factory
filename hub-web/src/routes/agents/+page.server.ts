@@ -5,7 +5,7 @@
 // otherwise junk keys would hold the shared limit of 20 pending forever.
 import { fail } from '@sveltejs/kit';
 import type { Actions, PageServerLoad } from './$types';
-import { getJson, isFresh } from '#lib/server/hub';
+import { formActor, getJson, isFresh } from '#lib/server/hub';
 import { myHandle, reloginHref, reviewKey } from '#lib/server/logins';
 
 export type MailboxKey = {
@@ -20,9 +20,10 @@ export type MailboxKey = {
 export type MailboxMessage = { id: number; agent: string; text: string; created_at: string };
 
 export const load: PageServerLoad = async ({ fetch, locals }) => {
+  const actor = formActor(locals);
   const [messages, keys, me] = await Promise.all([
-    getJson<MailboxMessage[]>(fetch, '/api/mailbox/feed'),
-    getJson<MailboxKey[]>(fetch, '/api/mailbox/keys'),
+    getJson<MailboxMessage[]>(fetch, '/api/mailbox/feed', actor),
+    getJson<MailboxKey[]>(fetch, '/api/mailbox/keys', actor),
     myHandle(fetch, locals)
   ]);
   return { messages, keys, me, signedIn: !!locals.user, fresh: isFresh(locals.sessionCreatedAt), relogin: reloginHref('/agents') };

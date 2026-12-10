@@ -157,6 +157,8 @@ pub async fn run(action: Action) -> anyhow::Result<()> {
     m.run(&db).await.context("run migrations")?;
     seed_instance(&db, &config).await?;
     crate::seed::sync_ontology(&db).await?;
+    crate::seed::sync_circle_policy(&db).await?;
+    crate::seed::sync_domain(&db).await?;
     if action == Action::LocalDemo {
         seed_local_demo(&db).await?;
     }
@@ -399,7 +401,7 @@ mod source_tests {
                 .iter()
                 .map(|x| x.version)
                 .collect::<Vec<_>>(),
-            (1000..=1037).collect::<Vec<_>>()
+            (1000..=1039).collect::<Vec<_>>()
         );
     }
 }

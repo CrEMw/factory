@@ -98,8 +98,8 @@ test('browser loads expose exact Crockford edge IDs and accept old document payl
     return new Response(response);
   };
   const document = (path: string, search = '') => loadDocument({
-    fetch, params: { path }, url: new URL(`http://web.test/d/${path}${search}`)
-  } as Parameters<typeof loadDocument>[0]);
+    fetch, params: { path }, url: new URL(`http://web.test/d/${path}${search}`), locals: {}
+  } as unknown as Parameters<typeof loadDocument>[0]);
   assert.deepEqual((await document('guide/read me.md', '?repo=acme%2Fhub'))?.document.documents,
     [{ edge_id: id, path: 'other.md' }]);
   assert.equal((await document('old.md'))?.document.documents, undefined);
@@ -107,6 +107,28 @@ test('browser loads expose exact Crockford edge IDs and accept old document payl
     { edges: [{ id, src: 'one', dst: 'two' }] });
   assert.deepEqual(await getOptionalJson(fetch, '/api/tickets/one/links'),
     { links: [{ id, key: 'two' }], documents: [] });
+});
+
+test('page loads read as the signed-in person; without a session they send no actor', async () => {
+  process.env.HUB_HTTP = 'http://hub.test';
+  const seen: Record<string, string>[] = [];
+  const fetch: typeof globalThis.fetch = async (_input, init) => {
+    seen.push((init?.headers ?? {}) as Record<string, string>);
+    return new Response('{"body":"# Doc"}');
+  };
+  const load = (locals: object) => loadDocument({
+    fetch, params: { path: 'doc.md' }, url: new URL('http://web.test/d/doc.md'), locals
+  } as unknown as Parameters<typeof loadDocument>[0]);
+  await load({ user: { id: 'u1' }, sessionCreatedAt: 0 });
+  await load({});
+  assert.equal(seen[0]['x-hub-actor-kind'], 'human');
+  assert.equal(seen[0]['x-hub-actor'], 'user:u1');
+  assert.equal(seen[0]['x-hub-fresh'], undefined, 'an old session is not fresh');
+  assert.equal(seen[1]['x-hub-actor-kind'], undefined);
+  assert.equal(seen[1]['x-hub-actor'], undefined);
+  assert.equal(seen[1]['x-hub-caller'], 'hub-web');
+  assert.equal(await getOptionalJson(fetch, '/l', { kind: 'human', id: 'user:u2' }) !== 'failed', true);
+  assert.equal(seen[2]['x-hub-actor'], 'user:u2');
 });
 
 test('document and ticket forms submit exact edge IDs and return 400 for invalid IDs', async () => {

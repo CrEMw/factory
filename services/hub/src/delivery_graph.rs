@@ -267,6 +267,7 @@ pub struct Filters {
 
 pub async fn get(
     State(db): State<PgPool>,
+    actor: tx::Actor,
     Query(filters): Query<Filters>,
 ) -> Result<Json<Value>, AppError> {
     let project = non_empty(filters.project.as_deref());
@@ -283,12 +284,13 @@ pub async fn get(
             "offset must be non-negative and limit must be 1 to 100",
         ));
     }
+    let mut tx = tx::begin_graph(&db, &actor).await?;
     let graph = sqlx::query_scalar(READ_GRAPH)
         .bind(project)
         .bind(repo)
         .bind(offset)
         .bind(limit)
-        .fetch_one(&db)
+        .fetch_one(&mut *tx)
         .instrument(telemetry::db_span("select delivery graph"))
         .await
         .context("select delivery graph")?;

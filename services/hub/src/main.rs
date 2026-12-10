@@ -2,6 +2,8 @@ mod adopt;
 mod callers;
 mod capacity;
 #[cfg(test)]
+mod circle_policy_seed_pg_tests;
+#[cfg(test)]
 mod circles_pg_tests;
 // Critical chain computation: parts of the module (Plan::buffer, fixture parsing) are used only by tests and the next stage (pages).
 #[allow(dead_code)]
@@ -37,6 +39,8 @@ mod private_transcript_rls_pg_tests;
 mod project_graph_pg_tests;
 mod property_graph;
 mod query;
+#[cfg(test)]
+mod scoped_domain_pg_tests;
 mod seed;
 mod telemetry;
 mod ticket_seed;
@@ -219,7 +223,8 @@ impl IntoResponse for AppError {
                             StatusCode::UNPROCESSABLE_ENTITY,
                             Json(serde_json::json!({"error":"ontology_validation", "message":cause.message()})),
                         ).into_response(),
-                        Some("GRCIR") | Some("GRDEN") => return (
+                        // 42501: a row security policy refused the write.
+                        Some("GRCIR") | Some("GRDEN") | Some("42501") => return (
                             StatusCode::FORBIDDEN, "graph write not authorized",
                         ).into_response(),
                         _ => (),
@@ -294,6 +299,7 @@ fn non_empty(v: Option<&str>) -> Option<&str> {
 
 async fn list_tickets(
     State(db): State<PgPool>,
+    actor: tx::Actor,
     Query(filter): Query<TicketFilter>,
 ) -> Result<Json<Vec<TicketRow>>, AppError> {
     let project = non_empty(filter.project.as_deref());
@@ -304,13 +310,14 @@ async fn list_tickets(
     if status.is_some_and(|s| !valid_status(s)) {
         return Err(bad("status: open, doing, done or cancelled"));
     }
+    let mut tx = tx::begin_graph(&db, &actor).await?;
     let rows = sqlx::query_as(
         "select seq, project, code, summary, status, priority, tags, created_at, updated_at from tickets \
          where ($1::text is null or project = $1) and ($2::text is null or status = $2) order by seq desc",
     )
     .bind(project)
     .bind(status)
-    .fetch_all(&db)
+    .fetch_all(&mut *tx)
     .instrument(telemetry::db_span("select tickets"))
     .await
     .context("select tickets")?;
@@ -319,13 +326,15 @@ async fn list_tickets(
 
 async fn get_ticket(
     State(db): State<PgPool>,
+    actor: tx::Actor,
     Path(code): Path<String>,
 ) -> Result<Json<TicketDetail>, AppError> {
+    let mut tx = tx::begin_graph(&db, &actor).await?;
     let ticket: Option<Ticket> = sqlx::query_as(&format!(
         "select {TICKET_COLUMNS} from tickets where code = $1"
     ))
     .bind(&code)
-    .fetch_optional(&db)
+    .fetch_optional(&mut *tx)
     .instrument(telemetry::db_span("select ticket"))
     .await
     .context("select ticket")?;
@@ -338,11 +347,11 @@ async fn get_ticket(
          where l.ticket_seq = $1 and l.valid_to is null order by d.path",
     )
     .bind(ticket.seq)
-    .fetch_all(&db)
+    .fetch_all(&mut *tx)
     .instrument(telemetry::db_span("select ticket documents"))
     .await
     .context("select ticket documents")?;
-    let fields = people::ticket_fields(&db, ticket.seq).await?;
+    let fields = people::ticket_fields(&mut *tx, ticket.seq).await?;
     Ok(Json(TicketDetail {
         ticket,
         documents,
@@ -355,8 +364,10 @@ async fn get_ticket(
 /// actor and the provenance `meta` of its transaction (tx.rs).
 async fn ticket_history(
     State(db): State<PgPool>,
+    actor: tx::Actor,
     Path(code): Path<String>,
 ) -> Result<Json<serde_json::Value>, AppError> {
+    let mut tx = tx::begin_graph(&db, &actor).await?;
     let version = |table: &str, field: &str| {
         format!(
             "select valid_from, '{field}', null::jsonb, to_jsonb(v) - 'id' - 'account' - 'ticket_seq' - 'valid_from' \
@@ -375,7 +386,7 @@ async fn ticket_history(
         version("plan.ticket_wsjf", "wsjf"),
     ))
     .bind(&code)
-    .fetch_optional(&db)
+    .fetch_optional(&mut *tx)
     .instrument(telemetry::db_span("select ticket history"))
     .await
     .context("select ticket history")?;
@@ -387,11 +398,15 @@ async fn ticket_history(
     ))
 }
 
-async fn list_projects(State(db): State<PgPool>) -> Result<Json<Vec<ProjectCount>>, AppError> {
+async fn list_projects(
+    State(db): State<PgPool>,
+    actor: tx::Actor,
+) -> Result<Json<Vec<ProjectCount>>, AppError> {
+    let mut tx = tx::begin_graph(&db, &actor).await?;
     let rows = sqlx::query_as(
         "select project, count(*) as tickets from tickets group by project order by project",
     )
-    .fetch_all(&db)
+    .fetch_all(&mut *tx)
     .instrument(telemetry::db_span("select projects"))
     .await
     .context("select projects")?;
@@ -436,7 +451,7 @@ async fn create_ticket(
     // already taken by a code set by hand, the next number is taken. Each attempt runs in its own transaction with an
     // actor: an insert error aborts the transaction.
     for _ in 0..5 {
-        let mut tx = tx::begin(&db, &actor).await?;
+        let mut tx = tx::begin_graph(&db, &actor).await?;
         let (seq,): (i64,) =
             sqlx::query_as("select nextval(pg_get_serial_sequence('tickets', 'seq'))")
                 .fetch_one(&mut *tx)
@@ -444,10 +459,11 @@ async fn create_ticket(
                 .await
                 .context("next ticket seq")?;
         let code = manual.map_or_else(|| code_for(seq), str::to_owned);
-        let row = sqlx::query_as(&format!(
+        // No RETURNING: the read policy needs the ticket projection, which an AFTER trigger creates.
+        let row = sqlx::query(
             "insert into tickets (seq, project, code, summary, body, priority, tags) overriding system value \
-             values ($1, $2, $3, $4, $5, $6, $7) returning {TICKET_COLUMNS}"
-        ))
+             values ($1, $2, $3, $4, $5, $6, $7)",
+        )
         .bind(seq)
         .bind(project)
         .bind(&code)
@@ -455,12 +471,18 @@ async fn create_ticket(
         .bind(new.body.trim())
         .bind(priority)
         .bind(&tags)
-        .fetch_one(&mut *tx)
+        .execute(&mut *tx)
         .instrument(telemetry::db_span("insert ticket"))
         .await;
         match row {
-            Ok(ticket) => {
-                let ticket: Ticket = ticket;
+            Ok(_) => {
+                let ticket: Ticket = sqlx::query_as(&format!(
+                    "select {TICKET_COLUMNS} from tickets where seq = $1"
+                ))
+                .bind(seq)
+                .fetch_one(&mut *tx)
+                .await
+                .context("select new ticket")?;
                 set_ticket_properties(&mut tx, ticket.seq, new.properties.as_ref()).await?;
                 // Assignee and components in the same transaction: an unknown person cancels the creation too.
                 people::apply(&mut tx, ticket.seq, &fields).await?;
@@ -528,7 +550,7 @@ async fn update_ticket(
         components: patch.components.clone(),
     };
     fields.check()?;
-    let mut tx = tx::begin(&db, &actor).await?;
+    let mut tx = tx::begin_graph(&db, &actor).await?;
     let row: Option<Ticket> = sqlx::query_as(&format!(
         "update tickets set \
             project = coalesce($2, project), summary = coalesce($3, summary), status = coalesce($4, status), \
@@ -549,7 +571,18 @@ async fn update_ticket(
     .await
     .context("update ticket")?;
     let Some(ticket) = row else {
-        return Err(AppError::Client(StatusCode::NOT_FOUND, "no such ticket"));
+        // Row security skips a visible ticket that the actor may not write: that is a refusal, not a missing ticket.
+        let visible: bool =
+            sqlx::query_scalar("select exists (select from tickets where code = $1)")
+                .bind(&code)
+                .fetch_one(&mut *tx)
+                .await
+                .context("select ticket")?;
+        return Err(if visible {
+            AppError::Client(StatusCode::FORBIDDEN, "graph write not authorized")
+        } else {
+            AppError::Client(StatusCode::NOT_FOUND, "no such ticket")
+        });
     };
     set_ticket_properties(&mut tx, ticket.seq, patch.properties.as_ref()).await?;
     people::apply(&mut tx, ticket.seq, &fields).await?;
@@ -591,14 +624,18 @@ struct DocumentRow {
     tickets: i64,
 }
 
-async fn list_documents(State(db): State<PgPool>) -> Result<Json<Vec<DocumentRow>>, AppError> {
+async fn list_documents(
+    State(db): State<PgPool>,
+    actor: tx::Actor,
+) -> Result<Json<Vec<DocumentRow>>, AppError> {
+    let mut tx = tx::begin_graph(&db, &actor).await?;
     let rows = sqlx::query_as(
         "select d.repo, d.path, d.role, d.title, d.created_at, d.retired_at, \
                 (select count(*) from ticket_documents l \
                   where l.repo = d.repo and l.path = d.path and l.valid_to is null) as tickets \
          from documents d order by d.created_at desc, d.path",
     )
-    .fetch_all(&db)
+    .fetch_all(&mut *tx)
     .instrument(telemetry::db_span("select documents"))
     .await
     .context("select documents")?;
@@ -607,12 +644,51 @@ async fn list_documents(State(db): State<PgPool>) -> Result<Json<Vec<DocumentRow
 
 /// `/health` is open for probes; the other routes are only for known callers (callers.rs).
 fn app(db: PgPool, callers: callers::Callers) -> Router {
-    let legacy = legacy_api().route_layer(axum::middleware::from_fn(reject_legacy));
+    let legacy = legacy_api().route_layer(axum::middleware::from_fn_with_state(
+        db.clone(),
+        scoped_legacy,
+    ));
     build_app(db, callers, legacy)
 }
 
-async fn reject_legacy(_: axum::extract::Request, _: axum::middleware::Next) -> AppError {
-    AppError::Client(StatusCode::FORBIDDEN, "use the scoped graph API")
+/// The domain routes under circle authorization. hub-web calls them for a human or an agent, the circle policy is
+/// valid, and the actor sees a circle; every handler repeats the scope check in its own transaction, and row
+/// security decides what it reads and writes. Two routes carry their own identity: document sync (the database binds
+/// the `docs-<repo>` caller to its registered repository) and the mailbox exchange by curl key. The tracker and the
+/// delivery import stay closed.
+async fn scoped_legacy(
+    State(db): State<PgPool>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<Response, AppError> {
+    let path = request.uri().path();
+    if path.starts_with("/api/jira/") || path == delivery_graph::IMPORT_PATH {
+        return Err(AppError::Client(
+            StatusCode::FORBIDDEN,
+            "use the scoped graph API",
+        ));
+    }
+    if path == "/api/documents/sync" || path == "/api/mailbox/exchange" {
+        return Ok(next.run(request).await);
+    }
+    let (mut parts, body) = request.into_parts();
+    let hub_web = parts
+        .extensions
+        .get::<callers::Caller>()
+        .is_some_and(|c| c.0 == "hub-web");
+    let actor =
+        <tx::Actor as axum::extract::FromRequestParts<()>>::from_request_parts(&mut parts, &())
+            .await?;
+    if !hub_web || !matches!(actor.kind.as_str(), "human" | "agent") {
+        return Err(AppError::Client(
+            StatusCode::FORBIDDEN,
+            "graph access is not authorized",
+        ));
+    }
+    tx::begin_graph(&db, &actor).await?.commit().await?;
+    Ok(next
+        .run(axum::extract::Request::from_parts(parts, body))
+        .await)
 }
 
 fn legacy_api() -> Router<PgPool> {
@@ -856,6 +932,9 @@ async fn run() -> anyhow::Result<()> {
     );
     if scope_ready {
         seed::sync_scoped_ticket_readiness(&db).await?;
+        // Scope plans are recomputed every 5 s from the plan.dirty queue and at 00:05 installation local time, as the
+        // plan service actor (migration 1038).
+        plan::spawn(db.clone());
     }
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
@@ -1310,6 +1389,110 @@ mod tests {
         }
     }
 
+    // The domain routes in service: hub-web for a human or an agent, then the scope check in the database (none here:
+    // 500). Document sync and the curl mailbox exchange carry their own identity; the tracker and the delivery import stay closed.
+    #[tokio::test]
+    async fn domain_routes_require_a_scoped_human_or_agent() {
+        let hub = app(
+            lazy_db(),
+            callers::Callers::from_set(
+                callers::CallerSet::new([
+                    ("hub-web", WEB_SECRET),
+                    ("docs-demo", DOCS_SECRET),
+                    ("hub-delivery", DELIVERY_SECRET),
+                ])
+                .unwrap(),
+            ),
+        );
+        let call = |method: &str,
+                    uri: &str,
+                    caller: &str,
+                    secret: &str,
+                    kind: Option<&str>,
+                    body: &str| {
+            let mut req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("x-hub-caller", caller)
+                .header("authorization", format!("Bearer {secret}"))
+                .header("content-type", "application/json");
+            if let Some(kind) = kind {
+                req = req
+                    .header(tx::ACTOR_KIND_HEADER, kind)
+                    .header(tx::ACTOR_HEADER, "user:1");
+            }
+            req.body(Body::from(body.to_owned())).unwrap()
+        };
+        for (req, want) in [
+            (
+                call("GET", "/api/tickets", "hub-web", WEB_SECRET, None, ""),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                call(
+                    "POST",
+                    "/api/jira/tick",
+                    "hub-web",
+                    WEB_SECRET,
+                    Some("human"),
+                    "{}",
+                ),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                call(
+                    "POST",
+                    delivery_graph::IMPORT_PATH,
+                    "hub-delivery",
+                    DELIVERY_SECRET,
+                    None,
+                    "{}",
+                ),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                call(
+                    "POST",
+                    "/api/documents/sync",
+                    "docs-demo",
+                    DOCS_SECRET,
+                    None,
+                    "not json",
+                ),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                call(
+                    "POST",
+                    "/api/mailbox/exchange",
+                    "hub-web",
+                    WEB_SECRET,
+                    None,
+                    "{}",
+                ),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                call(
+                    "GET",
+                    "/api/tickets",
+                    "hub-web",
+                    WEB_SECRET,
+                    Some("agent"),
+                    "",
+                ),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+        ] {
+            let what = format!("{} {}", req.method(), req.uri());
+            assert_eq!(
+                hub.clone().oneshot(req).await.unwrap().status(),
+                want,
+                "{what}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn health_stays_open_and_import_is_gone() {
         let health = guarded_app()
@@ -1587,9 +1770,6 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
-        assert!(
-            log.contains(r#""error":"select tickets: pool timed out"#),
-            "{log}"
-        );
+        assert!(log.contains(r#""error":"begin: pool timed out"#), "{log}");
     }
 }

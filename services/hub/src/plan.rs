@@ -435,10 +435,15 @@ struct TicketReadiness {
 }
 
 fn readiness_sql(ticket: &str) -> String {
+    const NOT_ENFORCED: &str =
+        "'{\"enforced\":false,\"start_missing\":[],\"ccpm_missing\":[]}'::jsonb";
     if crate::migrations::uses_baseline() {
-        format!("plan.schedule_readiness(public.instance_account(), {ticket})")
+        // Under circle authorization the evaluator returns NULL (migration 1030): readiness is not enforced then.
+        format!(
+            "coalesce(plan.schedule_readiness(public.instance_account(), {ticket}), {NOT_ENFORCED})"
+        )
     } else {
-        "'{\"enforced\":false,\"start_missing\":[],\"ccpm_missing\":[]}'::jsonb".into()
+        NOT_ENFORCED.into()
     }
 }
 
@@ -896,16 +901,20 @@ pub async fn recompute_dirty_with(
     for &root in &held.left {
         tracing::info!(root, "plan scope write window is over, recompute resumes");
     }
+    // The queue is read as the plan service: row security shows an entry to readers of its root ticket.
+    let mut queue = db.begin().await.context("begin dirty scopes")?;
+    tx::set_identity(&mut queue, &plan_actor()).await?;
     let rows: Vec<(i64, i64)> = sqlx::query_as(
         "select root_seq, marked from plan.dirty where account = (select public.instance_account()) and marked > done \
          and root_seq <> all($2::bigint[]) order by since, root_seq limit $1",
     )
     .bind(batch)
     .bind(&held.roots)
-    .fetch_all(db)
+    .fetch_all(&mut *queue)
     .instrument(telemetry::db_span("select dirty scopes"))
     .await
     .context("select dirty scopes")?;
+    queue.commit().await.context("commit dirty scopes")?;
     let mut written = 0;
     for (root, marked) in rows {
         match recompute(db, root, marked, today).await {
@@ -924,7 +933,8 @@ pub async fn recompute_dirty_with(
 
 /// One pass of the background task: the nightly mark by installation local time, then the queue.
 pub async fn tick(db: &PgPool, last_nightly: &mut Option<NaiveDate>) -> anyhow::Result<usize> {
-    let mut conn = db.acquire().await.context("acquire")?;
+    let mut conn = db.begin().await.context("begin plan tick")?;
+    tx::set_identity(&mut conn, &plan_actor()).await?;
     let now = local_now(&mut conn).await?;
     if nightly_due(now, *last_nightly) {
         sqlx::query("select plan.mark_all_now(public.instance_account())")
@@ -935,7 +945,7 @@ pub async fn tick(db: &PgPool, last_nightly: &mut Option<NaiveDate>) -> anyhow::
         *last_nightly = Some(now.date());
         tracing::info!(day = %now.date(), "all plan scopes marked dirty");
     }
-    drop(conn);
+    conn.commit().await.context("commit plan tick")?;
     recompute_dirty(db, now.date()).await
 }
 
@@ -1055,7 +1065,7 @@ pub async fn put_estimate(
     Json(e): Json<EstimateIn>,
 ) -> Result<Json<EstimateOut>, AppError> {
     e.check().map_err(bad)?;
-    let mut tx = tx::begin(&db, &actor).await?;
+    let mut tx = tx::begin_graph(&db, &actor).await?;
     let seq = seq_of(&mut tx, &code).await?;
     let out: EstimateOut = sqlx::query_as(
         "insert into plan.ticket_estimate (ticket_seq, effort_sp, aggressive_hd, safe_hd, remaining_hd, \
@@ -1130,7 +1140,7 @@ pub async fn put_wsjf(
     Json(w): Json<WsjfBody>,
 ) -> Result<Json<WsjfOut>, AppError> {
     w.check().map_err(bad)?;
-    let mut tx = tx::begin(&db, &actor).await?;
+    let mut tx = tx::begin_graph(&db, &actor).await?;
     let seq = seq_of(&mut tx, &code).await?;
     let out: WsjfOut = sqlx::query_as(&format!(
         "with pw as (insert into plan.ticket_wsjf (ticket_seq, business_value, time_criticality, risk_opportunity) \
@@ -1159,9 +1169,10 @@ pub async fn put_wsjf(
 /// The ticket's live estimate and WSJF: the ticket page forms open with the current values.
 pub async fn get_ticket_plan(
     State(db): State<PgPool>,
+    actor: Actor,
     Path(code): Path<String>,
 ) -> Result<Json<Value>, AppError> {
-    let mut conn = db.acquire().await.context("acquire")?;
+    let mut conn = tx::begin_graph(&db, &actor).await?;
     let seq = seq_of(&mut conn, &code).await?;
     let estimate: Option<EstimateOut> = sqlx::query_as(
         "select t.code, e.effort_sp::int8 as effort_sp, e.aggressive_hd::int8 as aggressive_hd, \
@@ -1350,7 +1361,7 @@ pub async fn create_scope(
     let Some(root) = s.root.as_deref().map(str::trim).filter(|r| !r.is_empty()) else {
         return Err(bad("root: code of the umbrella ticket"));
     };
-    let mut tx = tx::begin(&db, &actor).await?;
+    let mut tx = tx::begin_graph(&db, &actor).await?;
     let seq = seq_of(&mut tx, root).await?;
     if live_scope(&mut tx, seq).await?.is_some() {
         return Err(json_err(
@@ -1372,7 +1383,7 @@ pub async fn update_scope(
     if s.root.is_some() {
         return Err(bad("root goes in the path"));
     }
-    let mut tx = tx::begin(&db, &actor).await?;
+    let mut tx = tx::begin_graph(&db, &actor).await?;
     let seq = seq_of(&mut tx, &root).await?;
     let Some(live) = live_scope(&mut tx, seq).await? else {
         return Err(no_scope());
@@ -1411,12 +1422,16 @@ const SCOPE_SUMMARY: &str = "select s.id, s.root_seq, t.code as root, t.summary,
     left join plan.baseline_live b on b.account = s.account and b.root_seq = s.root_seq \
     where s.account = (select public.instance_account()) and s.valid_to is null and ($1::text is null or t.project = $1)";
 
-pub async fn list_scopes(State(db): State<PgPool>) -> Result<Json<Vec<ScopeSummary>>, AppError> {
-    Ok(Json(scope_summaries(&db, None, "s.root_seq").await?))
+pub async fn list_scopes(
+    State(db): State<PgPool>,
+    actor: Actor,
+) -> Result<Json<Vec<ScopeSummary>>, AppError> {
+    let mut tx = tx::begin_graph(&db, &actor).await?;
+    Ok(Json(scope_summaries(&mut tx, None, "s.root_seq").await?))
 }
 
 async fn scope_summaries(
-    db: &PgPool,
+    db: &mut PgConnection,
     project: Option<&str>,
     order: &'static str,
 ) -> Result<Vec<ScopeSummary>, AppError> {
@@ -1450,12 +1465,10 @@ fn calendar() -> Value {
 
 pub async fn get_plan(
     State(db): State<PgPool>,
+    actor: Actor,
     Path(root): Path<String>,
 ) -> Result<Json<Value>, AppError> {
-    let mut conn = db
-        .begin_with("begin isolation level repeatable read read only")
-        .await
-        .context("begin plan snapshot")?;
+    let mut conn = tx::begin_graph_snapshot(&db, &actor).await?;
     let seq = seq_of(&mut conn, &root).await?;
     let Some(scope) = live_scope(&mut conn, seq).await? else {
         return Err(no_scope());
@@ -1532,9 +1545,10 @@ pub struct FeverPoint {
 /// Fever points of a scope by day and buffer, of all baselines (each point has its baseline); empty until a baseline is approved.
 pub async fn get_fever(
     State(db): State<PgPool>,
+    actor: Actor,
     Path(root): Path<String>,
 ) -> Result<Json<Value>, AppError> {
-    let mut conn = db.acquire().await.context("acquire")?;
+    let mut conn = tx::begin_graph(&db, &actor).await?;
     let seq = seq_of(&mut conn, &root).await?;
     let Some(scope) = live_scope(&mut conn, seq).await? else {
         return Err(no_scope());
@@ -1585,7 +1599,7 @@ pub async fn approve(
         ));
     }
     let accept = body.is_some_and(|b| b.accept_defaults);
-    let mut tx = tx::begin(&db, &actor).await?;
+    let mut tx = tx::begin_graph(&db, &actor).await?;
     let seq = seq_of(&mut tx, &root).await?;
     let today = local_now(&mut tx).await?.date();
     let Some(l) = load(&mut tx, seq).await? else {
@@ -1755,16 +1769,14 @@ fn next_for(
 
 pub async fn next(
     State(db): State<PgPool>,
+    actor: Actor,
     Query(q): Query<NextQuery>,
 ) -> Result<Json<NextOut>, AppError> {
     let person = q.person.as_deref().map(str::trim).unwrap_or("");
     if !people::valid_handle(person) {
         return Err(bad("person: handle of a person (e.g. alice)"));
     }
-    let mut conn = db
-        .begin_with("begin isolation level repeatable read read only")
-        .await
-        .context("begin next task snapshot")?;
+    let mut conn = tx::begin_graph_snapshot(&db, &actor).await?;
     let (known,): (bool,) = sqlx::query_as(
         "select exists (select 1 from graph.person where account = (select public.instance_account()) and handle = $1)",
     )
@@ -1900,6 +1912,7 @@ pub struct BacklogItem {
 /// Backlog: open and doing leaves (without live part_of subtasks) by WSJF descending, then seq; scopes by root WSJF.
 pub async fn backlog(
     State(db): State<PgPool>,
+    actor: Actor,
     Query(q): Query<BacklogQuery>,
 ) -> Result<Json<Value>, AppError> {
     let project = q
@@ -1914,6 +1927,7 @@ pub async fn backlog(
     if !(1..=500).contains(&limit) {
         return Err(bad("limit: 1 to 500"));
     }
+    let mut tx = tx::begin_graph(&db, &actor).await?;
     let items: Vec<BacklogItem> = sqlx::query_as(&format!(
         "select tickets.code, tickets.project, tickets.summary, tickets.status, tickets.priority, \
          pe.effort_sp::int8 as effort_sp, \
@@ -1933,12 +1947,12 @@ pub async fn backlog(
     ))
     .bind(project)
     .bind(limit)
-    .fetch_all(&db)
+    .fetch_all(&mut *tx)
     .instrument(telemetry::db_span("select backlog"))
     .await
     .context("select backlog")?;
     let total = items.first().map_or(0, |i| i.total);
-    let scopes = scope_summaries(&db, project, "wsjf_root desc nulls last, s.root_seq").await?;
+    let scopes = scope_summaries(&mut tx, project, "wsjf_root desc nulls last, s.root_seq").await?;
     Ok(Json(json!({
         "total": total,
         "items": items,

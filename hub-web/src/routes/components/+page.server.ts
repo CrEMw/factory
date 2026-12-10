@@ -6,7 +6,8 @@ import { formActor, getOptionalJson, refused, sendJson, type Component } from '#
 import { t } from '#lib/i18n/index';
 
 export const load: PageServerLoad = async ({ fetch, locals }) => {
-  const components = await getOptionalJson<Component[]>(fetch, '/api/components');
+  const actor = formActor(locals);
+  const components = await getOptionalJson<Component[]>(fetch, '/api/components', actor);
   return {
     components: typeof components === 'string' ? null : components,
     failed: components === 'failed',

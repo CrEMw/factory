@@ -272,6 +272,21 @@ pub(crate) async fn begin_graph(
     Ok(tx)
 }
 
+/// A read-only repeatable-read snapshot with the actor and the scope check, for reads that must be consistent.
+pub(crate) async fn begin_graph_snapshot(
+    db: &PgPool,
+    actor: &Actor,
+) -> Result<Transaction<'static, Postgres>, AppError> {
+    let mut tx = db
+        .begin_with("begin isolation level repeatable read read only")
+        .instrument(telemetry::db_span("begin snapshot"))
+        .await
+        .context("begin snapshot")?;
+    set_actor(&mut tx, actor).await?;
+    require_graph_scope(&mut tx).await?;
+    Ok(tx)
+}
+
 /// Check policy and membership in the transaction that will read or write graph records.
 pub(crate) async fn require_graph_scope(
     tx: &mut Transaction<'_, Postgres>,

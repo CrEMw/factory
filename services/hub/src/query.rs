@@ -21,7 +21,7 @@ use crate::{
     config::local_date,
     non_empty,
     people::{valid_handle, valid_slug},
-    telemetry, valid_priority, valid_project, valid_status,
+    telemetry, tx, valid_priority, valid_project, valid_status,
 };
 
 pub const MAX_LIMIT: i64 = 500;
@@ -324,13 +324,18 @@ pub struct Page<T> {
     pub component: Option<String>,
 }
 
-pub async fn ticket_page(db: &PgPool, q: &PageQuery) -> Result<Page<TicketItem>, AppError> {
+pub async fn ticket_page(
+    db: &PgPool,
+    actor: &tx::Actor,
+    q: &PageQuery,
+) -> Result<Page<TicketItem>, AppError> {
     let (f, sort, limit, offset) = parse(q)?;
+    let mut tx = tx::begin_graph(db, actor).await?;
     let mut count = QueryBuilder::new("select count(*) from tickets");
     push_where(&mut count, &f, false);
     let (total,): (i64,) = count
         .build_query_as()
-        .fetch_one(db)
+        .fetch_one(&mut *tx)
         .instrument(telemetry::db_span("count tickets"))
         .await
         .context("count tickets")?;
@@ -347,7 +352,7 @@ pub async fn ticket_page(db: &PgPool, q: &PageQuery) -> Result<Page<TicketItem>,
         .push_bind(offset);
     let items = rows
         .build_query_as()
-        .fetch_all(db)
+        .fetch_all(&mut *tx)
         .instrument(telemetry::db_span("select ticket page"))
         .await
         .context("select ticket page")?;
@@ -365,9 +370,10 @@ pub async fn ticket_page(db: &PgPool, q: &PageQuery) -> Result<Page<TicketItem>,
 
 pub async fn get_ticket_page(
     State(db): State<PgPool>,
+    actor: tx::Actor,
     Query(q): Query<PageQuery>,
 ) -> Result<Json<Page<TicketItem>>, AppError> {
-    Ok(Json(ticket_page(&db, &q).await?))
+    Ok(Json(ticket_page(&db, &actor, &q).await?))
 }
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -391,18 +397,23 @@ pub struct Stats {
     pub active_tags: Vec<TagCount>,
 }
 
-pub async fn ticket_stats(db: &PgPool, q: &PageQuery) -> Result<Stats, AppError> {
+pub async fn ticket_stats(
+    db: &PgPool,
+    actor: &tx::Actor,
+    q: &PageQuery,
+) -> Result<Stats, AppError> {
     let (f, ..) = parse(q)?;
     // ready means open: per-status counters would silently shrink to one cell with it.
     if f.ready {
         return Err(bad("ready: not supported in ticket stats"));
     }
+    let mut tx = tx::begin_graph(db, actor).await?;
     let mut cells = QueryBuilder::new("select status, priority, count(*) as tickets from tickets");
     push_where(&mut cells, &f, true);
     cells.push(" group by status, priority order by status, priority nulls last");
     let cells = cells
         .build_query_as()
-        .fetch_all(db)
+        .fetch_all(&mut *tx)
         .instrument(telemetry::db_span("ticket stats"))
         .await
         .context("ticket stats")?;
@@ -412,7 +423,7 @@ pub async fn ticket_stats(db: &PgPool, q: &PageQuery) -> Result<Stats, AppError>
     tags.push(" and status in ('open', 'doing') group by tag order by count(*) desc, tag limit 10");
     let active_tags = tags
         .build_query_as()
-        .fetch_all(db)
+        .fetch_all(&mut *tx)
         .instrument(telemetry::db_span("active tags"))
         .await
         .context("active tags")?;
@@ -421,9 +432,10 @@ pub async fn ticket_stats(db: &PgPool, q: &PageQuery) -> Result<Stats, AppError>
 
 pub async fn get_ticket_stats(
     State(db): State<PgPool>,
+    actor: tx::Actor,
     Query(q): Query<PageQuery>,
 ) -> Result<Json<Stats>, AppError> {
-    Ok(Json(ticket_stats(&db, &q).await?))
+    Ok(Json(ticket_stats(&db, &actor, &q).await?))
 }
 
 #[derive(Deserialize, Default)]
@@ -503,6 +515,7 @@ fn flag(v: Option<&str>) -> Result<bool, AppError> {
 
 pub async fn get_document_page(
     State(db): State<PgPool>,
+    actor: tx::Actor,
     Query(q): Query<DocQuery>,
 ) -> Result<Json<DocPage>, AppError> {
     let role = non_empty(q.role.as_deref()).map(str::to_owned);
@@ -548,11 +561,12 @@ pub async fn get_document_page(
                 .push(")");
         }
     };
+    let mut tx = tx::begin_graph(&db, &actor).await?;
     let mut count = QueryBuilder::new("select count(*) from documents d");
     filter(&mut count, true);
     let (total,): (i64,) = count
         .build_query_as()
-        .fetch_one(&db)
+        .fetch_one(&mut *tx)
         .instrument(telemetry::db_span("count documents"))
         .await
         .context("count documents")?;
@@ -569,7 +583,7 @@ pub async fn get_document_page(
         .push_bind(offset);
     let items = rows
         .build_query_as()
-        .fetch_all(&db)
+        .fetch_all(&mut *tx)
         .instrument(telemetry::db_span("select document page"))
         .await
         .context("select document page")?;
@@ -578,7 +592,7 @@ pub async fn get_document_page(
     roles.push(" group by d.role order by d.role");
     let roles = roles
         .build_query_as()
-        .fetch_all(&db)
+        .fetch_all(&mut *tx)
         .instrument(telemetry::db_span("document roles"))
         .await
         .context("document roles")?;
@@ -588,7 +602,7 @@ pub async fn get_document_page(
          from document_repository r left join repository_document_sync_state s on s.repo = r.repo \
          order by r.repo",
     )
-    .fetch_all(&db)
+    .fetch_all(&mut *tx)
     .instrument(telemetry::db_span("document repositories"))
     .await
     .context("document repositories")?;

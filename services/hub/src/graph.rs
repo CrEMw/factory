@@ -374,7 +374,7 @@ pub async fn create_edge(
     Json(mut new): Json<NewEdge>,
 ) -> Result<(StatusCode, Json<Edge>), AppError> {
     check(&mut new)?;
-    let mut tx = tx::begin(&db, &actor).await?;
+    let mut tx = tx::begin_graph(&db, &actor).await?;
     check_edge_shape(&mut tx, &new, "true").await?;
     let src = edge_node_id(&mut tx, &new.src).await?;
     let dst = edge_node_id(&mut tx, &new.dst).await?;
@@ -677,7 +677,7 @@ pub async fn confirm_edge(
             json!({"error": "confirm_requires_human"}),
         ));
     }
-    let mut tx = tx::begin(&db, &actor).await?;
+    let mut tx = tx::begin_graph(&db, &actor).await?;
     let row: Option<(i64,)> = sqlx::query_as(
         "update graph.edge set state = 'confirmed', confirmed_at = now(), confirmed_by = $2 \
          where account = (select public.instance_account()) and id = $1 and state = 'proposed' returning id",
@@ -705,7 +705,7 @@ pub async fn close_edge(
     Json(close): Json<CloseEdge>,
 ) -> Result<Json<Edge>, AppError> {
     let reason = close_reason(&close.reason)?;
-    let mut tx = tx::begin(&db, &actor).await?;
+    let mut tx = tx::begin_graph(&db, &actor).await?;
     let changed = close_edge_row(&mut tx, &actor, id, reason).await?;
     let out = edge(&mut tx, id)
         .await?
@@ -798,13 +798,15 @@ pub(crate) async fn close_edge_by_id(
 
 pub async fn ticket_links(
     State(db): State<PgPool>,
+    actor: tx::Actor,
     Path(code): Path<String>,
 ) -> Result<Json<Links>, AppError> {
+    let mut tx = tx::begin_graph(&db, &actor).await?;
     let node: Option<(i64, i64)> = sqlx::query_as(
         "select gt.node_id, t.seq from tickets t join graph.ticket gt on gt.ticket_seq = t.seq where t.code = $1",
     )
     .bind(&code)
-    .fetch_optional(&db)
+    .fetch_optional(&mut *tx)
     .instrument(telemetry::db_span("select ticket node"))
     .await
     .context("select ticket node")?;
@@ -817,7 +819,7 @@ pub async fn ticket_links(
          where l.ticket_seq = $1 and l.valid_to is null order by l.rel, d.repo, d.path",
     )
     .bind(seq)
-    .fetch_all(&db)
+    .fetch_all(&mut *tx)
     .instrument(telemetry::db_span("select ticket documents"))
     .await
     .context("select ticket documents")?;
@@ -832,7 +834,7 @@ pub async fn ticket_links(
          order by e.rel, e.id",
     )
     .bind(node)
-    .fetch_all(&db)
+    .fetch_all(&mut *tx)
     .instrument(telemetry::db_span("select ticket links"))
     .await
     .context("select ticket links")?;
