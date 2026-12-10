@@ -1,5 +1,5 @@
 //! Hub seeds from a directory (step 2.6 of the factory plan): `people.toml`, `components.toml`, `scopes.toml`,
-//! `repositories.toml`, `tracker.toml`, `delivery.json`, `tickets/*.jsonl`
+//! `repositories.toml`, `tracker.toml`, `delivery.json`, `ontology.json`, `tickets/*.jsonl`
 //! and `links/*.jsonl` (by file name) are read at startup from `HUB_SEED_DIR` instead of being embedded in the binary.
 //! That way an installation carries its data next to the image, not inside it.
 //!
@@ -21,6 +21,7 @@ use crate::{migrations, tx};
 const TICKET_READINESS: &str = "ticket-readiness.json";
 const PROJECT_SCHEDULE: &str = "project-schedule.json";
 const PROJECT_FLOW: &str = "project-flow.json";
+const ONTOLOGY: &str = "ontology.json";
 
 /// Seed file texts; `None`: the file is not in the directory.
 #[derive(Default, Debug)]
@@ -32,6 +33,8 @@ pub struct Seeds {
     /// `tracker.toml`: the tracker sync is on only with this file.
     pub tracker: Option<String>,
     pub delivery: Option<String>,
+    /// `ontology.json`: installation property definitions, applied by `hub migrate` (`sync_ontology`).
+    pub ontology: Option<String>,
     pub ticket_readiness: Option<String>,
     pub project_schedule: Option<String>,
     pub project_flow: Option<String>,
@@ -88,6 +91,7 @@ impl Seeds {
             repositories: file("repositories.toml")?,
             tracker: file("tracker.toml")?,
             delivery: file("delivery.json")?,
+            ontology: file(ONTOLOGY)?,
             ticket_readiness: file(TICKET_READINESS)?,
             project_schedule: file(PROJECT_SCHEDULE)?,
             project_flow: file(PROJECT_FLOW)?,
@@ -105,6 +109,7 @@ impl Seeds {
             ("repositories.toml", &self.repositories),
             ("tracker.toml", &self.tracker),
             ("delivery.json", &self.delivery),
+            (ONTOLOGY, &self.ontology),
             (TICKET_READINESS, &self.ticket_readiness),
             (PROJECT_SCHEDULE, &self.project_schedule),
             (PROJECT_FLOW, &self.project_flow),
@@ -124,6 +129,34 @@ pub(crate) async fn sync_scoped_ticket_readiness(db: &PgPool) -> anyhow::Result<
     };
     let text = optional(&PathBuf::from(dir).join(TICKET_READINESS))?;
     sync_ticket_readiness(db, text.as_deref()).await
+}
+
+/// `hub migrate` applies `ontology.json` of `HUB_SEED_DIR` as the schema owner: the runtime role cannot change the catalog.
+pub(crate) async fn sync_ontology(db: &PgPool) -> anyhow::Result<()> {
+    let Some(dir) = std::env::var_os("HUB_SEED_DIR").filter(|dir| !dir.is_empty()) else {
+        return Ok(());
+    };
+    apply_ontology(db, optional(&PathBuf::from(dir).join(ONTOLOGY))?.as_deref()).await
+}
+
+pub(crate) async fn apply_ontology(db: &PgPool, text: Option<&str>) -> anyhow::Result<()> {
+    let Some(text) = text else { return Ok(()) };
+    anyhow::ensure!(
+        migrations::uses_baseline(),
+        "the ontology seed requires the baseline"
+    );
+    let definitions: serde_json::Value =
+        serde_json::from_str(text).context("parse ontology.json")?;
+    let mut transaction = db.begin().await.context("begin ontology seed")?;
+    let result: serde_json::Value =
+        sqlx::query_scalar("select graph.seed_property_definitions($1)")
+            .bind(Json(definitions))
+            .fetch_one(&mut *transaction)
+            .await
+            .context("apply ontology.json")?;
+    transaction.commit().await.context("commit ontology seed")?;
+    tracing::info!(%result, "ontology seed applied");
+    Ok(())
 }
 
 pub(crate) async fn sync_project_flow(db: &PgPool, text: Option<&str>) -> anyhow::Result<()> {
@@ -326,7 +359,8 @@ mod tests {
                 .files()
                 .iter()
                 .filter(|f| {
-                    !f.starts_with("tickets/") && *f != "tracker.toml" && *f != "delivery.json"
+                    !f.starts_with("tickets/")
+                        && !matches!(f.as_str(), "tracker.toml" | "delivery.json" | ONTOLOGY)
                 })
                 .count();
             assert_eq!(n, 5, "{}: {:?}", dir.display(), s.files());

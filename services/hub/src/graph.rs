@@ -68,7 +68,6 @@ const GENERIC_EDGE_LINKABLE: &str = "
     r.src_kind not in ('meeting_series', 'transcript', 'handoff', 'work_session', 'work_message', 'work_evidence', 'work_decision')
     and r.dst_kind not in ('meeting_series', 'transcript', 'handoff', 'work_session', 'work_message', 'work_evidence', 'work_decision')
     and (r.src_kind, r.rel, r.dst_kind) not in (
-        ('repository', 'in_project', 'project'),
         ('pull_request', 'in_repository', 'repository'),
         ('pull_request', 'tracks', 'jira_issue'),
         ('pull_request', 'from_replit_task', 'replit_task'),
@@ -751,12 +750,12 @@ pub(crate) async fn close_edge_by_id(
     State(db): State<PgPool>,
     Extension(caller): Extension<Caller>,
     actor: Actor,
-    Path(id): Path<i64>,
+    Path(id): Path<String>,
     Json(input): Json<CloseEdge>,
 ) -> Result<Json<Value>, AppError> {
     graph_records::check_writer(&caller, &actor)?;
     let reason = close_reason(&input.reason)?;
-    if id <= 0 {
+    if !property_graph::valid_id(&id) {
         return Err(bad("invalid edge id"));
     }
     let mut tx = tx::begin_graph(&db, &actor).await?;
@@ -766,12 +765,14 @@ pub(crate) async fn close_edge_by_id(
     } else {
         "true"
     };
-    let writable: bool = sqlx::query_scalar(&format!(
-        "select not graph.scoped() and graph.writable(e.circle_labels,e.writer_circle) and ({linkable}) and ({occurrence_policy})
+    // A scoped writer closes what it may connect: the same shape catalog, circle write grant and occurrence policy.
+    let (internal, writable): (i64, bool) = sqlx::query_as(&format!(
+        "select e.id, graph.writable(e.circle_labels,e.writer_circle) and ({linkable}) and ({occurrence_policy})
          from graph.edge e join graph.rel_shape r using(account,rel,src_kind,dst_kind)
-         where e.account=public.instance_account() and e.id=$1"
+         where e.account=public.instance_account()
+           and (case when graph.scoped() then e.scope_id::text else e.id::text end)=$1"
     ))
-    .bind(id)
+    .bind(&id)
     .fetch_optional(&mut *tx)
     .await.context("resolve graph edge to close")?
     .ok_or_else(|| err(StatusCode::NOT_FOUND, json!({"error":"unknown_edge"})))?;
@@ -781,9 +782,9 @@ pub(crate) async fn close_edge_by_id(
             json!({"error":"graph_write_not_authorized"}),
         ));
     }
-    let changed = close_edge_row(&mut tx, &actor, id, reason).await?;
+    let changed = close_edge_row(&mut tx, &actor, internal, reason).await?;
     if !changed
-        && edge(&mut tx, id)
+        && edge(&mut tx, internal)
             .await?
             .and_then(|edge| edge.close_reason)
             .as_deref()
@@ -792,7 +793,7 @@ pub(crate) async fn close_edge_by_id(
         return Err(err(StatusCode::CONFLICT, json!({"error":"closed"})));
     }
     tx.commit().await.context("commit graph edge closure")?;
-    Ok(Json(json!({"id":id.to_string(),"changed":changed})))
+    Ok(Json(json!({"id":id,"changed":changed})))
 }
 
 pub async fn ticket_links(

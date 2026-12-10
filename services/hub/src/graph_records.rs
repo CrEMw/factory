@@ -156,6 +156,8 @@ fn evidence_property(key: &str) -> bool {
     )
 }
 
+const PROJECT: &str = "project";
+
 const WRITABLE_NODE_LABEL: AppError =
     AppError::Client(StatusCode::FORBIDDEN, "graph label is not writable");
 
@@ -280,11 +282,22 @@ async fn write_node(
     if input.key.as_deref().is_some_and(|key| !valid_key(key)) {
         return Err(bad("invalid stable graph key"));
     }
+    // Tickets, documents, plans and flows refer to a project by its key: it is the slug itself, not a scoped record key.
+    // A slug is installation-wide, so only a writer of the home circle creates a project (writer circle = home);
+    // its circle labels may still narrow who reads it.
+    if input.label == PROJECT
+        && (input.parent.is_some() || !input.key.as_deref().is_some_and(crate::valid_project))
+    {
+        return Err(bad(
+            "a project requires a slug key of lowercase letters, digits and hyphens",
+        ));
+    }
     let parent = prepare_parent(tx, &mut input).await?;
     // Include the reader labels in the unique key so a hidden record cannot affect a visible write.
     let (labels, writer, key): (Option<Vec<String>>, Option<String>, String) = sqlx::query_as(
         "select coalesce($2,k.circle_labels), coalesce($3,k.writer_circle), \
             case when $4::text is null then gen_random_uuid()::text \
+                when k.kind = 'project' then $4 \
                 when $5::bigint is not null then 'meeting:' || $5 || ':' || $4 \
                 when graph.scoped() then coalesce(( \
                     select n.key from graph.node n where (n.account,n.kind) = (k.account,k.kind) \
@@ -301,7 +314,8 @@ async fn write_node(
          where k.account = public.instance_account() and k.kind = $1 \
            and graph.visible(k.circle_labels) and graph.writable(coalesce($2,k.circle_labels), coalesce($3,k.writer_circle)) \
            and case when $5 is not null then graph.node_parent_writable_kind(k.account,k.kind) \
-                else exists (select from graph.node_write_policy p where (p.account,p.kind) = (k.account,k.kind)) end",
+                else exists (select from graph.node_write_policy p where (p.account,p.kind) = (k.account,k.kind)) end \
+           and (k.kind <> 'project' or graph.scope_writer(coalesce($3,k.writer_circle)) = graph.scope_writer(null))",
     )
     .bind(&input.label)
     .bind(input.circle_labels)
@@ -335,10 +349,29 @@ async fn write_node(
             and graph.scope_labels(circle_labels) <@ graph.scope_labels($5) and graph.scope_writer(writer_circle) = graph.scope_writer($6))) \
          and graph.writable(circle_labels,writer_circle) and meeting_parent_id is not distinct from $7"
     ))
-    .bind(input.label).bind(key).bind(input.name).bind(properties).bind(labels).bind(writer).bind(parent)
-    .fetch_optional(&mut **tx).await.context("replay graph record creation")?
-    .ok_or(AppError::Client(StatusCode::CONFLICT, "graph key already exists with different content or scope"))?;
-    Ok((false, node))
+    .bind(&input.label).bind(&key).bind(input.name).bind(properties).bind(labels).bind(writer).bind(parent)
+    .fetch_optional(&mut **tx).await.context("replay graph record creation")?;
+    if let Some(node) = node {
+        return Ok((false, node));
+    }
+    // Project slugs are installation-wide: a slug taken in a circle the caller cannot see answers like an
+    // unauthorized write, so the response reveals no hidden project.
+    if input.label == PROJECT
+        && !sqlx::query_scalar::<_, bool>(
+            "select exists (select from graph.node where account = public.instance_account() \
+             and kind = 'project' and key = $1 and graph.fact_visible(circle_labels))",
+        )
+        .bind(&key)
+        .fetch_one(&mut **tx)
+        .await
+        .context("check visible project slug")?
+    {
+        return Err(WRITABLE_NODE_LABEL);
+    }
+    Err(AppError::Client(
+        StatusCode::CONFLICT,
+        "graph key already exists with different content or scope",
+    ))
 }
 
 async fn prepare_parent(

@@ -33,6 +33,8 @@ mod plan;
 mod plan_seed;
 #[cfg(test)]
 mod private_transcript_rls_pg_tests;
+#[cfg(test)]
+mod project_graph_pg_tests;
 mod property_graph;
 mod query;
 mod seed;
