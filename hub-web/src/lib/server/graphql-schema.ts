@@ -229,7 +229,9 @@ export function createGraphqlSchema(ontology: Ontology): GraphQLSchema {
   const usedNames = new Set([
     'Node', 'Edge', 'GenericNode', 'GenericEdge', 'NodePage', 'EdgePage', 'Query', 'Mutation', 'Subscription',
     'Ontology', 'OntologyEditScope', 'NodeKind', 'EdgeType', 'PropertyDefinition', 'GraphChange', 'JSON', 'DateTime',
-    'String', 'ID', 'Boolean', 'Int', 'Float', 'CreateNodeInput', 'UpdateNodeInput'
+    'String', 'ID', 'Boolean', 'Int', 'Float', 'CreateNodeInput', 'UpdateNodeInput',
+    'OntologyChangeInput', 'OntologyChangeResult', 'OntologyNodeKindInput', 'OntologyEdgeTypeInput',
+    'OntologyPropertyInput', 'OntologyPropertyTargetInput', 'OntologyPropertyType'
   ]);
   // Persisted labels can collide with names of input objects declared by domain operations.
   function reserve(type: GraphQLType) {

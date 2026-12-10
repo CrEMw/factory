@@ -58,20 +58,33 @@ function fixture(): GraphqlContext {
 }
 
 test('ontology editors can submit a declarative change through the GraphQL mutation', async () => {
-  const definitions = { edgeTypes: [{ label: 'product_owner', from: 'person', to: 'project' }] };
+  const edge = { label: 'product_owner', from: 'person', to: 'project' };
+  const input = {
+    circle: null, expectedRevision: 3, nodeKinds: null, edgeTypes: [edge],
+    properties: [
+      { target: { nodeKind: 'project' }, key: 'rank', type: 'INTEGER', required: false, description: null },
+      { target: { edge }, key: 'stage', type: 'STRING', required: null, description: 'Current project stage.' }
+    ]
+  };
   const context = fixture();
   context.request = async (method, path, body) => {
     assert.equal(method, 'POST');
     assert.equal(path, '/api/ontology');
-    assert.deepEqual(body, { scope: null, expected_revision: 3, definitions });
-    return { revision: 4, added: 1 };
+    assert.deepEqual(JSON.parse(JSON.stringify(body)), { scope: null, expected_revision: 3, definitions: {
+      edgeTypes: [edge],
+      properties: [
+        { nodeKind: 'project', key: 'rank', type: 'integer', required: false },
+        { edgeType: 'product_owner', from: 'person', to: 'project', key: 'stage', type: 'string', description: 'Current project stage.' }
+      ]
+    } });
+    return { revision: 4, added: 3 };
   };
   const schema = createGraphqlSchema({ ...ontology, edit_scopes: [{ circle: null, namespace: null, revision: 3 }] });
   const result = await graphql({ schema, contextValue: context,
-    source: 'mutation($defs: JSON!) { applyOntology(expectedRevision: 3, definitions: $defs) }',
-    variableValues: { defs: definitions } });
+    source: 'mutation($input: OntologyChangeInput!) { applyOntology(input: $input) { revision added } }',
+    variableValues: { input } });
   assert.equal(result.errors, undefined);
-  assert.deepEqual(result.data?.applyOntology, { revision: 4, added: 1 });
+  assert.deepEqual(JSON.parse(JSON.stringify(result.data?.applyOntology)), { revision: 4, added: 3 });
   const read = await graphql({ schema, source: '{ ontology { revision } }' });
   assert.equal((read.data?.ontology as { revision: number }).revision, 3);
   assert.equal(createGraphqlSchema(ontology).getMutationType()?.getFields().applyOntology, undefined);
@@ -82,6 +95,58 @@ test('ontology editors can submit a declarative change through the GraphQL mutat
   const scopes = await graphql({ schema: circleSchema, source: '{ ontology { editScopes { circle namespace revision } } }' });
   assert.deepEqual(JSON.parse(JSON.stringify(scopes.data)), { ontology: { editScopes: [circleScope] } });
   assert.ok(circleSchema.getMutationType()?.getFields().applyOntology);
+});
+
+test('ontology mutations publish typed definitions and reject malformed changes before writing', async () => {
+  const schema = createGraphqlSchema({ ...ontology, edit_scopes: [{ circle: null, namespace: null, revision: 3 }] });
+  const mutation = schema.getMutationType()!.getFields().applyOntology;
+  assert.deepEqual(mutation.args.map(arg => [arg.name, String(arg.type)]), [['input', 'OntologyChangeInput!']]);
+  assert.equal(String(mutation.type), 'OntologyChangeResult!');
+  const result = await graphql({ schema, source: `{
+    input: __type(name: "OntologyChangeInput") { inputFields { name description } }
+    target: __type(name: "OntologyPropertyTargetInput") { isOneOf inputFields { name } }
+    propertyType: __type(name: "OntologyPropertyType") { enumValues { name } }
+    result: __type(name: "OntologyChangeResult") { fields { name type { kind ofType { name } } } }
+  }` });
+  assert.equal(result.errors, undefined);
+  const info = JSON.parse(JSON.stringify(result.data));
+  assert.deepEqual(info.input.inputFields.map((field: { name: string }) => field.name),
+    ['circle', 'expectedRevision', 'nodeKinds', 'edgeTypes', 'properties']);
+  assert.ok(info.input.inputFields.every((field: { description: string }) => field.description?.length > 0));
+  assert.deepEqual(info.target, { isOneOf: true, inputFields: [{ name: 'nodeKind' }, { name: 'edge' }] });
+  assert.deepEqual(info.propertyType.enumValues.map((value: { name: string }) => value.name),
+    ['STRING', 'INTEGER', 'NUMBER', 'BOOLEAN', 'DATETIME', 'ARRAY', 'OBJECT', 'JSON']);
+  assert.deepEqual(info.result.fields, ['revision', 'added'].map(name => ({ name, type: { kind: 'NON_NULL', ofType: { name: 'Int' } } })));
+  const context = fixture();
+  let writes = 0;
+  context.request = async () => { writes++; throw new Error('unexpected ontology write'); };
+  for (const [input, message] of [
+    ['{}', /expectedRevision/],
+    ['{expectedRevision: 3, properties: [null]}', /non-null|OntologyPropertyInput/i],
+    ['{expectedRevision: 3, properties: [{target: {}, key: "note", type: STRING}]}', /one.*(key|field)/i],
+    ['{expectedRevision: 3, properties: [{target: {nodeKind: "project", edge: {label: "related", from: "project", to: "project"}}, key: "note", type: STRING}]}', /one.*(key|field)/i],
+    ['{expectedRevision: 3, properties: [{target: {nodeKind: null}, key: "note", type: STRING}]}', /non-null|must not be null/i],
+    ['{expectedRevision: 3, properties: [{target: {edge: {label: "related", from: "project"}}, key: "note", type: STRING}]}', /required field "to"/],
+    ['{expectedRevision: 3, properties: [{target: {nodeKind: "project"}, key: "note", type: INVALID}]}', /OntologyPropertyType/]
+  ] as const) {
+    const invalid = await graphql({ schema, contextValue: context, source: `mutation { applyOntology(input: ${input}) { revision } }` });
+    assert.match(invalid.errors?.[0]?.message ?? '', message);
+  }
+  const legacy = await graphql({ schema, contextValue: context, source: 'mutation { applyOntology(expectedRevision: 3, definitions: {}) }' });
+  assert.match(legacy.errors?.map(error => error.message).join(' ') ?? '', /Unknown argument "definitions"/);
+  assert.equal(writes, 0);
+});
+
+test('declared nodes retain the same public typename with or without ontology edit permission', async () => {
+  const node_kinds = [...ontology.node_kinds, { name: 'Ontology change input', label: 'ontology_change_input', properties: {} }];
+  for (const edit_scopes of [[], [{ circle: null, namespace: null, revision: 3 }]]) {
+    const schema = createGraphqlSchema({ ...ontology, node_kinds, edit_scopes });
+    const result = await graphql({ schema, source: '{ ontology { nodeKinds { label graphqlType } } }' });
+    assert.equal(result.errors, undefined);
+    const { ontology: { nodeKinds } } = JSON.parse(JSON.stringify(result.data));
+    assert.deepEqual(nodeKinds.find((node: { label: string }) => node.label === 'ontology_change_input'),
+      { label: 'ontology_change_input', graphqlType: 'OntologyChangeInputNode' });
+  }
 });
 
 test('the installed graph appears in GraphQL introspection and ontology metadata', async () => {

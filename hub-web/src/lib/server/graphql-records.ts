@@ -1,7 +1,7 @@
 import {
   GraphQLBoolean, GraphQLEnumType, GraphQLError, GraphQLInputObjectType, GraphQLInt, GraphQLList, GraphQLNonNull,
   GraphQLObjectType, GraphQLString,
-  type GraphQLFieldConfigMap, type GraphQLInputFieldConfigMap, type GraphQLInputType, type GraphQLInterfaceType
+  type GraphQLFieldConfig, type GraphQLFieldConfigMap, type GraphQLInputFieldConfigMap, type GraphQLInputType, type GraphQLInterfaceType
 } from 'graphql';
 import { GraphJson, type GraphqlContext } from '#lib/server/graphql-schema';
 import type { DirectoryIdentity } from '#lib/server/identity/index';
@@ -14,6 +14,74 @@ export type WritableKind = {
   from?: string;
   to?: string;
   writeFields: WritableProperty[];
+};
+
+const requiredString = new GraphQLNonNull(GraphQLString);
+const requiredInt = new GraphQLNonNull(GraphQLInt);
+const ontologyNodeKind = new GraphQLInputObjectType({ name: 'OntologyNodeKindInput', fields: {
+  label: { type: requiredString, description: 'Label for the node kind.' }
+} });
+const ontologyEdgeType = new GraphQLInputObjectType({ name: 'OntologyEdgeTypeInput', fields: {
+  label: { type: requiredString, description: 'Label for the directed relation.' },
+  from: { type: requiredString, description: 'Node kind label at the source.' },
+  to: { type: requiredString, description: 'Node kind label at the target.' }
+} });
+const ontologyPropertyTarget = new GraphQLInputObjectType({ name: 'OntologyPropertyTargetInput', isOneOf: true, fields: {
+  nodeKind: { type: GraphQLString, description: 'Node kind label to receive the property.' },
+  edge: { type: ontologyEdgeType, description: 'Directed relation shape to receive the property.' }
+} });
+const ontologyPropertyType = new GraphQLEnumType({ name: 'OntologyPropertyType', values: Object.fromEntries(
+  ['string', 'integer', 'number', 'boolean', 'datetime', 'array', 'object', 'json'].map(type => [type.toUpperCase(), { value: type }])
+) });
+const ontologyProperty = new GraphQLInputObjectType({ name: 'OntologyPropertyInput', fields: {
+  target: { type: new GraphQLNonNull(ontologyPropertyTarget), description: 'The node kind or directed edge that owns this property.' },
+  key: { type: requiredString, description: 'Property key in its owning type.' },
+  type: { type: new GraphQLNonNull(ontologyPropertyType), description: 'Value type enforced for the property.' },
+  required: { type: GraphQLBoolean, description: 'Require a non-null value. Declare a new required property with its new owning type.' },
+  description: { type: GraphQLString, description: 'Text displayed in GraphQL introspection.' }
+} });
+const ontologyChangeInput = new GraphQLInputObjectType({ name: 'OntologyChangeInput', fields: {
+  circle: { type: GraphQLString, description: 'Editable circle. Omit for the installation scope.' },
+  expectedRevision: { type: requiredInt, description: 'Current revision from ontology.editScopes.' },
+  nodeKinds: { type: new GraphQLList(new GraphQLNonNull(ontologyNodeKind)), description: 'Node kinds to declare.' },
+  edgeTypes: { type: new GraphQLList(new GraphQLNonNull(ontologyEdgeType)), description: 'Directed relations to declare.' },
+  properties: { type: new GraphQLList(new GraphQLNonNull(ontologyProperty)), description: 'Properties to declare for a node kind or an edge shape.' }
+} });
+const ontologyChangeResult = new GraphQLObjectType({ name: 'OntologyChangeResult', fields: {
+  revision: { type: requiredInt, description: 'Current revision of the edited scope.' },
+  added: { type: requiredInt, description: 'Number of new definitions applied.' }
+} });
+
+type OntologyEdge = { label: string; from: string; to: string };
+type OntologyProperty = {
+  target: { nodeKind: string } | { edge: OntologyEdge }; key: string; type: string;
+  required?: boolean | null; description?: string | null;
+};
+type OntologyChange = {
+  circle?: string | null; expectedRevision: number;
+  nodeKinds?: { label: string }[] | null; edgeTypes?: OntologyEdge[] | null; properties?: OntologyProperty[] | null;
+};
+
+const applyOntology: GraphQLFieldConfig<unknown, GraphqlContext, { input: OntologyChange }> = {
+  type: new GraphQLNonNull(ontologyChangeResult),
+  args: { input: { type: new GraphQLNonNull(ontologyChangeInput) } },
+  description: 'Add definitions atomically to an authorized ontology scope.',
+  resolve: (_, { input: { circle, expectedRevision, nodeKinds, edgeTypes, properties } }, context) =>
+    context.request('POST', '/api/ontology', {
+      scope: circle ?? null, expected_revision: expectedRevision,
+      definitions: {
+        ...(nodeKinds != null && { nodeKinds }),
+        ...(edgeTypes != null && { edgeTypes }),
+        ...(properties != null && { properties: properties.map(({ target, key, type, required, description }) => ({
+          ...('nodeKind' in target ? { nodeKind: target.nodeKind } : {
+            edgeType: target.edge.label, from: target.edge.from, to: target.edge.to
+          }),
+          key, type,
+          ...(required != null && { required }),
+          ...(description != null && { description })
+        })) })
+      }
+    })
 };
 
 function typedInputs(name: string, kinds: WritableKind[], keyFor: (kind: WritableKind) => string) {
@@ -53,7 +121,7 @@ export function recordMutations(
   const edgeInput = typedInputs('Graph_EdgePropertiesInput', edges.filter(({ linkable }) => linkable === true), ({ graphqlType }) =>
     graphqlType[0].toLowerCase() + graphqlType.slice(1));
   const name = { type: GraphQLString };
-  const required = { type: new GraphQLNonNull(GraphQLString) };
+  const required = { type: requiredString };
   const id = { type: new GraphQLNonNull(GraphId) };
   const label = required;
   const properties = { type: GraphJson };
@@ -160,16 +228,7 @@ export function recordMutations(
         edges: input.edges?.map((value: Record<string, unknown>) => linkBody(value, decodeEndpoint)) ?? []
       })
     },
-    ...(canEditOntology && {
-      applyOntology: { type: GraphJson, args: {
-        circle: { ...name, description: 'Editable circle, omitted for the installation scope.' },
-        expectedRevision: { type: new GraphQLNonNull(GraphQLInt) },
-        definitions: { type: new GraphQLNonNull(GraphJson) }
-      }, description: 'Add ontology definitions in an authorized scope and return its current revision.',
-      resolve: (_, { circle, expectedRevision, definitions }, context) => context.request('POST', '/api/ontology', {
-        scope: circle ?? null, expected_revision: expectedRevision, definitions
-      }) }
-    }),
+    ...(canEditOntology && { applyOntology }),
     ...(!scoped && canAdministerInstallation && {
       setMeetingWriteGrant: { type: GraphJson, args: {
         meeting: id, person: id, enabled: { type: new GraphQLNonNull(GraphQLBoolean) }

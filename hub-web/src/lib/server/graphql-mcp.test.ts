@@ -128,13 +128,13 @@ test('only query, mutate and subscribe register and operate with the MCP user', 
     assert.deepEqual(JSON.parse(sent.body ?? ''), { title: snapshot.title, series_revision: snapshot.seriesRevision,
       starts_at: snapshot.startsAt, captures: [], ticket_links: [] });
 
-    const definitions = { nodeKinds: [{ label: 'one_report' }] };
+    const input = { circle: 'team-one', expectedRevision: 2, nodeKinds: [{ label: 'one_report' }] };
     const edit = {
-      query: 'mutation($defs: JSON!) { applyOntology(circle: "team-one", expectedRevision: 2, definitions: $defs) }',
-      variables: { defs: definitions }, claim: provenance
+      query: 'mutation($input: OntologyChangeInput!) { applyOntology(input: $input) { revision added } }',
+      variables: { input }, claim: provenance
     };
     const deniedEdit = await tool('mutate', edit, 'reader');
-    assert.match(JSON.parse(deniedEdit.result.content[0].text).errors[0].message, /applyOntology/);
+    assert.match(JSON.parse(deniedEdit.result.content[0].text).errors.map((error: { message: string }) => error.message).join(' '), /applyOntology/);
     assert.equal(seen.at(-1)?.method, 'GET');
     const edited = await tool('mutate', edit, 'editor');
     assert.deepEqual(JSON.parse(edited.result.content[0].text), { data: { applyOntology: { revision: 3, added: 1 } } });
@@ -142,15 +142,16 @@ test('only query, mutate and subscribe register and operate with the MCP user', 
     assert.equal(sentEdit.method, 'POST');
     assert.equal(sentEdit.headers['x-hub-actor'], 'user:editor');
     assert.deepEqual(JSON.parse(sentEdit.headers['x-hub-actor-meta']), { client: 'test-client', claim: provenance });
-    assert.deepEqual(JSON.parse(sentEdit.body ?? ''), { scope: 'team-one', expected_revision: 2, definitions });
+    assert.deepEqual(JSON.parse(sentEdit.body ?? ''), { scope: 'team-one', expected_revision: 2, definitions: { nodeKinds: input.nodeKinds } });
 
     const inspection = { query: '{ ontology { nodeKinds { label graphqlType fields { key field } } } }' };
     const before = await tool('query', inspection, 'editor');
     assert.deepEqual(JSON.parse(before.result.content[0].text), { data: { ontology: { nodeKinds: [{
       label: 'one_plan', graphqlType: 'OnePlan', fields: [{ key: 'title', field: 'title' }]
     }] } } });
-    const conflict = await tool('mutate', { ...edit, variables: { defs: {
-      properties: [{ nodeKind: 'one_plan', key: 'Title', type: 'integer' }]
+    const conflict = await tool('mutate', { ...edit, variables: { input: {
+      circle: input.circle, expectedRevision: input.expectedRevision,
+      properties: [{ target: { nodeKind: 'one_plan' }, key: 'Title', type: 'INTEGER' }]
     } } }, 'editor');
     const failure = JSON.parse(conflict.result.content[0].text);
     assert.equal(failure.errors[0].extensions.httpStatus, 409);

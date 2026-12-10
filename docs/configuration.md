@@ -251,28 +251,50 @@ The installation owner can also delegate schema editing with `can_schema` on a d
 Both editing rights apply only to the direct membership's circle. MCP sessions also require that membership's
 `agent_read` grant. Writing graph records requires a separate `can_write` grant.
 
-Read allowed scopes and their current revisions with `ontology { editScopes { circle namespace revision } }`. An
-authorized editor uses the existing MCP `mutate` tool with a write claim:
+Read allowed scopes and their current revisions with `ontology { editScopes { circle namespace revision } }`.
+Inspect `OntologyChangeInput` and its nested types through `__type`. Send an authorized change through the existing
+MCP `mutate` tool with a write claim.
 
 ```graphql
-mutation EditOntology($circle: String, $revision: Int!, $definitions: JSON!) {
-  applyOntology(circle: $circle, expectedRevision: $revision, definitions: $definitions)
+mutation EditOntology($input: OntologyChangeInput!) {
+  applyOntology(input: $input) {
+    revision
+    added
+  }
 }
 ```
 
-Omit `circle` to edit the installation-wide ontology when circles are off. For a circle whose namespace is `review`,
-send new labels with the `review_` prefix. A declaration can add node kinds, edge shapes, and typed fields together:
+Omit `circle` to edit the installation-wide ontology when circles are off. Include the current revision for the selected
+scope. For a circle whose namespace is `review`, use the `review_` prefix on new labels. A change can add node kinds,
+directed edge shapes, and properties together. The following variables illustrate a circle currently at revision 2.
 
 ```json
 {
-  "nodeKinds": [{"label": "review_report"}],
-  "edgeTypes": [{"label": "review_describes", "from": "review_report", "to": "project"}],
-  "properties": [{"nodeKind": "review_report", "key": "title", "type": "string", "required": true}]
+  "input": {
+    "circle": "review",
+    "expectedRevision": 2,
+    "nodeKinds": [{"label": "review_report"}],
+    "edgeTypes": [{"label": "review_describes", "from": "review_report", "to": "project"}],
+    "properties": [
+      {
+        "target": {"nodeKind": "review_report"},
+        "key": "title",
+        "type": "STRING",
+        "required": true,
+        "description": "A short title for the report."
+      },
+      {
+        "target": {"edge": {"label": "review_describes", "from": "review_report", "to": "project"}},
+        "key": "note",
+        "type": "STRING"
+      }
+    ]
+  }
 }
 ```
 
-For an edge field, use `edgeType`, `from` and `to` instead of `nodeKind`. Circle editors define properties on
-their own types and shapes. Those fields apply within the declaring circle. Child circles and facts shared with a
+Each property uses one target, either `nodeKind` or `edge`. Circle editors define properties on their own types and
+shapes. Those fields apply within the declaring circle. Child circles and facts shared with a
 sibling do not inherit them. Creating a record of a new circle type still requires the separate circle write grant.
 Set `required: true` when adding a field and its new type or shape in the same declaration. Populated types need
 an owner-managed backfill. Definitions are additive. Repeating an exact declaration returns the

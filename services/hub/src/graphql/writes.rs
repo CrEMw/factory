@@ -11,7 +11,7 @@ use axum::{
     Extension, Json,
     extract::{Path, Query, State},
 };
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
 
 use super::{
@@ -36,6 +36,13 @@ const WRITE_GRAPH: &str = "Graph_WriteInput";
 const WRITE_RESULT: &str = "Graph_WriteResult";
 const DISCONNECT_RESULT: &str = "Graph_DisconnectResult";
 const CLOSE_REASON: &str = "Graph_EdgeCloseReason";
+const ONTOLOGY_CHANGE: &str = "OntologyChangeInput";
+const ONTOLOGY_CHANGE_RESULT: &str = "OntologyChangeResult";
+const ONTOLOGY_NODE_KIND: &str = "OntologyNodeKindInput";
+const ONTOLOGY_EDGE_TYPE: &str = "OntologyEdgeTypeInput";
+const ONTOLOGY_PROPERTY: &str = "OntologyPropertyInput";
+const ONTOLOGY_PROPERTY_TARGET: &str = "OntologyPropertyTargetInput";
+const ONTOLOGY_PROPERTY_TYPE: &str = "OntologyPropertyType";
 
 type Body = Map<String, Value>;
 
@@ -487,50 +494,216 @@ fn disconnect_edge() -> Field {
     .argument(InputValue::new("reason", TypeRef::named_nn(CLOSE_REASON)))
 }
 
-fn apply_ontology() -> Field {
-    Field::new("applyOntology", TypeRef::named(JSON), |ctx| {
-        FieldFuture::new(async move {
-            let graph = ctx.data::<GraphContext>()?;
-            graph.charge()?;
-            let scope = ctx
-                .args
-                .get("circle")
-                .map(|value| value.deserialize::<Value>())
-                .transpose()?;
-            let definitions: Value = ctx.args.try_get("definitions")?.deserialize()?;
-            let body = json!({
-                "scope": scope,
-                "expected_revision": ctx.args.try_get("expectedRevision")?.i64()?,
-                "definitions": definitions
-            });
-            if body.to_string().len() > ontology::EDIT_BODY_LIMIT {
-                return Err(
-                    Error::new("Hub request failed (413)").extend_with(|_, extensions| {
-                        extensions.set("httpStatus", 413);
-                    }),
-                );
-            }
-            let Json(applied) = ontology::apply(
-                State(graph.db.clone()),
-                Extension(graph.caller.clone()),
-                graph.actor.clone(),
-                decode_input(body)?,
-            )
-            .await
-            .map_err(graphql_error)?;
-            Ok(Some(async_graphql::Value::from_json(applied)?))
-        })
-    })
-    .description("Add ontology definitions in an authorized scope and return its current revision.")
-    .argument(
-        InputValue::new("circle", TypeRef::named(TypeRef::STRING))
-            .description("Editable circle, omitted for the installation scope."),
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OntologyChange {
+    circle: Option<String>,
+    expected_revision: i32,
+    #[serde(default, deserialize_with = "optional_graphql_list")]
+    node_kinds: Option<Vec<OntologyNodeKind>>,
+    #[serde(default, deserialize_with = "optional_graphql_list")]
+    edge_types: Option<Vec<OntologyEdgeType>>,
+    #[serde(default, deserialize_with = "optional_graphql_list")]
+    properties: Option<Vec<OntologyProperty>>,
+}
+
+// Dynamic resolvers receive raw input values. GraphQL coerces a singleton to a list.
+fn optional_graphql_list<'de, D, T>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum List<T> {
+        Many(Vec<T>),
+        One(T),
+    }
+
+    Ok(
+        Option::<List<T>>::deserialize(deserializer)?.map(|list| match list {
+            List::Many(values) => values,
+            List::One(value) => vec![value],
+        }),
     )
-    .argument(InputValue::new(
-        "expectedRevision",
-        TypeRef::named_nn(TypeRef::INT),
-    ))
-    .argument(InputValue::new("definitions", TypeRef::named_nn(JSON)))
+}
+
+#[derive(Deserialize, Serialize)]
+struct OntologyNodeKind {
+    label: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct OntologyEdgeType {
+    label: String,
+    from: String,
+    to: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum OntologyPropertyTarget {
+    NodeKind(String),
+    Edge(OntologyEdgeType),
+}
+
+#[derive(Deserialize)]
+struct OntologyProperty {
+    target: OntologyPropertyTarget,
+    key: String,
+    #[serde(rename = "type")]
+    value_type: String,
+    required: Option<bool>,
+    description: Option<String>,
+}
+
+impl OntologyProperty {
+    fn definition(self) -> Value {
+        let mut definition = match self.target {
+            OntologyPropertyTarget::NodeKind(label) => {
+                Body::from_iter([("nodeKind".into(), Value::String(label))])
+            }
+            OntologyPropertyTarget::Edge(edge) => Body::from_iter([
+                ("edgeType".into(), Value::String(edge.label)),
+                ("from".into(), Value::String(edge.from)),
+                ("to".into(), Value::String(edge.to)),
+            ]),
+        };
+        definition.insert("key".into(), Value::String(self.key));
+        definition.insert(
+            "type".into(),
+            Value::String(self.value_type.to_ascii_lowercase()),
+        );
+        if let Some(required) = self.required {
+            definition.insert("required".into(), Value::Bool(required));
+        }
+        if let Some(description) = self.description {
+            definition.insert("description".into(), Value::String(description));
+        }
+        Value::Object(definition)
+    }
+}
+
+impl OntologyChange {
+    fn body(self) -> Value {
+        let mut definitions = Body::new();
+        if let Some(kinds) = self.node_kinds {
+            definitions.insert("nodeKinds".into(), json!(kinds));
+        }
+        if let Some(edges) = self.edge_types {
+            definitions.insert("edgeTypes".into(), json!(edges));
+        }
+        if let Some(properties) = self.properties {
+            definitions.insert(
+                "properties".into(),
+                Value::Array(
+                    properties
+                        .into_iter()
+                        .map(OntologyProperty::definition)
+                        .collect(),
+                ),
+            );
+        }
+        json!({
+            "scope": self.circle,
+            "expected_revision": self.expected_revision,
+            "definitions": definitions
+        })
+    }
+}
+
+fn register_ontology_input_types(builder: SchemaBuilder) -> SchemaBuilder {
+    builder
+        .register(
+            InputObject::new(ONTOLOGY_NODE_KIND)
+                .field(InputValue::new("label", TypeRef::named_nn(TypeRef::STRING))
+                    .description("Label for the node kind.")),
+        )
+        .register(
+            InputObject::new(ONTOLOGY_EDGE_TYPE)
+                .field(InputValue::new("label", TypeRef::named_nn(TypeRef::STRING))
+                    .description("Label for the directed relation."))
+                .field(InputValue::new("from", TypeRef::named_nn(TypeRef::STRING))
+                    .description("Node kind label at the source."))
+                .field(InputValue::new("to", TypeRef::named_nn(TypeRef::STRING))
+                    .description("Node kind label at the target.")),
+        )
+        .register(
+            InputObject::new(ONTOLOGY_PROPERTY_TARGET)
+                .oneof()
+                .field(InputValue::new("nodeKind", TypeRef::named(TypeRef::STRING))
+                    .description("Node kind label to receive the property."))
+                .field(InputValue::new("edge", TypeRef::named(ONTOLOGY_EDGE_TYPE))
+                    .description("Directed relation shape to receive the property.")),
+        )
+        .register(
+            Enum::new(ONTOLOGY_PROPERTY_TYPE)
+                .items(["STRING", "INTEGER", "NUMBER", "BOOLEAN", "DATETIME", "ARRAY", "OBJECT", "JSON"]),
+        )
+        .register(
+            InputObject::new(ONTOLOGY_PROPERTY)
+                .field(InputValue::new("target", TypeRef::named_nn(ONTOLOGY_PROPERTY_TARGET))
+                    .description("The node kind or directed edge that owns this property."))
+                .field(InputValue::new("key", TypeRef::named_nn(TypeRef::STRING))
+                    .description("Property key in its owning type."))
+                .field(InputValue::new("type", TypeRef::named_nn(ONTOLOGY_PROPERTY_TYPE))
+                    .description("Value type enforced for the property."))
+                .field(InputValue::new("required", TypeRef::named(TypeRef::BOOLEAN))
+                    .description("Require a non-null value. Declare a new required property with its new owning type."))
+                .field(InputValue::new("description", TypeRef::named(TypeRef::STRING))
+                    .description("Text displayed in GraphQL introspection.")),
+        )
+        .register(
+            InputObject::new(ONTOLOGY_CHANGE)
+                .field(InputValue::new("circle", TypeRef::named(TypeRef::STRING))
+                    .description("Editable circle. Omit for the installation scope."))
+                .field(InputValue::new("expectedRevision", TypeRef::named_nn(TypeRef::INT))
+                    .description("Current revision from ontology.editScopes."))
+                .field(InputValue::new("nodeKinds", TypeRef::named_nn_list(ONTOLOGY_NODE_KIND))
+                    .description("Node kinds to declare."))
+                .field(InputValue::new("edgeTypes", TypeRef::named_nn_list(ONTOLOGY_EDGE_TYPE))
+                    .description("Directed relations to declare."))
+                .field(InputValue::new("properties", TypeRef::named_nn_list(ONTOLOGY_PROPERTY))
+                    .description("Properties to declare for a node kind or an edge shape.")),
+        )
+}
+
+fn apply_ontology() -> Field {
+    Field::new(
+        "applyOntology",
+        TypeRef::named_nn(ONTOLOGY_CHANGE_RESULT),
+        |ctx| {
+            FieldFuture::new(async move {
+                let graph = ctx.data::<GraphContext>()?;
+                graph.charge()?;
+                let body = ctx
+                    .args
+                    .try_get("input")?
+                    .deserialize::<OntologyChange>()?
+                    .body();
+                if body.to_string().len() > ontology::EDIT_BODY_LIMIT {
+                    return Err(Error::new("Hub request failed (413)").extend_with(
+                        |_, extensions| {
+                            extensions.set("httpStatus", 413);
+                        },
+                    ));
+                }
+                let Json(applied) = ontology::apply(
+                    State(graph.db.clone()),
+                    Extension(graph.caller.clone()),
+                    graph.actor.clone(),
+                    decode_input(body)?,
+                )
+                .await
+                .map_err(graphql_error)?;
+                Ok(Some(FieldValue::owned_any(applied)))
+            })
+        },
+    )
+    .description("Add definitions atomically to an authorized ontology scope.")
+    .argument(InputValue::new("input", TypeRef::named_nn(ONTOLOGY_CHANGE)))
 }
 
 fn set_meeting_write_grant() -> Field {
@@ -551,7 +724,7 @@ fn set_meeting_write_grant() -> Field {
     .argument(InputValue::new("enabled", TypeRef::named_nn(TypeRef::BOOLEAN)))
 }
 
-fn close_field(key: &'static str, type_name: &'static str) -> Field {
+fn result_field(key: &'static str, type_name: &'static str) -> Field {
     Field::new(key, TypeRef::named_nn(type_name), move |ctx| {
         FieldFuture::new(async move {
             let data = ctx.parent_value.try_downcast_ref::<Value>()?;
@@ -632,13 +805,24 @@ pub(super) fn register(
                 .register(Enum::new(CLOSE_REASON).items(["REMOVED", "REJECTED"]))
                 .register(
                     Object::new(DISCONNECT_RESULT)
-                        .field(close_field("id", TypeRef::ID))
-                        .field(close_field("changed", TypeRef::BOOLEAN)),
+                        .field(result_field("id", TypeRef::ID))
+                        .field(result_field("changed", TypeRef::BOOLEAN)),
                 );
             mutation = mutation.field(disconnect_edge());
         }
     }
     if !types.edit_scopes().is_empty() {
+        builder = register_ontology_input_types(builder).register(
+            Object::new(ONTOLOGY_CHANGE_RESULT)
+                .field(
+                    result_field("revision", TypeRef::INT)
+                        .description("Current revision of the edited scope."),
+                )
+                .field(
+                    result_field("added", TypeRef::INT)
+                        .description("Number of new definitions applied."),
+                ),
+        );
         mutation = mutation.field(apply_ontology());
     }
     if directory {
