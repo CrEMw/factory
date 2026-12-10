@@ -4,6 +4,7 @@ import {
   type GraphQLFieldConfigMap, type GraphQLInputFieldConfigMap, type GraphQLInputType, type GraphQLInterfaceType
 } from 'graphql';
 import { GraphJson, type GraphqlContext } from '#lib/server/graphql-schema';
+import type { DirectoryIdentity } from '#lib/server/identity/index';
 import { decodeEdgeId, decodeNodeId, encodeEdgeId, GraphId } from '#lib/server/node-id';
 
 export type WritableProperty = { key: string; field: string; type: GraphQLInputType };
@@ -43,7 +44,7 @@ function writeProperties(input: Record<string, unknown>, definitions: Map<string
 
 export function recordMutations(
   node: GraphQLInterfaceType, edge: GraphQLInterfaceType, scoped: boolean, canEditOntology: boolean,
-  canManageMeetingGrants: boolean,
+  canAdministerInstallation: boolean,
   nodes: WritableKind[], edges: (WritableKind & { linkable?: boolean })[],
   nodeLabel: (context: GraphqlContext, id: string) => Promise<string | undefined>
 ): GraphQLFieldConfigMap<unknown, GraphqlContext> {
@@ -61,9 +62,14 @@ export function recordMutations(
     captureId: { ...required, description: 'Original source part ID returned with the transcript segment.' },
     segmentIndex: { type: new GraphQLNonNull(GraphQLInt), description: 'Zero-based index within that source part.' }
   } }) };
+  const directoryFields: GraphQLInputFieldConfigMap = !scoped && canAdministerInstallation ? {
+    directoryIdentity: { description: 'Register a person verified in the installation directory.',
+      type: new GraphQLInputObjectType({ name: 'Graph_DirectoryIdentityInput', fields: { tenantId: required, objectId: required } })
+    }
+  } : {};
   const nodeFields = { label, name: required, properties, ...nodeInput.typedProperties,
-    key: { ...name, description: 'Stable key within the type and parent. An identical write reuses its node.' },
-    parent: { type: GraphId }, expectedRevision, evidence,
+    key: { ...name, description: 'Stable key within the type and parent. Directory identities supply their own key.' },
+    parent: { type: GraphId }, expectedRevision, evidence, ...directoryFields,
     ...(scoped && { circleLabels: { type: new GraphQLList(new GraphQLNonNull(GraphQLString)) }, writerCircle: name })
   };
   const linkFields = { label, name, state: name, properties, expectedRevision, evidence };
@@ -80,13 +86,17 @@ export function recordMutations(
   const createBody = (value: Record<string, unknown>) => {
     const { body, kind } = writeProperties(value, nodeInput.definitions);
     if (kind && kind.label !== body.label) throw new GraphQLError('Typed properties do not match the node label');
-    const { circleLabels, writerCircle, parent, expectedRevision, evidence, ...fields } = body;
+    const { circleLabels, writerCircle, parent, expectedRevision, evidence, directoryIdentity, ...fields } = body;
+    const identity = directoryIdentity as DirectoryIdentity | null | undefined;
     return { ...fields,
       ...(parent != null && { parent: decodeNodeId(parent, scoped) }),
       ...(expectedRevision != null && { expected_revision: expectedRevision }),
       ...(evidence != null && { evidence: coordinate(evidence) }),
       ...(circleLabels !== undefined && { circle_labels: circleLabels }),
-      ...(writerCircle !== undefined && { writer_circle: writerCircle })
+      ...(writerCircle !== undefined && { writer_circle: writerCircle }),
+      ...(identity != null && { directory_identity: {
+        tenant_id: identity.tenantId, object_id: identity.objectId
+      } })
     };
   };
   const linkBody = (value: Record<string, unknown>, decode: (value: unknown) => unknown) => {
@@ -134,13 +144,13 @@ export function recordMutations(
       resolve: (_, { id, reason }, context) => context.request('PATCH', `/api/property-graph/edges/${decodeEdgeId(id)}`, { reason })
     } }),
     writeGraph: {
-      description: 'Create graph nodes and directed edges in one transaction. Batch nodes require stable keys.',
+      description: 'Create graph nodes and directed edges in one transaction. Batch nodes require stable keys or verified directory identities.',
       type: new GraphQLObjectType({ name: 'Graph_WriteResult', fields: {
         nodes: { type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(node))) },
         edges: { type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(edge))) }
       } }),
       args: { input: input(new GraphQLInputObjectType({ name: 'Graph_WriteInput', fields: {
-        nodes: listOf(new GraphQLInputObjectType({ name: 'Graph_WriteNodeInput', fields: { ...nodeFields, key: required, ref: name } })),
+        nodes: listOf(new GraphQLInputObjectType({ name: 'Graph_WriteNodeInput', fields: { ...nodeFields, ref: name } })),
         edges: listOf(new GraphQLInputObjectType({ name: 'Graph_WriteEdgeInput',
           fields: { ...linkFields, from: endpoint, to: endpoint, ...edgeInput.typedProperties }
         }))
@@ -160,7 +170,7 @@ export function recordMutations(
         scope: circle ?? null, expected_revision: expectedRevision, definitions
       }) }
     }),
-    ...(!scoped && canManageMeetingGrants && {
+    ...(!scoped && canAdministerInstallation && {
       setMeetingWriteGrant: { type: GraphJson, args: {
         meeting: id, person: id, enabled: { type: new GraphQLNonNull(GraphQLBoolean) }
       }, description: 'Grant or revoke additive writes for an active registered reader of one imported occurrence.',

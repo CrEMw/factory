@@ -52,6 +52,13 @@ async function fresh(t, { legacy = null, upTo = null } = {}) {
       await tx.query(`SELECT set_config('hub.actor', $1, true), set_config('hub.actor_kind', 'human', true), set_config('hub.fresh', 'on', true)`, [
         `user:h-${owner}`
       ]);
+      if ((await tx.query("SELECT to_regclass('graph.person_directory_identity') AS relation")).rows[0].relation) {
+        await tx.query(`INSERT INTO graph.person_directory_identity (handle, tenant_id, object_id, registered_by, registered_kind)
+          VALUES ($1, '10000000-0000-4000-8000-000000000001', md5($1)::uuid, 'user:directory-fixture', 'human')
+          ON CONFLICT (account, handle) DO NOTHING`, [owner]);
+        await tx.query(`SELECT set_config('hub.entra_tenant_id', '10000000-0000-4000-8000-000000000001', true),
+          set_config('hub.entra_object_id', md5($1)::uuid::text, true)`, [owner]);
+      }
       await tx.query(
         `INSERT INTO graph.person_login(user_id, handle) SELECT $1, $2
          WHERE NOT EXISTS (SELECT 1 FROM graph.person_login WHERE handle = $2 AND retired_at IS NULL)`,

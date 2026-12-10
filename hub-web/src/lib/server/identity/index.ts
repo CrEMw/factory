@@ -23,12 +23,15 @@ import { tailscaleProvider, tailscaleSettings, type TailscaleSettings } from '#l
 
 export type ProviderId = 'oidc' | 'cloudflare-access' | 'tailscale' | 'dev';
 
+export type DirectoryIdentity = { tenantId: string; objectId: string };
+
 export type Identity = {
   email: string;
   name: string;
   /** the name came from the entrance and should be updated */
   named: boolean;
   provider: ProviderId;
+  directoryIdentity?: DirectoryIdentity;
 };
 
 /** A provider that recognizes a person by request headers from the entrance in front of the hub. */

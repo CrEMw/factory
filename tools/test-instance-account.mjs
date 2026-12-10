@@ -13,6 +13,7 @@ const hasMeetings = migrations.some((file) => file.endsWith('_meetings.sql'));
 const hasMeetingMentions = migrations.some((file) => file.endsWith('_meeting_import.sql'));
 const hasMeetingKnowledge = migrations.some((file) => file.endsWith('_meeting_knowledge.sql'));
 const hasOccurrenceGrants = migrations.some((file) => file.endsWith('_occurrence_write_grants.sql'));
+const hasDirectoryIdentity = migrations.some((file) => file.endsWith('_directory_person_identity.sql'));
 const hasOntology = migrations.some((file) => file.endsWith('_graph_ontology.sql'));
 const hasGraphEvents = migrations.some((file) => file.endsWith('_graph_events.sql'));
 const hasOntologyValidation = migrations.some((file) => file.endsWith('_ontology_validation.sql'));
@@ -63,7 +64,7 @@ await test('every account column defaults to public.instance_account()', async (
   const tables = await accountTables(sql);
   const expected = (hasMeetings ? 24 : 19) + Number(hasOntology) + Number(hasGraphEvents)
     + Number(hasOntologyValidation) + Number(hasMeetingMentions) + Number(hasMeetingKnowledge) + Number(hasReadiness)
-    + Number(hasCapacity) + Number(hasFlow) + Number(hasOccurrenceGrants);
+    + Number(hasCapacity) + Number(hasFlow) + Number(hasOccurrenceGrants) + Number(hasDirectoryIdentity);
   assert.equal(tables.length, expected, tables.map((x) => x.t).join(' '));
   for (const { t: name, d } of tables) assert.match(d ?? '', /^(public\.)?instance_account\(\)$/, name);
   assert.deepEqual(
@@ -144,6 +145,13 @@ await test('a fresh base with account demo writes demo rows in every table and p
     { r: [1, 0, 0] });
 
   await as('user:u1', 'human', 'on');
+  if (hasDirectoryIdentity) {
+    const tenant = '10000000-0000-4000-8000-000000000001';
+    const object = '10000000-0000-4000-8000-000000000002';
+    await sql(`INSERT INTO graph.person_directory_identity (handle, tenant_id, object_id, registered_by, registered_kind)
+      VALUES ('alice', $1::uuid, $2::uuid, 'user:directory-fixture', 'human')`, [tenant, object]);
+    await sql(`SELECT set_config('hub.entra_tenant_id', $1, false), set_config('hub.entra_object_id', $2, false)`, [tenant, object]);
+  }
   await sql(`INSERT INTO graph.person_login(user_id, handle) VALUES ('u1', 'alice')`);
   await sql(`INSERT INTO mailbox.keys(id, owner, status, created_at, last_seen_at) VALUES ('user:u2', 'alice', 'pending', now(), now())`);
   assert.equal((await one(`SELECT (mailbox.review_key('user:u2', 'approved')).status AS s`)).s, 'approved');

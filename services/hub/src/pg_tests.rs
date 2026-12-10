@@ -3162,6 +3162,29 @@ async fn roles_keep_hub_and_hub_web_apart() {
     assert_eq!(n, 0, "session goes with its user (on delete cascade)");
 }
 
+const DIRECTORY_FIXTURE_WEB: &str = "synthetic-directory-fixture-web-secret";
+const DIRECTORY_TENANT: &str = "aa000000-0000-4000-8000-000000000001";
+
+fn directory_app(db: &PgPool) -> Router {
+    let callers = callers::CallerSet::new([("hub-web", DIRECTORY_FIXTURE_WEB)]).unwrap();
+    app(db.clone(), callers::Callers::from_set(callers))
+}
+
+async fn attest_directory_handle(handle: &str, object_id: &str) {
+    let owner = owner().await;
+    sqlx::query(
+        "insert into graph.person_directory_identity (handle,tenant_id,object_id,registered_by,registered_kind)
+         values ($1,$2::text::uuid,$3::text::uuid,'user:synthetic-directory-admin','human')",
+    )
+    .bind(handle)
+    .bind(DIRECTORY_TENANT)
+    .bind(object_id)
+    .execute(&owner)
+    .await
+    .unwrap();
+    owner.close().await;
+}
+
 /// A request from a human or an agent with the account `user:<user>` and, optionally, a fresh sign-in.
 async fn as_user(
     app: &Router,
@@ -3172,14 +3195,38 @@ async fn as_user(
     fresh: bool,
     body: Value,
 ) -> (StatusCode, Value) {
+    as_user_with_directory(app, method, uri, kind, user, fresh, body, None).await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "HTTP fixtures vary authentication independently"
+)]
+async fn as_user_with_directory(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    kind: &str,
+    user: &str,
+    fresh: bool,
+    body: Value,
+    object_id: Option<&str>,
+) -> (StatusCode, Value) {
     let mut req = Request::builder()
         .method(method)
         .uri(uri)
         .header("content-type", "application/json")
+        .header(callers::CALLER_HEADER, "hub-web")
+        .header("authorization", format!("Bearer {DIRECTORY_FIXTURE_WEB}"))
         .header(tx::ACTOR_KIND_HEADER, kind)
         .header(tx::ACTOR_HEADER, format!("user:{user}"));
     if fresh {
         req = req.header(tx::FRESH_HEADER, "1");
+    }
+    if let Some(object_id) = object_id {
+        req = req
+            .header("x-hub-entra-tenant-id", DIRECTORY_TENANT)
+            .header("x-hub-entra-object-id", object_id);
     }
     let res = app
         .clone()
@@ -3214,8 +3261,9 @@ async fn bind(
     kind: &str,
     fresh: bool,
     handle: &str,
+    object_id: Option<&str>,
 ) -> (StatusCode, Value) {
-    as_user(
+    as_user_with_directory(
         app,
         "POST",
         "/api/people/logins",
@@ -3223,6 +3271,7 @@ async fn bind(
         user,
         fresh,
         json!({ "handle": handle }),
+        object_id,
     )
     .await
 }
@@ -3237,6 +3286,7 @@ fn error_of(r: &(StatusCode, Value)) -> (StatusCode, String) {
 #[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
 async fn logins_own_mailbox_keys() {
     let db = db().await;
+    let directory = directory_app(&db);
     let app = app(db.clone(), callers::Callers::default());
     // A new installation expects no legacy mailbox import, so the mailbox is open without one.
     let expected: Option<String> =
@@ -3250,7 +3300,100 @@ async fn logins_own_mailbox_keys() {
     let (ua, ub, uc) = (format!("ua{pid}"), format!("ub{pid}"), format!("uc{pid}"));
     new_person(&app, &a).await;
     new_person(&app, &b).await;
+    let object_a = "ab000000-0000-4000-8000-000000000001";
+    let object_b = "ab000000-0000-4000-8000-000000000002";
+    attest_directory_handle(&a, object_a).await;
+    attest_directory_handle(&b, object_b).await;
     let forbidden = |e: &str| (StatusCode::FORBIDDEN, e.to_owned());
+
+    let owner = owner().await;
+    sqlx::query("insert into graph.ontology_admin(principal) values ($1)")
+        .bind(format!("user:{uc}"))
+        .execute(&owner)
+        .await
+        .unwrap();
+    let object_c = "ab000000-0000-4000-8000-000000000007";
+    let record_path = crate::graph_records::NODES_PATH;
+    let person_registration = json!({
+        "label":"person", "name":"Synthetic directory person",
+        "directory_identity":{"tenant_id":DIRECTORY_TENANT,"object_id":object_c}
+    });
+    let unprivileged = as_user(
+        &directory,
+        "POST",
+        record_path,
+        "human",
+        &ua,
+        true,
+        person_registration.clone(),
+    )
+    .await;
+    assert_eq!(unprivileged.0, StatusCode::FORBIDDEN);
+    let registered = with_meta(
+        &directory,
+        "POST",
+        record_path,
+        Some("agent"),
+        &uc,
+        r#"{"client":"directory-fixture","claim":{"why":"verify directory registration audit"}}"#,
+        person_registration.clone(),
+    )
+    .await;
+    assert_eq!(registered.0, StatusCode::CREATED, "{:?}", registered.1);
+    let mut same_identity = person_registration.clone();
+    same_identity["directory_identity"]["object_id"] = json!(object_c.to_ascii_uppercase());
+    let replay = as_user(
+        &directory,
+        "POST",
+        record_path,
+        "agent",
+        &uc,
+        false,
+        same_identity,
+    )
+    .await;
+    assert_eq!(replay, (StatusCode::OK, registered.1.clone()));
+    let mut conflict = person_registration;
+    conflict["name"] = json!("Different profile");
+    let reply = as_user(
+        &directory,
+        "POST",
+        record_path,
+        "agent",
+        &uc,
+        false,
+        conflict,
+    )
+    .await;
+    assert_eq!(reply.0, StatusCode::CONFLICT);
+    let audit: (String, String, String, String, Option<i64>, Option<String>) = sqlx::query_as(
+        "select i.handle,i.registered_by,i.registered_kind,i.meta#>>'{claim,why}',l.id,g.person
+         from graph.person_directory_identity i
+         left join graph.person_login l using (account,handle)
+         left join graph.meeting_knowledge_grant g on (g.account,g.person) = (i.account,i.handle)
+         where i.object_id = $1::text::uuid",
+    )
+    .bind(object_c)
+    .fetch_one(&owner)
+    .await
+    .unwrap();
+    let (directory_handle, registrar, kind, why, login, grant) = audit;
+    assert_eq!(registrar, format!("user:{uc}"));
+    assert_eq!(kind, "agent");
+    assert_eq!(why, "verify directory registration audit");
+    assert!(login.is_none() && grant.is_none());
+    assert!(directory_handle.starts_with("entra") && directory_handle.len() == 37);
+    owner.close().await;
+    let r = bind(
+        &directory,
+        &uc,
+        "human",
+        true,
+        &directory_handle,
+        Some(object_a),
+    )
+    .await;
+    assert_eq!(error_of(&r), forbidden("not_your_login"));
 
     // Before bindings the account works as before: owner from the prefix.
     assert_eq!(
@@ -3259,22 +3402,26 @@ async fn logins_own_mailbox_keys() {
     );
 
     // Binding: only a human, only with a fresh sign-in.
-    let r = bind(&app, &ua, "human", false, &a).await;
+    let r = bind(&directory, &ua, "human", false, &a, Some(object_a)).await;
     assert_eq!(error_of(&r), forbidden("fresh_session_required"));
-    let r = bind(&app, &ua, "agent", true, &a).await;
+    let r = bind(&directory, &ua, "agent", true, &a, Some(object_a)).await;
     assert_eq!(error_of(&r), forbidden("requires_human"));
-    let r = bind(&app, &ua, "human", true, "nobody").await;
+    let r = bind(&directory, &ua, "human", true, &a, None).await;
+    assert_eq!(error_of(&r), forbidden("directory_identity_required"));
+    let r = bind(&directory, &ua, "human", true, &a, Some(object_b)).await;
+    assert_eq!(error_of(&r), forbidden("not_your_login"));
+    let r = bind(&directory, &ua, "human", true, "nobody", Some(object_a)).await;
     assert_eq!(
         error_of(&r),
         (StatusCode::NOT_FOUND, "unknown_person".into())
     );
-    let r = bind(&app, &ua, "human", true, &a).await;
+    let r = bind(&directory, &ua, "human", true, &a, Some(object_a)).await;
     assert_eq!(r.0, StatusCode::CREATED, "{}", r.1);
     assert_eq!(r.1["user_id"], json!(ua));
     assert_eq!(r.1["handle"], json!(a));
-    let r = bind(&app, &ua, "human", true, &b).await;
+    let r = bind(&directory, &ua, "human", true, &b, Some(object_b)).await;
     assert_eq!(error_of(&r), (StatusCode::CONFLICT, "already_bound".into()));
-    let r = bind(&app, &ub, "human", true, &a).await;
+    let r = bind(&directory, &ub, "human", true, &a, Some(object_a)).await;
     assert_eq!(error_of(&r), (StatusCode::CONFLICT, "handle_taken".into()));
     // The binding took over the account's MCP key created with another prefix.
     let (owner,): (String,) = sqlx::query_as("select owner from mailbox.keys where id = $1")
@@ -3344,7 +3491,9 @@ async fn logins_own_mailbox_keys() {
     let r = as_user(&app, "PATCH", &path, "human", &ub, true, approve.clone()).await;
     assert_eq!(error_of(&r), forbidden("no_login"));
     assert_eq!(
-        bind(&app, &ub, "human", true, &b).await.0,
+        bind(&directory, &ub, "human", true, &b, Some(object_b))
+            .await
+            .0,
         StatusCode::CREATED
     );
     let r = as_user(&app, "PATCH", &path, "human", &ub, false, approve.clone()).await;
@@ -3470,14 +3619,27 @@ async fn logins_own_mailbox_keys() {
     assert_eq!(bound_of(&own), Some(json!(true)));
     assert_eq!(bound_of(&stray), Some(json!(false)));
 
-    // Retiring a binding: any human with a fresh sign-in; afterwards the account is again without a binding.
+    // Only the owner of the binding can retire it, after a fresh sign-in.
     let retire = format!("/api/people/logins/{a}/retire");
-    let r = as_user(&app, "POST", &retire, "human", &ub, false, Value::Null).await;
+    let r = as_user(
+        &directory,
+        "POST",
+        &retire,
+        "human",
+        &ua,
+        false,
+        Value::Null,
+    )
+    .await;
     assert_eq!(error_of(&r), forbidden("fresh_session_required"));
-    let r = as_user(&app, "POST", &retire, "human", &ub, true, Value::Null).await;
+    let r = as_user(&directory, "POST", &retire, "human", &ub, true, Value::Null).await;
+    assert_eq!(error_of(&r), forbidden("not_your_login"));
+    let r = as_user(&directory, "POST", &retire, "human", &uc, true, Value::Null).await;
+    assert_eq!(error_of(&r), forbidden("not_your_login"));
+    let r = as_user(&directory, "POST", &retire, "human", &ua, true, Value::Null).await;
     assert_eq!(r.0, StatusCode::OK, "{}", r.1);
-    assert_eq!(r.1["retired_by"], json!(format!("user:{ub}")));
-    let r = as_user(&app, "POST", &retire, "human", &ub, true, Value::Null).await;
+    assert_eq!(r.1["retired_by"], json!(format!("user:{ua}")));
+    let r = as_user(&directory, "POST", &retire, "human", &ua, true, Value::Null).await;
     assert_eq!(error_of(&r), (StatusCode::NOT_FOUND, "no_login".into()));
     let (_, logins) = as_user(
         &app,
@@ -3506,6 +3668,8 @@ async fn with_meta(
         .method(method)
         .uri(uri)
         .header("content-type", "application/json")
+        .header(callers::CALLER_HEADER, "hub-web")
+        .header("authorization", format!("Bearer {DIRECTORY_FIXTURE_WEB}"))
         .header(tx::ACTOR_META_HEADER, meta);
     if let Some(kind) = kind {
         req = req
@@ -3553,11 +3717,14 @@ async fn actor_meta_lands_in_the_journal_with_the_owner() {
         return;
     }
     let db = db().await;
+    let directory = directory_app(&db);
     let app = app(db.clone(), callers::Callers::default());
     let pid = std::process::id();
     let (h, u) = (format!("pm{pid}"), format!("um{pid}"));
     new_person(&app, &h).await;
-    let r = bind(&app, &u, "human", true, &h).await;
+    let object = "ab000000-0000-4000-8000-000000000003";
+    attest_directory_handle(&h, object).await;
+    let r = bind(&directory, &u, "human", true, &h, Some(object)).await;
     assert_eq!(r.0, StatusCode::CREATED, "{}", r.1);
 
     let meta =
@@ -4014,12 +4181,17 @@ mod adopt_tests {
 async fn meeting_import_retries_reconcile_and_respect_readers() {
     let db = db().await;
     let open = app(db.clone(), callers::Callers::default());
+    let directory = directory_app(&db);
     let person = format!("meeting-{}", std::process::id());
     let reader_id = format!("5d93cc37-ead6-4d80-aacc-{:012}", std::process::id());
     let other_id = format!("Fixture_Opaque{}", std::process::id());
     new_person(&open, &person).await;
+    let object = "ab000000-0000-4000-8000-000000000004";
+    attest_directory_handle(&person, object).await;
     assert_eq!(
-        bind(&open, &reader_id, "human", true, &person).await.0,
+        bind(&directory, &reader_id, "human", true, &person, Some(object))
+            .await
+            .0,
         StatusCode::CREATED
     );
     crate::ticket_seed::seed(
@@ -4261,7 +4433,7 @@ async fn meeting_import_retries_reconcile_and_respect_readers() {
     let retire = format!("/api/people/logins/{person}/retire");
     assert_eq!(
         as_user(
-            &open,
+            &directory,
             "POST",
             &retire,
             "human",
@@ -4271,11 +4443,20 @@ async fn meeting_import_retries_reconcile_and_respect_readers() {
         )
         .await
         .0,
-        StatusCode::OK
+        StatusCode::FORBIDDEN
     );
     assert_eq!(
-        bind(&open, &other_id, "human", true, &person).await.0,
-        StatusCode::CREATED
+        bind(
+            &directory,
+            &other_id,
+            "human",
+            true,
+            &person,
+            Some("ab000000-0000-4000-8000-000000000005")
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
     );
     let r = request("GET", path.into(), "hub-web", other_id.clone(), Value::Null).await;
     assert_eq!(
