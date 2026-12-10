@@ -96,6 +96,7 @@ docs/releasing.md
 examples/seed/README.md
 examples/seed/components.toml
 examples/seed/links/0001-example.jsonl
+examples/seed/ontology.json
 examples/seed/people.toml
 examples/seed/repositories.toml
 examples/seed/scopes.toml
@@ -278,9 +279,10 @@ services/hub/baseline/1030_mandatory_circle_authorization.sql
 services/hub/baseline/1031_circle_policy_control.sql
 services/hub/baseline/1032_jira_sprint_source_access.sql
 services/hub/baseline/1033_jira_sprint_graph_write.sql
-services/hub/baseline/1034_node_anchored_circles.sql
-services/hub/baseline/1035_circle_team_roster.sql
-services/hub/baseline/1036_policy_virtual_team_registration.sql
+services/hub/baseline/1034_project_graph_writes.sql
+services/hub/baseline/1035_node_anchored_circles.sql
+services/hub/baseline/1036_circle_team_roster.sql
+services/hub/baseline/1037_policy_virtual_team_registration.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/pg-schema.sql
@@ -339,6 +341,7 @@ services/hub/src/pg_tests.rs
 services/hub/src/plan.rs
 services/hub/src/plan_seed.rs
 services/hub/src/private_transcript_rls_pg_tests.rs
+services/hub/src/project_graph_pg_tests.rs
 services/hub/src/property_graph.rs
 services/hub/src/query.rs
 services/hub/src/seed.rs

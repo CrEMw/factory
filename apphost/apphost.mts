@@ -157,8 +157,10 @@ if (publish) {
     });
     // Installation seeds of hub (src/seed.rs) from values hub.seed.files: data, the condition and the volume in
     // deploy/overlay (keys with dots, a range over the files). No files in values: no ConfigMap, hub reads no seed.
+    // Wave -2: the Job hub-db-migrate (wave -1) mounts it too and applies its ontology.json.
     await resource.addManifest('v1', 'ConfigMap', 'hub-seed', {
       configure: async (m) => {
+        await m.withAnnotation('argocd.argoproj.io/sync-wave', '-2');
         await m.withLabel('app.kubernetes.io/component', 'hub');
       },
     });
@@ -214,6 +216,8 @@ if (publish) {
   // install sets HUB_SEED_DIR and the like in its values (hub.env); they do not come from here.
   await hub.withEnvironment('HUB_SEED_DIR', fileURLToPath(new URL('../examples/seed', import.meta.url)));
   await hub.withEnvironment('HUB_SEED_REQUIRED', 'true');
+  // hub migrate applies the example ontology.json as the schema owner.
+  await migrate.withEnvironment('HUB_SEED_DIR', fileURLToPath(new URL('../examples/seed', import.meta.url)));
   localDb = hubdb;
 }
 

@@ -23,6 +23,14 @@ spec:
       restartPolicy: "Never"
       automountServiceAccountToken: false
       nodeSelector: {{- toYaml .Values.nodeSelector | nindent 8 }}
+      # ontology.json of the installation seed is applied here, by the schema owner (services/hub/src/seed.rs).
+      volumes:
+{{- if .Values.hub.seed.files }}
+        - name: seed
+          configMap:
+            name: hub-seed
+            items: {{ include "hub.seed-items" . | nindent 14 }}
+{{- end }}
       # uid and gid from services/Dockerfile (USER 65532:65532).
       securityContext:
         runAsNonRoot: true
@@ -51,6 +59,16 @@ spec:
 {{- with .Values.hub.migrations.adoptChecksums }}
             - name: HUB_ADOPT_CHECKSUMS
               value: {{ . | quote }}
+{{- end }}
+{{- if .Values.hub.seed.files }}
+            - name: HUB_SEED_DIR
+              value: /var/run/hub-seed
+{{- end }}
+          volumeMounts:
+{{- if .Values.hub.seed.files }}
+            - name: seed
+              mountPath: /var/run/hub-seed
+              readOnly: true
 {{- end }}
           securityContext:
             allowPrivilegeEscalation: false

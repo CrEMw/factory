@@ -135,8 +135,9 @@ export function parseEdgeId(id: unknown): string | undefined {
   if (typeof id === 'string') return decodeBigint(id)?.toString();
 }
 
-export function decodeEdgeId(id: unknown): string {
+export function decodeEdgeId(id: unknown, scoped = false): string {
   if (typeof id === 'string' && readOnlyEdgeId.test(id.toUpperCase())) throw new GraphQLError('Read-only edge IDs cannot be unlinked');
+  if (scoped) return decodeNodeId(id, true);
   const key = parseEdgeId(id);
   if (key === undefined) throw new GraphQLError('Invalid edge ID');
   return key;

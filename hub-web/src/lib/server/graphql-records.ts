@@ -133,7 +133,7 @@ export function recordMutations(
     })) }, resolve: (_, { input }, context) => context.request('POST', '/api/property-graph/edges?representation=graph', {
       expected_from_label: null, expected_to_label: null, ...linkBody(input, decodeId)
     }) } }),
-    ...(!scoped && connectSupported && { disconnectEdge: {
+    ...(connectSupported && { disconnectEdge: {
       type: new GraphQLObjectType({ name: 'Graph_DisconnectResult', fields: {
         id: { ...id, resolve: ({ id }) => encodeEdgeId(id) },
         changed: { type: new GraphQLNonNull(GraphQLBoolean) }
@@ -141,7 +141,7 @@ export function recordMutations(
       args: { id, reason: { type: new GraphQLNonNull(new GraphQLEnumType({ name: 'Graph_EdgeCloseReason', values: {
         REMOVED: { value: 'removed' }, REJECTED: { value: 'rejected' }
       } })) } },
-      resolve: (_, { id, reason }, context) => context.request('PATCH', `/api/property-graph/edges/${decodeEdgeId(id)}`, { reason })
+      resolve: (_, { id, reason }, context) => context.request('PATCH', `/api/property-graph/edges/${decodeEdgeId(id, scoped)}`, { reason })
     } }),
     writeGraph: {
       description: 'Create graph nodes and directed edges in one transaction. Batch nodes require stable keys or verified directory identities.',
