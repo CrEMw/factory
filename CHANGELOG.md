@@ -6,6 +6,21 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-10
+
+### Added
+
+- Use a person or virtual team graph node as a circle's anchor. A personal circle follows the person's verified active
+  login. A virtual team can keep a reviewed roster of person nodes before those people have signed in. Roster entries
+  grant read access after a verified login is bound, and can be revoked through the same audited circle policy command.
+- Register virtual team nodes through the standard graph node creation operation under the circle-policy operator's
+  existing authority. Team registration leaves membership to the explicit circle policy grant.
+
+### Changed
+
+- Keep active node anchors and original source permissions in the graph authorization path, including subscriptions.
+  Existing home and named circles remain usable during a staged transition.
+
 ## [0.18.0] - 2026-12-10
 
 ### Added
