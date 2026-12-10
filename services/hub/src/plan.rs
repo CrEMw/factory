@@ -48,7 +48,7 @@ use sqlx::{PgConnection, PgPool, types::Json as DbJson};
 use tracing::Instrument;
 
 use crate::{
-    AppError, bad,
+    AppError, bad, capacity,
     ccpm::{
         self, CCPM_ALGO_VERSION,
         model::{
@@ -256,6 +256,7 @@ pub fn build_input(
         blocks: blocks.into_iter().collect(),
         external,
         unadmitted: BTreeSet::new(),
+        resources: None,
     }
 }
 
@@ -435,7 +436,7 @@ struct TicketReadiness {
 
 fn readiness_sql(ticket: &str) -> String {
     if crate::migrations::uses_baseline() {
-        format!("plan.ticket_readiness(public.instance_account(), {ticket})")
+        format!("plan.schedule_readiness(public.instance_account(), {ticket})")
     } else {
         "'{\"enforced\":false,\"start_missing\":[],\"ccpm_missing\":[]}'::jsonb".into()
     }
@@ -614,8 +615,10 @@ async fn load_scope(
         None => None,
     };
     let cfg = config(&scope, &defaults, &points);
+    let resources = capacity::load(conn, root, &seqs).await?;
     let mut input = build_input(root, tasks, &edges, externals);
     input.unadmitted = admission.missing.keys().copied().collect();
+    input.resources = resources;
     Ok(Loaded {
         input,
         scope,
@@ -1023,6 +1026,26 @@ pub struct EstimateOut {
     pub valid_from: DateTime<Utc>,
     pub actor: String,
     pub actor_kind: String,
+}
+
+pub(crate) async fn record_start_duration(
+    conn: &mut PgConnection,
+    seq: i64,
+    remaining_hd: i64,
+) -> Result<(), AppError> {
+    let written = sqlx::query(
+        "insert into plan.ticket_estimate (ticket_seq, effort_sp, aggressive_hd, safe_hd, remaining_hd, start_not_before) \
+         select ticket_seq, effort_sp, aggressive_hd, safe_hd, $2::int, start_not_before \
+         from plan.ticket_estimate where account = public.instance_account() and ticket_seq = $1 and valid_to is null \
+         and (remaining_hd is distinct from $2::int or valid_from < (select max(c.at) from public.ticket_change c \
+               where c.account = public.instance_account() and c.ticket_seq = $1 and c.field = 'status' and c.new = '\"doing\"'::jsonb))",
+    ).bind(seq).bind(remaining_hd).execute(&mut *conn).await.map_err(|e| db_error(e, "record starting duration"))?;
+    if written.rows_affected() == 0 && !sqlx::query_scalar::<_, bool>(
+        "select exists(select from plan.ticket_estimate where account=public.instance_account() and ticket_seq=$1 and valid_to is null)",
+    ).bind(seq).fetch_one(conn).await.context("lookup live estimate")? {
+        return Err(json_err(StatusCode::CONFLICT, json!({"error":"ticket_not_ready","missing":["story_points"]})));
+    }
+    Ok(())
 }
 
 pub async fn put_estimate(
@@ -1684,6 +1707,7 @@ fn next_for(
                     t.a.is_some()
                         || t.flags.contains("readiness_missing")
                         || t.flags.contains("blocked_by_readiness")
+                        || t.flags.contains("resource_invalid")
                 })
                 .map(|t| t.seq)
         })
@@ -2330,6 +2354,7 @@ mod tests {
             blocks: vec![],
             external: vec![],
             unadmitted: BTreeSet::new(),
+            resources: None,
         };
         let plan = ccpm::plan(&input, None, 0, &PlanConfig::default());
         // A row outside plans with the same seq and a larger WSJF does not override the plan task: it is already in it.

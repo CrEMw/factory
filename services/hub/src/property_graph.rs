@@ -54,6 +54,7 @@ pub(crate) fn visible_nodes() -> String {
       and graph.visible(n.circle_labels) and graph.visible(k.circle_labels) and case n.kind
         {meeting_visibility}
         {transcript_visibility}
+        when 'plan_resource' then not graph.scoped()
         else true end
 ){aliases}",
         meeting_visibility = meeting_graph::VISIBILITY_CASE,
@@ -74,15 +75,22 @@ const PROJECTED: &str = "
 )";
 
 fn nodes() -> String {
-    let readiness_fields = if crate::migrations::uses_baseline() {
-        "|| case when exists (
+    let (schedule_fields, flow_fields) = if crate::migrations::uses_baseline() {
+        ("|| case when exists (
              select from graph.property_definition d
              where (d.account,d.node_kind,d.key) = (gt.account,'ticket','readiness')
                and d.descriptor->>'storage' = 'native'
-         ) then jsonb_build_object('readiness', plan.ticket_readiness(gt.account,gt.ticket_seq))
-           else '{}'::jsonb end"
+         ) then jsonb_build_object('readiness', plan.schedule_readiness(gt.account,gt.ticket_seq))
+           else '{}'::jsonb end
+         || case when not graph.scoped() then jsonb_build_object('flow_stages', plan.ticket_flow(gt.account,gt.ticket_seq))
+            || coalesce((select jsonb_build_object('plan_anchor',p.anchor,'plan_finish',c.result->'end')
+                from plan.scope s join plan.project_schedule p on p.account=s.account and p.project=t.project
+                left join plan.current c on (c.account,c.root_seq)=(s.account,s.root_seq)
+                where (s.account,s.root_seq)=(gt.account,gt.ticket_seq) and s.valid_to is null), '{}'::jsonb)
+            else '{}'::jsonb end",
+         "when n.kind='project' and not graph.scoped() then jsonb_build_object('flow_streams', plan.project_flow(n.account,n.key))")
     } else {
-        ""
+        ("", "")
     };
     format!(
         "
@@ -101,9 +109,10 @@ select (select count(*) from filtered), coalesce(jsonb_agg(jsonb_build_object(
         when t.seq is not null then jsonb_build_object('code', t.code, 'summary', t.summary, 'legacy_id', t.legacy_id,
             'project', t.project, 'status', t.status, 'priority', t.priority, 'tags', t.tags)
             || coalesce(planning.fields, '{{}}'::jsonb)
-            {readiness_fields}
+            {schedule_fields}
         {meeting_fields_case}
         when transcript.node_id is not null then transcript.fields
+        {flow_fields}
         when d.path is not null then jsonb_build_object('repo', d.repo, 'path', d.path, 'role', d.role)
         else '{{}}'::jsonb end))
 ) order by case when graph.scoped() then n.public_id end, n.id), '[]'::jsonb)

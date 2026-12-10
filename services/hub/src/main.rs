@@ -1,5 +1,6 @@
 mod adopt;
 mod callers;
+mod capacity;
 #[cfg(test)]
 mod circles_pg_tests;
 // Critical chain computation: parts of the module (Plan::buffer, fixture parsing) are used only by tests and the next stage (pages).
@@ -155,6 +156,8 @@ struct TicketPatch {
     /// The full set of components: extra ones are removed, missing ones are added.
     components: Option<Vec<String>>,
     properties: Option<serde_json::Value>,
+    /// Atomically record the initial remaining duration when starting scheduled work.
+    remaining_hd: Option<i64>,
 }
 
 // Distinguishes "no field" (None) from "priority: null" (Some(None)).
@@ -193,6 +196,15 @@ impl IntoResponse for AppError {
                                 .unwrap_or_default();
                             return (StatusCode::CONFLICT, Json(serde_json::json!({
                                 "error":"ticket_not_ready", "message":cause.message(), "missing":missing
+                            }))).into_response();
+                        }
+                        Some("PLADM") => {
+                            let tickets: Vec<serde_json::Value> = cause.try_downcast_ref::<PgDatabaseError>()
+                                .and_then(PgDatabaseError::detail)
+                                .and_then(|detail| serde_json::from_str(detail).ok())
+                                .unwrap_or_default();
+                            return (StatusCode::CONFLICT, Json(serde_json::json!({
+                                "error":"scope_not_ready", "tickets":tickets
                             }))).into_response();
                         }
                         Some("GPRVL") => return (
@@ -484,6 +496,14 @@ async fn update_ticket(
     if status.is_some_and(|s| !valid_status(s)) {
         return Err(bad("status: open, doing, done or cancelled"));
     }
+    if patch
+        .remaining_hd
+        .is_some_and(|hd| status != Some("doing") || !(1..=1000).contains(&hd))
+    {
+        return Err(bad(
+            "remaining_hd: 1 to 1000 working half-days with status doing",
+        ));
+    }
     let priority = patch.priority.as_ref().map(|p| non_empty(p.as_deref()));
     if priority.flatten().is_some_and(|p| !valid_priority(p)) {
         return Err(bad("priority: p0, p1, p2 or p3"));
@@ -525,6 +545,9 @@ async fn update_ticket(
     };
     set_ticket_properties(&mut tx, ticket.seq, patch.properties.as_ref()).await?;
     people::apply(&mut tx, ticket.seq, &fields).await?;
+    if let Some(remaining_hd) = patch.remaining_hd {
+        plan::record_start_duration(&mut tx, ticket.seq, remaining_hd).await?;
+    }
     let fields = people::ticket_fields(&mut *tx, ticket.seq).await?;
     tx.commit().await.context("commit ticket")?;
     Ok(Json(TicketOut { ticket, fields }))
@@ -766,6 +789,8 @@ async fn start_legacy(
     seed::sync_ticket_readiness(db, seeds.ticket_readiness.as_deref())
         .await
         .context("seed ticket readiness policy")?;
+    capacity::seed(db, seeds.project_schedule.as_deref()).await?;
+    seed::sync_project_flow(db, seeds.project_flow.as_deref()).await?;
     // Initial plan scopes: after links, so that children are already linked; does not create the database.
     plan_seed::seed(db, seeds.scopes.as_deref())
         .await

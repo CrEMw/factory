@@ -10,7 +10,7 @@ use super::schedule::Slot;
 pub fn extract(
     slots: &BTreeMap<Seq, Slot>,
     preds: &BTreeMap<Seq, BTreeSet<Seq>>,
-    res_prev: &BTreeMap<Seq, Seq>,
+    res_prev: &BTreeMap<Seq, BTreeSet<Seq>>,
 ) -> Vec<ChainLink> {
     let Some(mut cur) = slots
         .iter()
@@ -28,8 +28,10 @@ pub fn extract(
             .find(|p| slots.get(p).is_some_and(|s| s.end == start));
         let res = res_prev
             .get(&cur)
-            .copied()
-            .filter(|p| slots[p].end == start);
+            .into_iter()
+            .flatten()
+            .find(|p| slots[p].end == start)
+            .copied();
         match (dep, res) {
             (Some(p), _) => {
                 back.push(ChainLink {
@@ -73,7 +75,7 @@ pub fn extract(
 pub fn links_for(
     seqs: &[Seq],
     preds: &BTreeMap<Seq, BTreeSet<Seq>>,
-    assignee: impl Fn(Seq) -> Option<String>,
+    resource_link: impl Fn(Seq, Seq) -> bool,
 ) -> Vec<ChainLink> {
     seqs.iter()
         .enumerate()
@@ -81,8 +83,7 @@ pub fn links_for(
             seq: s,
             resource_link: i > 0
                 && !preds[&s].contains(&seqs[i - 1])
-                && assignee(s).is_some()
-                && assignee(s) == assignee(seqs[i - 1]),
+                && resource_link(seqs[i - 1], s),
         })
         .collect()
 }

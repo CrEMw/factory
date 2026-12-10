@@ -19,6 +19,8 @@ const FLAGS = [
   'placement_unconverged',
   'readiness_missing',
   'blocked_by_readiness',
+  'resource_wait',
+  'resource_invalid',
   'scope_change',
   'started_while_blocked',
   'umbrella',

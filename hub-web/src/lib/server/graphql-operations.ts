@@ -192,7 +192,9 @@ export function compatibilityMutations(): Fields {
     createTicket: write('POST', '/api/tickets', {
       input: input('CreateTicketInput', { ...editable, project: required, summary: required })
     }),
-    updateTicket: write('PATCH', ({ code }) => ticketPath(code), { code: required, input: input('UpdateTicketInput', { ...editable, status: text }) }),
+    updateTicket: write('PATCH', ({ code }) => ticketPath(code), {
+      code: required, input: input('UpdateTicketInput', { ...editable, status: text, remainingHd: integer })
+    }),
     setTicketFields: write('POST', ({ code }) => `${ticketPath(code)}/fields`, {
       code: required, input: input('TicketFieldsInput', { assignee: text, components: strings })
     }),

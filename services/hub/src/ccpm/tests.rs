@@ -369,7 +369,102 @@ fn net(root: Seq, tasks: Vec<TaskIn>, edges: &[(Seq, Seq)]) -> PlanInput {
             .collect(),
         external: vec![],
         unadmitted: BTreeSet::new(),
+        resources: None,
     }
+}
+
+#[test]
+fn shared_capacity_and_calendars_constrain_buffered_schedule() {
+    let input = net(100, vec![t(1, "alice", 4), t(2, "bob", 4)], &[]);
+    let project = |capacity, unavailable| {
+        let mut data = serde_json::to_value(&input).unwrap();
+        data["resources"] = serde_json::json!({
+            "pools": {"test-env":{"capacity":capacity,"unavailable":unavailable}},
+            "demands": {"1":{"test-env":1},"2":{"test-env":1}}
+        });
+        serde_json::from_value::<PlanInput>(data).unwrap()
+    };
+    let cfg = PlanConfig::default();
+    let one = plan(&project(1, serde_json::json!([])), None, 10, &cfg);
+    let slot = |p: &Plan, seq| {
+        let t = p.task(seq).unwrap();
+        (t.start.unwrap(), t.end.unwrap())
+    };
+    assert!(slot(&one, 1).1 <= slot(&one, 2).0);
+    assert!(one.chain[1].resource_link);
+    assert!(one.buffer("pb").unwrap().size > 0);
+    assert!(one.task(2).unwrap().flags.contains("resource_wait"));
+
+    let two = plan(&project(2, serde_json::json!([])), None, 10, &cfg);
+    assert!(slot(&two, 1).0 < slot(&two, 2).1 && slot(&two, 2).0 < slot(&two, 1).1);
+    assert!(two.end < one.end);
+    assert!(two.buffer("fb:finish").is_some());
+    assert!(!two.task(2).unwrap().flags.contains("resource_wait"));
+
+    let mut both_units = project(2, serde_json::json!([]));
+    both_units.tasks[0].assignee = None;
+    both_units
+        .resources
+        .as_mut()
+        .unwrap()
+        .demands
+        .get_mut(&1)
+        .unwrap()
+        .insert("test-env".into(), 2);
+    let reserved = plan(&both_units, None, 10, &cfg);
+    assert!(slot(&reserved, 1).1 <= slot(&reserved, 2).0);
+    assert!(!reserved.task(1).unwrap().flags.contains("unassigned"));
+    assert_eq!(
+        reserved
+            .resource_order
+            .iter()
+            .filter(|lane| lane.key == "test-env" && lane.tasks.contains(&1))
+            .count(),
+        2
+    );
+
+    let outage = project(2, serde_json::json!([{"start":11,"end":14}]));
+    let after_outage = plan(&outage, None, 10, &cfg);
+    assert_eq!(slot(&after_outage, 1).0, 14);
+    assert_eq!(slot(&after_outage, 2).0, 14);
+
+    let cfg = PlanConfig {
+        mode: super::model::Mode::Backward,
+        due: Some(26),
+        ..cfg
+    };
+    let late_outage = project(1, serde_json::json!([{"start":19,"end":21}]));
+    let backward = plan(&late_outage, None, 10, &cfg);
+    for (start, end) in [slot(&backward, 1), slot(&backward, 2)] {
+        assert!(end <= 19 || start >= 21);
+    }
+    assert!(slot(&backward, 1).1 <= slot(&backward, 2).0);
+}
+
+#[test]
+fn current_remaining_duration_updates_resource_forecast_and_project_buffer() {
+    let input = net(100, vec![t(1, "alice", 4), t(2, "bob", 4)], &[]);
+    let mut data = serde_json::to_value(&input).unwrap();
+    data["resources"] = serde_json::json!({
+        "pools": {"test-env":{"capacity":1}},
+        "demands": {"1":{"test-env":1},"2":{"test-env":1}}
+    });
+    let mut input: PlanInput = serde_json::from_value(data).unwrap();
+    let cfg = PlanConfig::default();
+    let baseline = approve(&input, 10);
+    input.tasks[0] = doing(input.tasks[0].clone(), 4);
+    let initial = plan(&input, Some(&baseline), 13, &cfg);
+    input.tasks[0].estimate.as_mut().unwrap().remaining_hd = Some(2);
+    let updated = plan(&input, Some(&baseline), 13, &cfg);
+    assert_eq!(updated.task(1).unwrap().a, Some(2));
+    assert_eq!(
+        initial.task(2).unwrap().start.unwrap() - 2,
+        updated.task(2).unwrap().start.unwrap()
+    );
+    assert!(updated.end < initial.end);
+    assert!(
+        updated.buffer("pb").unwrap().consumed_pct < initial.buffer("pb").unwrap().consumed_pct
+    );
 }
 
 #[test]
@@ -832,6 +927,7 @@ fn to_input(gs: &[Gen], edges: &[(usize, usize)], dag: bool) -> PlanInput {
         blocks,
         external: vec![],
         unadmitted: BTreeSet::new(),
+        resources: None,
     }
 }
 

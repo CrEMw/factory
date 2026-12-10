@@ -17,6 +17,8 @@ const hasGraphEvents = migrations.some((file) => file.endsWith('_graph_events.sq
 const hasOntologyValidation = migrations.some((file) => file.endsWith('_ontology_validation.sql'));
 const hasHandoffs = migrations.some((file) => file.endsWith('_handoffs.sql'));
 const hasReadiness = migrations.some((file) => file.endsWith('_ticket_readiness.sql'));
+const hasCapacity = migrations.some((file) => file.endsWith('_project_capacity.sql'));
+const hasFlow = migrations.some((file) => file.endsWith('_project_flow.sql'));
 const root = new URL('../', import.meta.url);
 const read = (path) => readFile(new URL(path, root), 'utf8');
 const code = (c) => (e) => e.code === c;
@@ -59,7 +61,8 @@ await test('every account column defaults to public.instance_account()', async (
   const { sql } = await fresh(t);
   const tables = await accountTables(sql);
   const expected = (hasMeetings ? 24 : 19) + Number(hasOntology) + Number(hasGraphEvents)
-    + Number(hasOntologyValidation) + Number(hasMeetingMentions) + Number(hasMeetingKnowledge) + Number(hasReadiness);
+    + Number(hasOntologyValidation) + Number(hasMeetingMentions) + Number(hasMeetingKnowledge) + Number(hasReadiness)
+    + Number(hasCapacity) + Number(hasFlow);
   assert.equal(tables.length, expected, tables.map((x) => x.t).join(' '));
   for (const { t: name, d } of tables) assert.match(d ?? '', /^(public\.)?instance_account\(\)$/, name);
   assert.deepEqual(
@@ -181,6 +184,15 @@ await test('a fresh base with account demo writes demo rows in every table and p
   if (hasReadiness) {
     await as('ticket-readiness', 'seed');
     await sql(`SELECT plan.replace_readiness_policies('[{"project":"readiness-fixture"}]')`);
+  }
+  if (hasCapacity) {
+    await as('project-schedule', 'seed');
+    await sql(`SELECT plan.replace_project_schedules('[{"project":"readiness-fixture","pools":{},"people":{}}]')`);
+  }
+  if (hasFlow) {
+    await as('project-flow', 'seed');
+    await sql(`SELECT plan.replace_flow_streams('[{"project":"readiness-fixture","stream":"delivery","stages":[
+      {"stage":"active","statuses":["doing"],"entry":true}, {"stage":"delivered","statuses":["done"],"delivery":true}]}]')`);
   }
 
   const demo = await countBy(sql, tables, 'demo');
