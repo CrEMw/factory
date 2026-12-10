@@ -6,8 +6,12 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-10
+
 ### Added
 
+- Mirror Jira boards, sprints and sprint memberships into the property graph with opt-in, read-only polling on a
+  signed Restate schedule. Readers need fresh delegated Jira proof as well as circle access. Migrations 1032 and 1033.
 - Create and update projects through `createNode`, `updateNode` and `writeGraph` with the circle write checks of other
   writable types. Only a writer of the home circle creates a project; its circle labels may narrow who reads it. The project key is its slug, required on creation and immutable; tickets, the document registry,
   plans and flows keep referring to it.
@@ -16,6 +20,7 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 - `disconnectEdge` works with scoped edge IDs: a writer can close an edge it could connect.
 - Declare installation property definitions such as `project.code` in the optional seed file `ontology.json`.
   `hub migrate` applies it as the schema owner and journals each added revision; a repeat adds nothing.
+  Migration 1034.
 
 ### Changed
 
