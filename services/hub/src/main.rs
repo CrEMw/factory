@@ -728,6 +728,7 @@ fn build_app(db: PgPool, callers: callers::Callers, monitor: bool) -> Router {
         .route(graph_records::NODE_PATH, patch(graph_records::patch_node))
         .route(graph_records::WRITE_PATH, post(graph_records::write_graph))
         .route(graph::EDGE_BY_ID_PATH, post(graph::create_edge_by_id))
+        .route(graph::EDGE_PATH, patch(graph::close_edge_by_id))
         .route(meeting_grants::PATH, post(meeting_grants::set))
         .merge(legacy)
         .route_layer(axum::middleware::from_fn_with_state(

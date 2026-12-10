@@ -50,6 +50,8 @@ pub struct NewEdge {
 }
 
 pub(crate) const EDGE_BY_ID_PATH: &str = "/api/property-graph/edges";
+pub(crate) const EDGE_PATH: &str = "/api/property-graph/edges/{id}";
+pub(crate) const EDGE_PATH_PREFIX: &str = "/api/property-graph/edges/";
 
 // A declared stored state owns the key even when the record omits it.
 pub(crate) const EDGE_PROPERTIES: &str = "
@@ -689,30 +691,94 @@ pub async fn close_edge(
     Path(id): Path<i64>,
     Json(close): Json<CloseEdge>,
 ) -> Result<Json<Edge>, AppError> {
-    let reason = close.reason.trim();
-    if !matches!(reason, "removed" | "rejected") {
-        return Err(bad("reason: removed or rejected"));
-    }
+    let reason = close_reason(&close.reason)?;
     let mut tx = tx::begin(&db, &actor).await?;
-    let row: Option<(i64,)> = sqlx::query_as(
+    let changed = close_edge_row(&mut tx, &actor, id, reason).await?;
+    let out = edge(&mut tx, id)
+        .await?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, json!({"error": "unknown_edge"})))?;
+    if !changed {
+        return Err(err(StatusCode::CONFLICT, json!({"error": "closed"})));
+    }
+    tx.commit().await.context("commit close")?;
+    Ok(Json(out))
+}
+
+fn close_reason(reason: &str) -> Result<&str, AppError> {
+    let reason = reason.trim();
+    if matches!(reason, "removed" | "rejected") {
+        Ok(reason)
+    } else {
+        Err(bad("reason: removed or rejected"))
+    }
+}
+
+async fn close_edge_row(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &Actor,
+    id: i64,
+    reason: &str,
+) -> Result<bool, AppError> {
+    let row: Option<i64> = sqlx::query_scalar(
         "update graph.edge set valid_to = now(), close_reason = $2, closed_by = $3 \
          where account = (select public.instance_account()) and id = $1 and valid_to is null returning id",
     )
     .bind(id)
     .bind(reason)
     .bind(&actor.id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .instrument(telemetry::db_span("close edge"))
     .await
-    .map_err(|e| db_error(e, "close edge"))?;
-    let out = edge(&mut tx, id)
-        .await?
-        .ok_or_else(|| err(StatusCode::NOT_FOUND, json!({"error": "unknown_edge"})))?;
-    if row.is_none() {
-        return Err(err(StatusCode::CONFLICT, json!({"error": "closed"})));
+    .map_err(|e| write_error(e, "close edge"))?;
+    Ok(row.is_some())
+}
+
+pub(crate) async fn close_edge_by_id(
+    State(db): State<PgPool>,
+    Extension(caller): Extension<Caller>,
+    actor: Actor,
+    Path(id): Path<i64>,
+    Json(input): Json<CloseEdge>,
+) -> Result<Json<Value>, AppError> {
+    graph_records::check_writer(&caller, &actor)?;
+    let reason = close_reason(&input.reason)?;
+    if id <= 0 {
+        return Err(bad("invalid edge id"));
     }
-    tx.commit().await.context("commit close")?;
-    Ok(Json(out))
+    let mut tx = tx::begin(&db, &actor).await?;
+    let linkable = edge_linkable_catalog();
+    let occurrence_policy = if migrations::uses_baseline() {
+        "graph.meeting_knowledge_edge_writable(e.account,e.src,e.dst)"
+    } else {
+        "true"
+    };
+    let writable: bool = sqlx::query_scalar(&format!(
+        "select not graph.scoped() and graph.writable(e.circle_labels,e.writer_circle) and ({linkable}) and ({occurrence_policy})
+         from graph.edge e join graph.rel_shape r using(account,rel,src_kind,dst_kind)
+         where e.account=public.instance_account() and e.id=$1"
+    ))
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await.context("resolve graph edge to close")?
+    .ok_or_else(|| err(StatusCode::NOT_FOUND, json!({"error":"unknown_edge"})))?;
+    if !writable {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            json!({"error":"graph_write_not_authorized"}),
+        ));
+    }
+    let changed = close_edge_row(&mut tx, &actor, id, reason).await?;
+    if !changed
+        && edge(&mut tx, id)
+            .await?
+            .and_then(|edge| edge.close_reason)
+            .as_deref()
+            != Some(reason)
+    {
+        return Err(err(StatusCode::CONFLICT, json!({"error":"closed"})));
+    }
+    tx.commit().await.context("commit graph edge closure")?;
+    Ok(Json(json!({"id":id.to_string(),"changed":changed})))
 }
 
 pub async fn ticket_links(

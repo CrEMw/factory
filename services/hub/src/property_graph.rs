@@ -38,6 +38,7 @@ pub(crate) struct Filter {
     kind: Kind,
     label: Option<String>,
     id: Option<String>,
+    reference: Option<String>,
     node: Option<String>,
     limit: Option<i64>,
     offset: Option<i64>,
@@ -97,6 +98,12 @@ fn nodes() -> String {
 , filtered as (
     select n.* from projected n cross join node_filter f
     where ($2::text is null or n.kind = $2) and (f.id is null or n.public_id = f.id)
+      and ($6::text is null or case when n.kind='ticket' then
+        graph.node_label(n.id) = lower($6) or exists (
+            select from graph.ticket gt join public.tickets t on t.seq=gt.ticket_seq
+            where (gt.account,gt.node_id)=(n.account,n.id) and t.legacy_id=upper($6)
+        )
+      else n.key = $6 end)
 )
 , page as (select * from filtered order by case when graph.scoped() then public_id end, id limit $3 offset $4)
 select (select count(*) from filtered), coalesce(jsonb_agg(jsonb_build_object(
@@ -185,6 +192,18 @@ pub(crate) async fn get(
     {
         return Err(bad("invalid graph label"));
     }
+    if let Some(reference) = &filter.reference
+        && (!matches!(filter.kind, Kind::Node)
+            || filter.label.is_none()
+            || filter.id.is_some()
+            || reference.trim().is_empty()
+            || reference.len() > 1024
+            || reference.chars().any(char::is_control))
+    {
+        return Err(bad(
+            "reference lookup requires one node label and reference",
+        ));
+    }
     let (offset, limit) = meetings::bounds(filter.offset, filter.limit, 50, 100)?;
     let (mut tx, reader) = meetings::read_scope(&db, &caller, &actor).await?;
     let reader = reader.ok_or(AppError::Client(
@@ -220,12 +239,16 @@ pub(crate) async fn get(
     if node_filter.as_deref().is_some_and(|id| !valid_id(id)) {
         return Err(bad("invalid node id"));
     }
-    let (total, items): (i64, Value) = sqlx::query_as(&query)
+    let mut statement = sqlx::query_as(&query)
         .bind(reader)
         .bind(filter.label)
         .bind(limit)
         .bind(offset)
-        .bind(node_filter)
+        .bind(node_filter);
+    if matches!(filter.kind, Kind::Node) {
+        statement = statement.bind(filter.reference);
+    }
+    let (total, items): (i64, Value) = statement
         .fetch_one(&mut *tx)
         .instrument(telemetry::db_span("select property graph"))
         .await

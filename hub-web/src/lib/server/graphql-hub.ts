@@ -17,6 +17,23 @@ type ContextOptions = {
 
 type ChangePage = { cursor: string; items: Omit<GraphChange, 'readNode'>[] };
 
+function parseMailboxFeed(text: string): unknown {
+  const exactIds = new WeakMap<object, string>();
+  const feed = JSON.parse(text, function (this: object, key: string, value: unknown, context?: { source?: string }) {
+    if (key === 'id' && typeof value === 'number' && !Number.isSafeInteger(value) && context?.source) {
+      exactIds.set(this, context.source);
+    }
+    return value;
+  });
+  if (Array.isArray(feed)) {
+    for (const message of feed) {
+      const exact = exactIds.get(message);
+      if (exact !== undefined) message.id = exact;
+    }
+  }
+  return feed;
+}
+
 export function createGraphqlContext({
   userId, clientId, signal, claim, actorKind = 'agent', fetchImpl = fetch, fresh
 }: ContextOptions): GraphqlContext {
@@ -36,7 +53,8 @@ export function createGraphqlContext({
     const text = await response.text();
     let data: unknown = text || null;
     if (text && response.headers.get('content-type')?.includes('application/json')) {
-      data = parseHubJson(text, path, response.ok);
+      data = response.ok && method === 'GET' && path.split('?', 1)[0] === '/api/mailbox/feed'
+        ? parseMailboxFeed(text) : parseHubJson(text, path, response.ok);
     }
     if (!response.ok) {
       throw new GraphQLError(`Hub request failed (${response.status})`, {

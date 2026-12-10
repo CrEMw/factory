@@ -89,7 +89,7 @@ test('typed subscription shares one authorized node read per event across a busy
   }
 });
 
-test('legacy graph queries and writes preserve exact edge IDs across the HTTP boundary', async () => {
+test('typed graph views and writes preserve exact edge IDs across the HTTP boundary', async () => {
   process.env.HUB_HTTP = 'http://hub.test';
   delete process.env.HUB_CALLER_SECRET_FILE;
   const warn = mock.method(console, 'warn', () => {});
@@ -100,43 +100,49 @@ test('legacy graph queries and writes preserve exact edge IDs across the HTTP bo
   const edge = (id: string) => `{"id":${id},"src":"one","dst":"two","properties":{"id":123}}`;
   const fetchMock = mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
     const path = new URL(url).pathname;
-    if (path === '/api/ontology') return Response.json(ontology);
+    if (path === '/api/ontology') return Response.json({ node_kinds: [{ label: 'ticket', name: 'Ticket', properties: {} }],
+      edge_types: [{ label: 'blocks', name: 'Blocks', from: 'ticket', to: 'ticket', linkable: true,
+        acyclic: true, single: false, needs_confirm: false, properties: {} }] });
     if (path === '/api/graph') return json(`{"edges":[${edge(exact)}],"nodes":[{"code":"one"}]}`);
     if (path === '/api/tickets/one/links') return json(`{"links":[${edge(exact)}],"documents":[]}`);
     if (path === '/api/documents/docs/index.md') {
       return json(`{"documents":[{"edge_id":${exact},"repo":"examples/hub","path":"docs/related.md"}],"tickets":[]}`);
     }
-    assert.equal(init.method, 'POST');
-    if (path === '/api/edges') return json(edge(exact));
-    const id = /^\/api\/edges\/([0-9]+)\/close$/.exec(path)?.[1];
+    if (path === '/api/property-graph/edges') {
+      assert.equal(init.method, 'POST');
+      return Response.json({ id: exact, from: '1', to: '2', label: 'blocks', name: 'blocks', properties: { id: 123 } });
+    }
+    assert.equal(init.method, 'PATCH');
+    const id = /^\/api\/property-graph\/edges\/([0-9]+)$/.exec(path)?.[1];
     assert.ok(id);
     closed.push(id);
-    return json(edge(id));
+    return Response.json({ id, changed: true });
   });
   const request = async (query: string) => (await handleGraphqlHttp(post(query), { origin, userId: 'reader' })).json();
-  const publicEdge = { id: publicId, src: 'one', dst: 'two', properties: { id: 123 } };
+  const publicEdge = { id: publicId };
+  const removed = { id: publicId, changed: true };
   try {
     assert.deepEqual(await request(`{
-      planningGraph(project: "example")
-      ticketLinks(code: "one")
-      document(path: "docs/index.md", repo: "examples/hub")
+      plan: graphView(input: { planningGraph: { project: "example" } }) { planningGraph { edges { id } nodes { code } } }
+      links: graphView(input: { ticketLinks: { code: "one" } }) { ticketLinks { links { id } documents { path } } }
+      doc: graphView(input: { document: { path: "docs/index.md", repo: "examples/hub" } }) { document { documents { edgeId repo path } } }
     }`), { data: {
-      planningGraph: { edges: [publicEdge], nodes: [{ code: 'one' }] },
-      ticketLinks: { links: [publicEdge], documents: [] },
-      document: { documents: [{ edge_id: publicId, repo: 'examples/hub', path: 'docs/related.md' }], tickets: [] }
+      plan: { planningGraph: { edges: [publicEdge], nodes: [{ code: 'one' }] } },
+      links: { ticketLinks: { links: [publicEdge], documents: [] } },
+      doc: { document: { documents: [{ edgeId: publicId, repo: 'examples/hub', path: 'docs/related.md' }] } }
     } });
     assert.deepEqual(await request(`mutation {
-      link(input: { src: { kind: "ticket", key: "one" }, dst: { kind: "ticket", key: "two" }, rel: "blocks" })
-      compact: unlink(edgeId: "${publicId}", reason: "removed")
-      fixed: unlink(edgeId: "P777777777776", reason: "removed")
-      thirtyTwo: unlink(edgeId: "010", reason: "removed")
-      ten: unlink(edgeId: "10", reason: "removed")
+      connectNodes(input: {from:"1", to:"2", label:"blocks"}) { id properties }
+      compact: disconnectEdge(id: "${publicId}", reason: REMOVED) { id changed }
+      fixed: disconnectEdge(id: "P777777777776", reason: REMOVED) { id changed }
+      thirtyTwo: disconnectEdge(id: "010", reason: REMOVED) { id changed }
+      ten: disconnectEdge(id: "10", reason: REMOVED) { id changed }
     }`), { data: {
-      link: publicEdge, compact: publicEdge, fixed: publicEdge,
-      thirtyTwo: { ...publicEdge, id: '010' }, ten: { ...publicEdge, id: 'A' }
+      connectNodes: { ...publicEdge, properties: { id: 123 } }, compact: removed, fixed: removed,
+      thirtyTwo: { ...removed, id: '010' }, ten: { ...removed, id: 'A' }
     } });
     const withId = async (jsonId: string) => {
-      const query = 'mutation Close($id: ID!) { unlink(edgeId: $id, reason: "removed") }';
+      const query = 'mutation Close($id: ID!) { disconnectEdge(id: $id, reason: REMOVED) { id changed } }';
       const request = new Request(`${origin}/api/graphql`, {
         method: 'POST', headers: { origin, 'content-type': 'application/json' },
         body: `{"query":${JSON.stringify(query)},"variables":{"id":${jsonId}}}`
@@ -145,7 +151,7 @@ test('legacy graph queries and writes preserve exact edge IDs across the HTTP bo
     };
     const rejected = await withId(exact);
     assert.match(rejected.errors?.[0]?.message ?? '', /Send large IDs as strings/);
-    assert.deepEqual(await withId(JSON.stringify(exact)), { data: { unlink: publicEdge } });
+    assert.deepEqual(await withId(JSON.stringify(exact)), { data: { disconnectEdge: removed } });
     assert.deepEqual(closed, [exact, exact, '32', '10', exact]);
   } finally {
     fetchMock.mock.restore();

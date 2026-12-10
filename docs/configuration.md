@@ -65,8 +65,8 @@ a request routed to an older replica may reject a new cursor. Reuse the last cur
 GraphQL and MCP publish node IDs in lowercase positional Crockford Base32 (`0123456789abcdefghjkmnpqrstvwxyz`).
 For example, the integer key `5998` is published as `5ve`. The same format applies to edge endpoints,
 node IDs in mutation results and `GraphChange.nodeId`. Edge IDs use uppercase Crockford Base32.
-Treat these IDs as opaque strings. Reuse them in `node`, `edges`, `updateNode`, `connectNodes`
-and, for writable edges in unscoped installations, `unlink`.
+Treat these IDs as opaque strings. Reuse them in `node`, `edges`, `updateNode`, `connectNodes` and
+`disconnectEdge`. Resolve an established graph reference with `nodeByReference(label:, code:)`.
 
 Previously issued uppercase Crockford IDs, RFC 4648 IDs, decimal integer keys and raw UUIDs still work as inputs. An all-digit Crockford
 integer with two or more digits has a leading `0`, so `010` identifies decimal 32 and `10` still identifies
@@ -103,16 +103,28 @@ Native properties are `readOnly` for generic writes. A new calculation belongs i
 result in the authorized graph view. A normal type or field uses declarations and the existing GraphQL operations.
 
 The planning module supplies `Ticket.wsjf` as a nullable `Int` in hundredths. It uses the current scoring
-inputs and effort estimate and returns null until both exist. Read it with `node`, `nodes`, or a typed edge endpoint.
-`setWsjf` and `setEstimate` edit the planning inputs. Both publish a ticket invalidation after commit.
+inputs and effort estimate and returns null until both exist. Read it with `node`, `nodes`, a typed edge endpoint,
+or the node in a `changes` subscription event. The `setWsjf` and `setEstimate` command cases edit the planning inputs.
+Both publish a ticket invalidation after commit.
 
-#### Compatibility operations
+#### Module views and commands
 
-The JSON `properties` inputs and `linkNodes` receipt stay available for existing clients. Ticket, planning, delivery,
-document, mailbox, and meeting JSON operations retain their established arguments and response shapes. The browser
-meeting pages call those operations through the same authenticated GraphQL executor as MCP. Use the generic typed
-graph operations for new graph clients. Migrate each caller to a typed equivalent before removing its compatibility
-operation. Scheduled source adapters keep their signed ingestion contracts and write through the Hub domain modules.
+Use `graphView` for typed searches, pages and projections described by a Hub module. Use `graphCommand` for behavior
+such as replacing an estimate, importing an occurrence or exchanging a mailbox message. `ontology { views commands }`
+and standard GraphQL introspection describe the available cases and their types. Each call selects one input case.
+View cases that take no arguments accept `true`. Use GraphQL aliases for several views in one request.
+
+```graphql
+query Planning($code: String!) {
+  ticket: nodeByReference(label: "ticket", code: $code) { id ... on Ticket { summary wsjf } }
+  queue: graphView(input: { backlog: { limit: 10 } }) { backlog { items { code summary wsjf } } }
+}
+```
+
+Use `connectNodes` to add a directed edge. In project mode, use `disconnectEdge(id:, reason: REMOVED)` to close a writable edge.
+`disconnectEdge` uses the edge's writer and lifecycle checks. An imported occurrence grant authorizes additive writes.
+REST page clients and signed scheduled adapters keep their existing contracts with Hub modules. Browser meeting pages
+use the authenticated GraphQL executor shared with MCP.
 
 #### Ticket readiness
 
@@ -300,25 +312,27 @@ For a bound series, the registration request accepts `importers`, a list of immu
 replaces the list. An empty list revokes all import grants, and omitting the field preserves the list. A signed-in user
 must be both a reader and an importer for the series. Changes to readers or import grants advance its revision.
 
-Use MCP `query` with `{ meetingSeries(series: "planning") }` to read the current `series_revision`. The mutation below
+Use MCP `query` with `{ graphView(input: { meetingSeries: { series: "planning" } }) { meetingSeries { items { seriesRevision } } } }`
+to read the current series revision. The mutation below
 uses the existing `mutate` tool with a write claim and the source calendar occurrence's exact `iCalUId`.
 
 ```graphql
-mutation Import($series: String!, $iCalUid: String!, $input: JSON!) {
-  importMeeting(series: $series, iCalUid: $iCalUid, input: $input)
+mutation Import($series: String!, $iCalUid: String!, $snapshot: GraphDomain_MeetingSnapshotInput!) {
+  graphCommand(input: { importMeeting: { series: $series, iCalUid: $iCalUid, snapshot: $snapshot } }) {
+    importMeeting {
+      series occurrence nodeId
+      unmatchedTickets { legacyId relation captureId segmentIndex startMs }
+    }
+  }
 }
 ```
 
 Set `series` to the registered series key. The Hub derives the same occurrence key as the scheduled importer from the
-`iCalUid`, so repeating the import addresses the same meeting. The `input` object uses snake_case. Send `series_revision`,
-`title`, `starts_at` (ISO 8601), `captures` and `ticket_links`. Each capture has `source`, `external_id` and `segments`,
-with `start_ms`, `end_ms` and `text` per segment. Each ticket link has `legacy_id`, `relation`, `capture_id` (the capture's
-`external_id`) and zero-based `segment_index`. Leave out `readers`, `series_title` and `removed_capture_ids`.
-
-The result includes `series`, `occurrence`, the meeting's Base32 `nodeId` and `unmatched_tickets`. Unmatched ticket
-evidence includes `legacy_id`, `relation`, `capture_id`, `segment_index` and `start_ms`. When the matching ticket arrives,
-the Hub attaches the evidence to that ticket if the relation can satisfy the installed ontology. In circle mode this
-mutation is unavailable.
+`iCalUid`, so repeating the import addresses the same meeting. The snapshot takes `seriesRevision`, `title`,
+`startsAt` (ISO 8601), `captures` and `ticketLinks`. Each capture has `source`, `externalId` and `segments`,
+with `startMs`, `endMs` and `text` per segment. Each ticket link has `legacyId`, `relation`, `captureId` (the capture's
+`externalId`) and zero-based `segmentIndex`. When the matching ticket arrives, the Hub attaches unmatched evidence to
+that ticket if the relation can satisfy the installed ontology. This mutation is available in project mode.
 
 #### Shared Teams transcripts
 
@@ -330,10 +344,11 @@ The Hub transcript module owns source parts, logical IDs, timeline paging, and v
 defines grouping and retry equivalence, and the worker's Teams adapter reads Microsoft Graph and VTT. Scheduled
 imports and `importMeeting` use the same Hub part import contract and existing graph operations.
 
-The meeting response paginates the shared Teams cues together in part order, then by the original cue index.
+The `meeting` view accepts `includeTranscript`, `segmentOffset` and `segmentLimit`. It paginates the shared Teams cues
+together in part order, then by the original cue index.
 Parts use the recording start, artifact creation time, or stable node order as available. Each part keeps its graph node ID, source ID,
-properties and starting position in the combined timeline (`segment_offset`). Each cue keeps its source
-`capture_id`, zero-based `segment_index` and original timecodes. When every recording start is known, the response also
+properties and starting position in the combined timeline (`segmentOffset`). Each cue keeps its source
+`captureId`, zero-based `segmentIndex` and original timecodes. When every recording start is known, the response also
 provides timestamps relative to the first recording. Existing ticket links still address the original part and
 local cue index. Private captures have independent timelines.
 
@@ -341,7 +356,7 @@ local cue index. Private captures have independent timelines.
 
 A signed-in meeting reader with an active occurrence grant in project mode can use `createNode`, `connectNodes`
 and `writeGraph` through MCP `mutate`. Use `writeGraph` for a batch that must commit together. Read the meeting and
-ticket graph IDs before writing. Use the current `series_revision` from `meetingSeries` as `expectedRevision` for
+ticket graph IDs before writing. Use the current `seriesRevision` from the `meetingSeries` view as `expectedRevision` for
 writes to the imported occurrence. For evidence, use `captureId` and `segmentIndex` from the original shared
 transcript part and its zero-based cue index.
 
@@ -392,23 +407,35 @@ An upgrade clears earlier seed-issued authorizations. Reissue approved occurrenc
 #### Private transcripts
 
 A signed-in reader can attach their own transcript to an existing meeting. Use MCP `mutate` with a write
-claim, the existing `series` and `occurrence` keys, and the transcript's stable `external_id`.
+claim, the existing `series` and `occurrence` keys, and the transcript's stable `externalId`.
 
 ```graphql
-mutation ImportPrivate($series: String!, $occurrence: String!, $input: JSON!) {
-  importPrivateTranscript(series: $series, occurrence: $occurrence, input: $input)
+mutation ImportPrivate($series: String!, $occurrence: String!, $transcript: GraphDomain_PrivateTranscriptInput!) {
+  graphCommand(input: { importPrivateTranscript: { series: $series, occurrence: $occurrence, transcript: $transcript } }) {
+    importPrivateTranscript { nodeId captureId unmatchedTickets { legacyId relation segmentIndex } }
+  }
 }
 ```
 
-Send `segments` in the same format as a Teams capture. Optional `properties`, `embedding` and `ticket_links` belong
-to the private transcript. Each ticket link takes `legacy_id`, `relation` and `segment_index`. Hub takes ownership
+Send `segments` in the same format as a Teams capture. Optional `properties`, `embedding` and `ticketLinks` belong
+to the private transcript. Each ticket link takes `legacyId`, `relation` and `segmentIndex`. Hub takes ownership
 from the signed-in account. Repeating the import returns the same Base32 transcript `nodeId`.
 
-To backfill a capture vector through MCP, use `setPrivateTranscriptEmbedding(series:, occurrence:, capture:, input:)`
-with the private transcript's Base32 ID. The input takes `embedding` and `source_sha256`, the lowercase SHA-256
-of the UTF-8 compact JSON array of cue texts in transcript order. Hub checks the digest under the owner's access
-before updating the private capture's vector. The receipt contains the node ID and vector dimensions.
-Reimporting with unchanged cue text preserves the capture vector when the input omits it.
+To backfill a capture vector through MCP, send this command with the private transcript's Base32 ID.
+
+```graphql
+mutation Embed($series: String!, $occurrence: String!, $capture: ID!, $vector: GraphDomain_PrivateTranscriptEmbeddingInput!) {
+  graphCommand(input: { setPrivateTranscriptEmbedding: {
+    series: $series, occurrence: $occurrence, capture: $capture, vector: $vector
+  } }) {
+    setPrivateTranscriptEmbedding { nodeId dimensions }
+  }
+}
+```
+
+The vector takes `embedding` and `sourceSha256`, the lowercase SHA-256 of the UTF-8 compact JSON array of cue texts in
+transcript order. Hub checks the digest under the owner's access before updating the vector. Reimporting with unchanged
+cue text preserves the capture vector when the input omits it.
 
 PostgreSQL row-level security protects the transcript, its graph node and edges, ticket evidence, and transcript
 content including its properties and embeddings. The owner must remain a reader of the series. Other readers

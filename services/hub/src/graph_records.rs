@@ -687,6 +687,49 @@ mod pg_tests {
             Err(AppError::Client(StatusCode::CONFLICT, _))
         ));
 
+        let Json(found) = crate::property_graph::get(
+            State(db.clone()),
+            Extension(Caller("hub-web".into())),
+            actor("human", "user:record-writer"),
+            axum::extract::Query(
+                serde_json::from_value(json!({
+                    "kind":"node","label":created.label,"reference":"record:atomic+note"
+                }))
+                .unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(found["total"], 1);
+        assert_eq!(found["items"][0]["id"], initial.nodes[0].id);
+        let close = |kind, reason: &str| {
+            graph::close_edge_by_id(
+                State(db.clone()),
+                Extension(Caller("hub-web".into())),
+                actor(kind, "user:record-writer"),
+                Path(initial.edges[0]["id"].as_str().unwrap().parse().unwrap()),
+                Json(serde_json::from_value(json!({"reason":reason})).unwrap()),
+            )
+        };
+        assert_eq!(
+            close("agent", "removed")
+                .await
+                .unwrap_err()
+                .into_response()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(close("human", "removed").await.unwrap().0["changed"], true);
+        assert_eq!(close("human", "removed").await.unwrap().0["changed"], false);
+        assert_eq!(
+            close("human", "rejected")
+                .await
+                .unwrap_err()
+                .into_response()
+                .status(),
+            StatusCode::CONFLICT
+        );
+
         let forbidden = create_node(
             State(db.clone()),
             Extension(Caller("hub-web".into())),
