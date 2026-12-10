@@ -16,6 +16,7 @@ mod graph_view;
 mod handoffs;
 mod logins;
 mod mailbox;
+mod meeting_grants;
 mod meeting_knowledge;
 mod meetings;
 mod migrations;
@@ -727,6 +728,7 @@ fn build_app(db: PgPool, callers: callers::Callers, monitor: bool) -> Router {
         .route(graph_records::NODES_PATH, post(graph_records::create_node))
         .route(graph_records::NODE_PATH, patch(graph_records::patch_node))
         .route(graph::EDGE_BY_ID_PATH, post(graph::create_edge_by_id))
+        .route(meeting_grants::PATH, post(meeting_grants::set))
         .merge(legacy)
         .route_layer(axum::middleware::from_fn_with_state(
             callers,
@@ -773,11 +775,6 @@ async fn start_legacy(
     people::seed(db, &seeds)
         .await
         .context("seed people and components")?;
-    // Occurrence grants resolve installation-provisioned people after that seed.
-    seeds
-        .sync_meeting_knowledge_grants(db)
-        .await
-        .context("seed meeting knowledge grants")?;
     // Links from ticket text: after the seeds. A cycle or a database error does not
     // fail the start (ERROR log and hub.seed.links.* metrics); only an unparsable file does.
     graph_view::seed(db, &seeds.links)

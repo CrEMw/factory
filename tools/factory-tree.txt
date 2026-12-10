@@ -262,6 +262,7 @@ services/hub/baseline/1023_jira_sprints.sql
 services/hub/baseline/1024_ticket_readiness.sql
 services/hub/baseline/1025_project_capacity.sql
 services/hub/baseline/1026_project_flow.sql
+services/hub/baseline/1027_occurrence_write_grants.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/pg-schema.sql
@@ -303,6 +304,7 @@ services/hub/src/handoffs.rs
 services/hub/src/logins.rs
 services/hub/src/mailbox.rs
 services/hub/src/main.rs
+services/hub/src/meeting_grants.rs
 services/hub/src/meeting_knowledge.rs
 services/hub/src/meeting_knowledge/pg_tests.rs
 services/hub/src/meetings.rs

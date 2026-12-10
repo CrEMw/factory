@@ -404,13 +404,13 @@ async fn add_record(
     ))
 }
 
-async fn add_edge(
+pub(crate) async fn add_edge(
     tx: &mut Transaction<'_, Postgres>,
     src: i64,
     relation: &str,
     dst: i64,
-) -> Result<(), AppError> {
-    sqlx::query(
+) -> Result<bool, AppError> {
+    let inserted = sqlx::query(
         "insert into graph.edge (src,src_kind,rel,dst,dst_kind,state)
          select s.id,s.kind,$3,d.id,d.kind,'confirmed' from graph.node s join graph.node d using (account)
          where s.account = public.instance_account() and s.id = $1 and d.id = $2
@@ -422,5 +422,5 @@ async fn add_edge(
     .execute(&mut **tx)
     .await
     .map_err(|error| graph::db_error(error, "add meeting link"))?;
-    Ok(())
+    Ok(inserted.rows_affected() != 0)
 }
