@@ -5,10 +5,13 @@ These rules apply to every change in this repository, by people and by agents. L
 
 ## Application stack
 
-Use [Restate](https://restate.dev/) and [Svelte with TypeScript](https://svelte.dev/docs/svelte/typescript)
-as Factory's only application stack.
+Use [Restate](https://restate.dev/), [Svelte with TypeScript](https://svelte.dev/docs/svelte/typescript),
+and [`async-graphql`](https://crates.io/crates/async-graphql) as Factory's only application stack.
 
-- Write all application code in TypeScript, including Restate services and workflow handlers. Build user interfaces in Svelte.
+- Use TypeScript only in the Svelte frontend. Write all other Factory code in Rust, including Restate services and workflow
+  handlers.
+- Implement every GraphQL server in Rust with `async-graphql` as the sole server library. Use it for all schemas, queries,
+  mutations, and subscriptions.
 - Run all durable execution and workflow orchestration in Restate. This applies to every new or changed workflow,
   event-driven integration, background job, and scheduled task. Use Restate for retries, timers, idempotency, and recovery.
 
