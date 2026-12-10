@@ -241,7 +241,7 @@ await test('person_login: only a fresh human binds own login, one live per login
     `UPDATE graph.person_login SET user_id = 'u-bob' WHERE handle = 'alice'`,
     `UPDATE graph.person_login SET actor = 'user:x' WHERE handle = 'alice'`,
     `DELETE FROM graph.person_login`,
-    `TRUNCATE graph.person_login`
+    `TRUNCATE graph.person_login CASCADE`
   ]) {
     await assert.rejects(sql(q), code('GRFRB'), q);
   }

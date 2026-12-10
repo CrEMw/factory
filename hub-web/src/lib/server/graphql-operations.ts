@@ -141,7 +141,7 @@ function write(
   };
 }
 
-export function compatibilityMutations(): Fields {
+export function compatibilityMutations(canManageMeetingGrants: boolean): Fields {
   const properties = { type: GraphJson };
   const requiredInt = { type: new GraphQLNonNull(GraphQLInt) };
   const editable = { project: text, summary: text, body: text, priority: text, tags: strings, assignee: text, components: strings, properties };
@@ -170,6 +170,14 @@ export function compatibilityMutations(): Fields {
       }, ({ input }) => meetingKnowledgeInput(input), encodeMeetingKnowledge),
       description: 'Add graph records and shared ticket evidence to a meeting you have permission to annotate.'
     },
+    ...(canManageMeetingGrants && { setMeetingWriteGrant: {
+      ...write('POST', '/api/property-graph/meeting-write-grants', {
+        meeting: id, person: id, enabled: { type: new GraphQLNonNull(GraphQLBoolean) }
+      }, ({ meeting, person, enabled }) => ({
+        meeting: decodeNodeId(meeting, false), person: decodeNodeId(person, false), enabled
+      })),
+      description: 'Grant or revoke additive writes for an active registered reader of one imported occurrence.'
+    } }),
     importPrivateTranscript: {
       ...write('POST', ({ series, occurrence }) =>
         `${meetingPath(String(series), String(occurrence))}/private-transcripts`, {

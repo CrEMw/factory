@@ -1,39 +1,26 @@
 //! Hub seeds from a directory (step 2.6 of the factory plan): `people.toml`, `components.toml`, `scopes.toml`,
-//! `repositories.toml`, `tracker.toml`, `delivery.json`, `meeting-knowledge-grants.json`, `tickets/*.jsonl`
+//! `repositories.toml`, `tracker.toml`, `delivery.json`, `tickets/*.jsonl`
 //! and `links/*.jsonl` (by file name) are read at startup from `HUB_SEED_DIR` instead of being embedded in the binary.
 //! That way an installation carries its data next to the image, not inside it.
 //!
 //! No directory (the variable is unset or the path does not exist) or not a single seed file in it: with `HUB_SEED_REQUIRED=true`
-//! the start fails, otherwise hub starts without seeds. Missing files skip their seed, except that meeting knowledge
-//! grants replace the set with empty. A file that cannot be read or parsed makes startup fail.
+//! the start fails, otherwise hub starts without seeds. Missing files skip their seed.
+//! A file that cannot be read or parsed makes startup fail.
 //!
 //! The image may carry the seeds `services/hub/seed` in `/seed` (`services/Dockerfile`) until step 5.4, where the
 //! directory comes from a ConfigMap in the installation values; the installation values set `HUB_SEED_DIR=/seed` and
 //! `HUB_SEED_REQUIRED=true` (hub.env).
 
-use std::{
-    collections::HashSet,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, types::Json};
 
-use crate::{meetings, migrations, people, tx};
+use crate::{migrations, tx};
 
-const MEETING_KNOWLEDGE_GRANTS: &str = "meeting-knowledge-grants.json";
 const TICKET_READINESS: &str = "ticket-readiness.json";
 const PROJECT_SCHEDULE: &str = "project-schedule.json";
 const PROJECT_FLOW: &str = "project-flow.json";
-
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
-#[serde(deny_unknown_fields)]
-struct MeetingKnowledgeGrant {
-    series: String,
-    occurrence: String,
-    person: String,
-}
 
 /// Seed file texts; `None`: the file is not in the directory.
 #[derive(Default, Debug)]
@@ -48,7 +35,6 @@ pub struct Seeds {
     pub ticket_readiness: Option<String>,
     pub project_schedule: Option<String>,
     pub project_flow: Option<String>,
-    meeting_knowledge_grants: Option<Vec<MeetingKnowledgeGrant>>,
     /// `tickets/*.jsonl`: file name and text, in ascending name order.
     pub tickets: Vec<(String, String)>,
     /// `links/*.jsonl`: file name and text, in ascending name order.
@@ -105,13 +91,6 @@ impl Seeds {
             ticket_readiness: file(TICKET_READINESS)?,
             project_schedule: file(PROJECT_SCHEDULE)?,
             project_flow: file(PROJECT_FLOW)?,
-            meeting_knowledge_grants: file(MEETING_KNOWLEDGE_GRANTS)?
-                .as_deref()
-                .map(parse_meeting_knowledge_grants)
-                .transpose()
-                .with_context(|| {
-                    format!("parse {}", dir.join(MEETING_KNOWLEDGE_GRANTS).display())
-                })?,
             tickets: jsonl(&dir.join("tickets"))?,
             links: jsonl(&dir.join("links"))?,
         })
@@ -133,39 +112,9 @@ impl Seeds {
         .into_iter()
         .filter(|(_, t)| t.is_some())
         .map(|(n, _)| n.to_owned())
-        .chain(
-            self.meeting_knowledge_grants
-                .as_ref()
-                .map(|_| MEETING_KNOWLEDGE_GRANTS.to_owned()),
-        )
         .chain(self.tickets.iter().map(|(n, _)| format!("tickets/{n}")))
         .chain(self.links.iter().map(|(n, _)| format!("links/{n}")))
         .collect()
-    }
-
-    pub(crate) async fn sync_meeting_knowledge_grants(&self, db: &PgPool) -> anyhow::Result<()> {
-        if migrations::Source::from_env()? != migrations::Source::Baseline {
-            return Ok(());
-        }
-        let grants = self.meeting_knowledge_grants.as_deref().unwrap_or_default();
-        let mut transaction = db
-            .begin()
-            .await
-            .context("begin meeting knowledge grants seed")?;
-        tx::set_actor(
-            &mut transaction,
-            &tx::Actor::seed("meeting-knowledge-grants"),
-        )
-        .await?;
-        sqlx::query("select graph.replace_meeting_knowledge_grants($1)")
-            .bind(Json(grants))
-            .execute(&mut *transaction)
-            .await
-            .context("replace meeting knowledge grants")?;
-        transaction
-            .commit()
-            .await
-            .context("commit meeting knowledge grants seed")
     }
 }
 
@@ -219,25 +168,6 @@ pub(crate) async fn sync_ticket_readiness(db: &PgPool, text: Option<&str>) -> an
         .commit()
         .await
         .context("commit ticket readiness policies")
-}
-
-fn parse_meeting_knowledge_grants(text: &str) -> anyhow::Result<Vec<MeetingKnowledgeGrant>> {
-    let grants: Vec<MeetingKnowledgeGrant> = serde_json::from_str(text)?;
-    anyhow::ensure!(
-        grants.len() <= 500,
-        "meeting knowledge grants allow at most 500 entries"
-    );
-    let mut seen = HashSet::new();
-    for grant in &grants {
-        anyhow::ensure!(
-            meetings::key(&grant.series)
-                && meetings::key(&grant.occurrence)
-                && people::valid_handle(&grant.person),
-            "meeting knowledge grant has an invalid series, occurrence or person"
-        );
-        anyhow::ensure!(seen.insert(grant), "duplicate meeting knowledge grant");
-    }
-    Ok(grants)
 }
 
 /// The `*.jsonl` files of a subdirectory: name and text in ascending name order; no subdirectory: none.
@@ -377,50 +307,14 @@ mod tests {
     }
 
     #[test]
-    fn reads_optional_meeting_knowledge_grants() {
+    fn occurrence_grant_files_do_not_participate_in_startup() {
         let tmp = Tmp::new("knowledge-grants");
-        let file = tmp.0.join(MEETING_KNOWLEDGE_GRANTS);
-        std::fs::write(
-            &file,
-            r#"[{"series":"planning","occurrence":"weekly-1","person":"alice"}]"#,
-        )
-        .unwrap();
-        let seeds = Seeds::load(Some(&tmp.0), true).unwrap();
-        assert_eq!(seeds.files(), [MEETING_KNOWLEDGE_GRANTS]);
-        let grants = seeds.meeting_knowledge_grants.unwrap();
-        assert_eq!(grants[0].series, "planning");
-        assert_eq!(grants[0].occurrence, "weekly-1");
-        assert_eq!(grants[0].person, "alice");
-
-        std::fs::write(&file, "[]").unwrap();
+        std::fs::write(tmp.0.join("meeting-knowledge-grants.json"), "not read").unwrap();
+        std::fs::write(tmp.0.join("people.toml"), "").unwrap();
         assert_eq!(
-            Seeds::load(Some(&tmp.0), true)
-                .unwrap()
-                .meeting_knowledge_grants,
-            Some(vec![])
+            Seeds::load(Some(&tmp.0), true).unwrap().files(),
+            ["people.toml"]
         );
-        std::fs::remove_file(file).unwrap();
-        assert!(
-            Seeds::load(Some(&tmp.0), false)
-                .unwrap()
-                .meeting_knowledge_grants
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn rejects_invalid_meeting_knowledge_grants() {
-        let entry = r#"{"series":"planning","occurrence":"weekly-1","person":"alice"}"#;
-        for invalid in [
-            format!("[{entry},{entry}]"),
-            format!("[{}]", [entry; 501].join(",")),
-            format!("[{}]", entry.replace("weekly-1", "..")),
-            format!("[{}]", entry.replace("alice", "none")),
-            format!("[{}]", entry.replace("planning", ".")),
-            format!("[{}]", entry.replace("}", r#","unexpected":true}"#)),
-        ] {
-            assert!(parse_meeting_knowledge_grants(&invalid).is_err());
-        }
     }
 
     // The ticket seed and the tracker are optional for an install (tickets usually come from the hub itself); the example has one.
@@ -432,10 +326,7 @@ mod tests {
                 .files()
                 .iter()
                 .filter(|f| {
-                    !f.starts_with("tickets/")
-                        && *f != "tracker.toml"
-                        && *f != "delivery.json"
-                        && *f != MEETING_KNOWLEDGE_GRANTS
+                    !f.starts_with("tickets/") && *f != "tracker.toml" && *f != "delivery.json"
                 })
                 .count();
             assert_eq!(n, 5, "{}: {:?}", dir.display(), s.files());

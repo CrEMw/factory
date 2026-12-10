@@ -26,7 +26,7 @@ use tracing::Instrument;
 use crate::{
     AppError, bad,
     callers::Caller,
-    graph_records, property_graph, telemetry,
+    graph_records, meeting_knowledge, migrations, property_graph, telemetry,
     tx::{self, Actor},
 };
 
@@ -96,6 +96,24 @@ pub(crate) struct NewEdgeById {
     state: Option<String>,
     name: Option<String>,
     properties: Option<Value>,
+}
+
+#[derive(sqlx::FromRow)]
+struct LinkEndpoint {
+    public_id: String,
+    id: i64,
+    kind: String,
+    key: String,
+    meeting_parent: Option<i64>,
+}
+
+impl LinkEndpoint {
+    fn reference(&self) -> NodeRef {
+        NodeRef {
+            kind: self.kind.clone(),
+            key: self.key.clone(),
+        }
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -337,11 +355,11 @@ pub async fn create_edge(
     Ok((StatusCode::CREATED, Json(out)))
 }
 
-async fn insert_edge(
+async fn check_edge_shape(
     tx: &mut Transaction<'_, Postgres>,
-    new: NewEdge,
+    new: &NewEdge,
     require_linkable: bool,
-) -> Result<Edge, AppError> {
+) -> Result<(), AppError> {
     let support = if require_linkable {
         GENERIC_EDGE_LINKABLE
     } else {
@@ -360,20 +378,24 @@ async fn insert_edge(
     .await
     .context("select rel shape")?;
     match shape {
-        Some(true) => (),
-        Some(false) => {
-            return Err(err(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                json!({"error":"read_only_shape"}),
-            ));
-        }
-        None => {
-            return Err(err(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                json!({"error": "unknown_shape", "src_kind": new.src.kind, "rel": new.rel, "dst_kind": new.dst.kind}),
-            ));
-        }
+        Some(true) => Ok(()),
+        Some(false) => Err(err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({"error":"read_only_shape"}),
+        )),
+        None => Err(err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({"error": "unknown_shape", "src_kind": new.src.kind, "rel": new.rel, "dst_kind": new.dst.kind}),
+        )),
     }
+}
+
+async fn insert_edge(
+    tx: &mut Transaction<'_, Postgres>,
+    new: NewEdge,
+    require_linkable: bool,
+) -> Result<Edge, AppError> {
+    check_edge_shape(tx, &new, require_linkable).await?;
     let mut ids = [0i64; 2];
     for (slot, n) in ids.iter_mut().zip([&new.src, &new.dst]) {
         *slot = node_id(tx, n).await?.ok_or_else(|| {
@@ -418,6 +440,83 @@ async fn insert_edge(
     Ok(edge(tx, id).await?.context("edge after insert")?)
 }
 
+/// A meeting grant covers additive metadata edges of a single imported occurrence.
+async fn insert_meeting_edge(
+    tx: &mut Transaction<'_, Postgres>,
+    link: &NewEdge,
+    src: &LinkEndpoint,
+    dst: &LinkEndpoint,
+) -> Result<(Edge, bool), AppError> {
+    let occurrence = match (link.rel.as_str(), src.kind.as_str(), dst.kind.as_str()) {
+        ("attended", "person", "meeting") => dst.meeting_parent.filter(|&p| p == dst.id),
+        ("about", "meeting", "project") => src.meeting_parent.filter(|&p| p == src.id),
+        ("has_material", "meeting", "document") => src
+            .meeting_parent
+            .filter(|&p| p == src.id && dst.meeting_parent.is_none_or(|d| d == p)),
+        ("recorded_in", "meeting_action" | "meeting_decision" | "meeting_proposal", "meeting") => {
+            src.meeting_parent
+                .filter(|&p| p == dst.id && Some(p) == dst.meeting_parent)
+        }
+        ("owned_by", "meeting_action", "person") => src.meeting_parent,
+        _ => None,
+    };
+    let Some(occurrence) = occurrence else {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            json!({"error":"graph_write_not_authorized"}),
+        ));
+    };
+    if link.state.as_deref().is_some_and(|s| s != "confirmed")
+        || link.name.is_some()
+        || link.properties.as_ref().is_some_and(|p| p != &json!({}))
+    {
+        return Err(bad(
+            "meeting graph links require confirmed state and no extra metadata",
+        ));
+    }
+    check_edge_shape(tx, link, true).await?;
+    sqlx::query("select graph.lock_meeting_series_write()")
+        .execute(&mut **tx)
+        .await
+        .context("lock meeting graph write")?;
+    let authorized: bool = sqlx::query_scalar(
+        "select graph.meeting_knowledge_authorized(public.instance_account(), $1)",
+    )
+    .bind(occurrence)
+    .fetch_one(&mut **tx)
+    .await
+    .context("check occurrence write grant")?;
+    if !authorized {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            json!({"error":"graph_write_not_authorized"}),
+        ));
+    }
+    sqlx::query("select set_config('factory.meeting_knowledge_write','on',true)")
+        .execute(&mut **tx)
+        .await
+        .context("authorize meeting graph write transaction")?;
+    let created = meeting_knowledge::add_edge(tx, src.id, &link.rel, dst.id).await?;
+    let id: i64 = sqlx::query_scalar(
+        "select id from graph.edge where account = public.instance_account()
+         and src = $1 and rel = $2 and dst = $3 and state = 'confirmed' and valid_to is null",
+    )
+    .bind(src.id)
+    .bind(&link.rel)
+    .bind(dst.id)
+    .fetch_optional(&mut **tx)
+    .await
+    .context("read meeting graph link")?
+    .ok_or_else(|| {
+        err(
+            StatusCode::CONFLICT,
+            json!({"error":"meeting_link_not_confirmed"}),
+        )
+    })?;
+    let edge = edge(tx, id).await?.context("meeting link after insert")?;
+    Ok((edge, created))
+}
+
 pub(crate) async fn create_edge_by_id(
     State(db): State<PgPool>,
     Extension(caller): Extension<Caller>,
@@ -430,32 +529,36 @@ pub(crate) async fn create_edge_by_id(
         return Err(bad("invalid node id"));
     }
     let mut tx = tx::begin(&db, &actor).await?;
-    let nodes: Vec<(String, String, String)> = sqlx::query_as(
+    let meeting_parent = if migrations::uses_baseline() {
+        "coalesce(n.meeting_parent_id,o.node_id)"
+    } else {
+        "null::bigint"
+    };
+    let nodes: Vec<LinkEndpoint> = sqlx::query_as(&format!(
         "select case when graph.scoped() then n.scope_id::text else n.id::text end as public_id, \
-            n.kind,graph.node_label(n.id) from graph.node n join graph.node_kind k using (account,kind) \
+            n.id,n.kind,graph.node_label(n.id) as key,{meeting_parent} as meeting_parent \
+         from graph.node n join graph.node_kind k using (account,kind) \
+         left join graph.meeting_occurrence o on (o.account,o.node_id) = (n.account,n.id) \
          where n.account = public.instance_account() and n.retired_at is null \
          and (case when graph.scoped() then n.scope_id::text else n.id::text end) in ($1,$2) \
          and graph.visible(n.circle_labels) and graph.visible(k.circle_labels) \
          and n.kind not in ('meeting_series','transcript') \
-         and not exists (select 1 from graph.meeting_occurrence o where o.node_id = n.id)",
-    )
+         and ($3 or o.node_id is null)",
+    ))
     .bind(&new.from)
     .bind(&new.to)
+    .bind(migrations::uses_baseline())
     .fetch_all(&mut *tx)
     .await
     .context("resolve graph link endpoints")?;
-    let reference = |id: &str| {
+    let endpoint = |id: &str| {
         nodes
             .iter()
-            .find(|node| node.0 == id)
-            .map(|(_, kind, key)| NodeRef {
-                kind: kind.clone(),
-                key: key.clone(),
-            })
+            .find(|node| node.public_id == id)
             .ok_or(AppError::Client(StatusCode::NOT_FOUND, "no such node"))
     };
-    let src = reference(&new.from)?;
-    let dst = reference(&new.to)?;
+    let src = endpoint(&new.from)?;
+    let dst = endpoint(&new.to)?;
     match (
         new.expected_from_label.as_deref(),
         new.expected_to_label.as_deref(),
@@ -466,8 +569,8 @@ pub(crate) async fn create_edge_by_id(
         _ => return Err(bad("both expected edge endpoint labels are required")),
     }
     let mut link = NewEdge {
-        src,
-        dst,
+        src: src.reference(),
+        dst: dst.reference(),
         rel: new.label,
         state: new.state,
         evidence: None,
@@ -476,7 +579,14 @@ pub(crate) async fn create_edge_by_id(
     };
     check(&mut link)?;
     let graph_representation = matches!(query.representation, Some(EdgeRepresentation::Graph));
-    let edge = insert_edge(&mut tx, link, graph_representation).await?;
+    let (edge, created) = if src.meeting_parent.is_some() || dst.meeting_parent.is_some() {
+        insert_meeting_edge(&mut tx, &link, src, dst).await?
+    } else {
+        (
+            insert_edge(&mut tx, link, graph_representation).await?,
+            true,
+        )
+    };
     let (id, properties): (String, Value) = sqlx::query_as(&format!(
         "select case when graph.scoped() then e.scope_id::text else e.id::text end, \
             case when $2 then {EDGE_PROPERTIES} \
@@ -497,7 +607,14 @@ pub(crate) async fn create_edge_by_id(
         result["from_label"] = json!(edge.src_kind);
         result["to_label"] = json!(edge.dst_kind);
     }
-    Ok((StatusCode::CREATED, Json(result)))
+    Ok((
+        if created {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        },
+        Json(result),
+    ))
 }
 
 pub async fn confirm_edge(

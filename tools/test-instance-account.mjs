@@ -12,6 +12,7 @@ const migrations = await migrationFiles();
 const hasMeetings = migrations.some((file) => file.endsWith('_meetings.sql'));
 const hasMeetingMentions = migrations.some((file) => file.endsWith('_meeting_import.sql'));
 const hasMeetingKnowledge = migrations.some((file) => file.endsWith('_meeting_knowledge.sql'));
+const hasOccurrenceGrants = migrations.some((file) => file.endsWith('_occurrence_write_grants.sql'));
 const hasOntology = migrations.some((file) => file.endsWith('_graph_ontology.sql'));
 const hasGraphEvents = migrations.some((file) => file.endsWith('_graph_events.sql'));
 const hasOntologyValidation = migrations.some((file) => file.endsWith('_ontology_validation.sql'));
@@ -62,7 +63,7 @@ await test('every account column defaults to public.instance_account()', async (
   const tables = await accountTables(sql);
   const expected = (hasMeetings ? 24 : 19) + Number(hasOntology) + Number(hasGraphEvents)
     + Number(hasOntologyValidation) + Number(hasMeetingMentions) + Number(hasMeetingKnowledge) + Number(hasReadiness)
-    + Number(hasCapacity) + Number(hasFlow);
+    + Number(hasCapacity) + Number(hasFlow) + Number(hasOccurrenceGrants);
   assert.equal(tables.length, expected, tables.map((x) => x.t).join(' '));
   for (const { t: name, d } of tables) assert.match(d ?? '', /^(public\.)?instance_account\(\)$/, name);
   assert.deepEqual(
@@ -175,7 +176,18 @@ await test('a fresh base with account demo writes demo rows in every table and p
       await sql(`INSERT INTO graph.meeting_ticket_mention(series, occurrence, capture_id, segment_index, legacy_id, relation)
         VALUES ('synthetic', 'first', 'cap', 0, 'DEMO-17', 'discussed_in')`);
     }
-    if (hasMeetingKnowledge) {
+    if (hasOccurrenceGrants) {
+      await as('hub-meetings', 'service:hub-meetings');
+      await sql(`UPDATE graph.meeting_series SET readers=ARRAY['u1'], series_revision=1,
+        binding='{"organizer_id":"organizer","online_meeting_id":"meeting","calendar_series_id":"series"}'
+        WHERE account='demo' AND series='synthetic'`);
+      await sql(`INSERT INTO graph.ontology_admin(principal) VALUES ('user:u1')`);
+      await as('user:u1', 'human');
+      const { result } = await one(`SELECT graph.set_meeting_knowledge_grant(m.id,p.id,true) AS result
+        FROM graph.node m,graph.node p WHERE (m.account,m.kind,m.key)=('demo','meeting','import/synthetic/first')
+          AND (p.account,p.kind,p.key)=('demo','person','alice')`);
+      assert.deepEqual(result, { enabled: true, changed: true });
+    } else if (hasMeetingKnowledge) {
       await as('meeting-knowledge-grants', 'seed');
       await sql(`SELECT graph.replace_meeting_knowledge_grants('[{"series":"synthetic","occurrence":"first","person":"alice"}]')`);
     }

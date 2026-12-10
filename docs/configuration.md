@@ -335,8 +335,9 @@ local cue index. Private captures have independent timelines.
 
 #### Additive meeting knowledge
 
-A signed-in meeting reader can use MCP `mutate` with `addMeetingKnowledge(series:, occurrence:, input:)`
-when registered as a series importer or explicitly granted access for the occurrence by the installation.
+A signed-in meeting reader with an active occurrence grant can use the regular graph operations for
+`attended`, `about`, `has_material`, `recorded_in` and `owned_by` on visible meeting records. The existing
+`addMeetingKnowledge(series:, occurrence:, input:)` operation supports atomic additions based on the transcript.
 Supply the current `series_revision` and any of `attendees` (person IDs), `projects` (project IDs), `document_ids`,
 `materials` (`title` and `url`), `ticket_links`, or `items`. Use Crockford IDs for graph references.
 A ticket link takes a `legacy_id`, a meeting `relation`, and `evidence` with the original part `capture_id` and
@@ -349,10 +350,15 @@ Meeting items and URL references inherit the current series reader access. Repla
 records and evidence. Reusing an item key with different content fails the batch. The operation reads the shared
 transcript to validate evidence and leaves the imported snapshot, private captures and installation-owned series registration intact.
 
-Installations can declare the complete list of additive writers in `meeting-knowledge-grants.json` in
-`HUB_SEED_DIR`. Entries have `series`, `occurrence` and `person` (the registered Hub person handle).
-The grant requires an active login binding and current series reader access. It permits additions to that
-occurrence and has no effect on snapshot import permissions.
+In project mode, a global graph administrator who already reads the meeting can call
+`setMeetingWriteGrant(meeting:, person:, enabled:)` through MCP `mutate`. Use the meeting and person Crockford
+graph IDs and a write claim. Set `enabled` to `true` to grant and `false` to revoke. The recipient needs an active
+human login binding and current series reader access. Replacing the login binding requires a new grant.
+Revoking a grant removes additive write access immediately.
+Hub records the actor and claim for changes and returns `changed: false` on replay. The meeting series registration
+continues to manage reader and snapshot import permissions. Private captures remain under their owner's ACL.
+
+An upgrade clears earlier seed-issued authorizations. Reissue approved occurrence grants through Hub after rollout.
 
 #### Private transcripts
 

@@ -214,7 +214,7 @@ export function createGraphqlSchema(ontology: Ontology): GraphQLSchema {
       resolve: ({ nodeId, readNode }, _, context) => readNode ? readNode() : readGraphNode(context.request, nodeId) }
   } });
   const queries = scoped ? {} : compatibilityQueries();
-  const legacyMutations = scoped ? {} : compatibilityMutations();
+  const legacyMutations = scoped ? {} : compatibilityMutations(editScopes.some(({ circle }) => circle === null));
   const usedNames = new Set([
     'Node', 'Edge', 'GenericNode', 'GenericEdge', 'NodePage', 'EdgePage', 'Query', 'Mutation', 'Subscription',
     'Ontology', 'OntologyEditScope', 'NodeKind', 'EdgeType', 'PropertyDefinition', 'GraphChange', 'JSON', 'DateTime',

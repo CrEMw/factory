@@ -6,6 +6,23 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-10
+
+### Added
+
+- Manage audited, occurrence-specific meeting write grants through MCP. Generic graph writes support selected
+  meeting metadata relations under the same reader and writer policies.
+- Expose canonical ticket WSJF and project-scoped readiness through the generated graph. Governed work requires an
+  explicit intent, completion criteria, reviewed dependencies and evidence before closing.
+- Schedule project resource capacity and outages in the existing Critical Chain planner. Derive stage history, WIP and
+  delivery lead time from ticket events and confirmed blockers.
+- Record structured handoffs and mirror authorized Jira sprint membership with source history.
+
+### Changed
+
+- Replace seed-issued occurrence grants with explicit Hub authorizations tied to the recipient's active login.
+- Publish lowercase Crockford graph IDs and expose typed graph writes and subscription values from the ontology.
+
 ## [0.13.1] - 2026-12-09
 
 ### Added

@@ -460,6 +460,23 @@ test('addMeetingKnowledge uses the additive route with decoded endpoints and sou
   }]]);
 });
 
+test('only global graph administrators get the occurrence grant mutation', async () => {
+  const requests: unknown[][] = [];
+  const context: GraphqlContext = { ...fixture(), async request(method, path, body) {
+    requests.push([method, path, body]);
+    return { enabled: false, changed: true };
+  } };
+  const source = 'mutation { setMeetingWriteGrant(meeting: "e", person: "4", enabled: false) }';
+  const scopes = [{ circle: null, namespace: null, revision: 1 }];
+  for (const settings of [ontology, { ...ontology, scoped: true, edit_scopes: scopes }]) {
+    const result = await graphql({ schema: createGraphqlSchema(settings), contextValue: context, source });
+    assert.match(result.errors?.[0]?.message ?? '', /Cannot query field "setMeetingWriteGrant"/);
+  }
+  const result = await graphql({ schema: createGraphqlSchema({ ...ontology, edit_scopes: scopes }), contextValue: context, source });
+  assert.equal(result.errors, undefined);
+  assert.deepEqual(requests, [['POST', '/api/property-graph/meeting-write-grants', { meeting: '14', person: '4', enabled: false }]]);
+});
+
 test('setPrivateTranscriptEmbedding patches only the identified private capture', async () => {
   const requests: unknown[][] = [];
   const input = { source_sha256: 'a'.repeat(64), embedding: [0.25, 0.75] };

@@ -104,6 +104,11 @@ async fn meeting_knowledge_retries_preserve_source_and_access() {
     .execute(&mut *setup)
     .await
     .unwrap();
+    sqlx::query("insert into graph.ontology_admin(principal) values ($1)")
+        .bind(format!("user:{IMPORTER}"))
+        .execute(&mut *setup)
+        .await
+        .unwrap();
     setup.commit().await.unwrap();
     let login_actor = tx::Actor {
         id: format!("user:{IMPORTER}"),
@@ -162,15 +167,46 @@ async fn meeting_knowledge_retries_preserve_source_and_access() {
     let shared = request(&app, "PUT", OCCURRENCE, None, snapshot.clone()).await;
     assert_eq!(shared.0, StatusCode::OK, "{}", shared.1);
     let meeting = shared.1["node_id"].as_str().unwrap();
-    let mut install = tx::begin(&db, &tx::Actor::seed("meeting-knowledge-grants"))
+    let grant_path = crate::meeting_grants::PATH;
+    let grant = |enabled| json!({"meeting":meeting,"person":person,"enabled":enabled});
+    assert_eq!(
+        request(&app, "POST", grant_path, Some(READER), grant(true))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        request(&app, "POST", grant_path, None, grant(true)).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        request(
+            &app,
+            "POST",
+            grant_path,
+            Some(IMPORTER),
+            json!({"meeting":meeting,"person":co_owner,"enabled":true})
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        request(&app, "POST", grant_path, Some(IMPORTER), grant(true)).await,
+        (StatusCode::OK, json!({"enabled":true,"changed":true}))
+    );
+    assert_eq!(
+        request(&app, "POST", grant_path, Some(IMPORTER), grant(true)).await,
+        (StatusCode::OK, json!({"enabled":true,"changed":false}))
+    );
+    let mut legacy_boot = tx::begin(&db, &tx::Actor::seed("meeting-knowledge-grants"))
         .await
         .unwrap();
-    sqlx::query("select graph.replace_meeting_knowledge_grants($1)")
-        .bind(json!([{"series":SERIES,"occurrence":"occurrence","person":"knowledge-fixture-person"}]))
-        .execute(&mut *install)
+    sqlx::query("select graph.replace_meeting_knowledge_grants('[]')")
+        .execute(&mut *legacy_boot)
         .await
         .unwrap();
-    install.commit().await.unwrap();
+    legacy_boot.commit().await.unwrap();
     assert_eq!(
         request(&app, "PUT", OCCURRENCE, Some(IMPORTER), snapshot.clone())
             .await
@@ -323,7 +359,7 @@ async fn meeting_knowledge_retries_preserve_source_and_access() {
         material_link.clone(),
     )
     .await;
-    assert_eq!(legacy.0, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(legacy.0, StatusCode::FORBIDDEN);
     let canonical = request(
         &app,
         "POST",
@@ -381,6 +417,7 @@ async fn meeting_knowledge_retries_preserve_source_and_access() {
     let scheduled = request(&app, "PUT", OCCURRENCE, None, snapshot.clone()).await;
     assert_eq!(scheduled.0, StatusCode::OK, "{}", scheduled.1);
     assert_eq!(read(edge_path, READER).await, after);
+    let source_before_graph_links = stored_snapshot(&owner).await;
 
     let generic_actor = tx::Actor {
         id: format!("user:{IMPORTER}"),
@@ -413,6 +450,110 @@ async fn meeting_knowledge_retries_preserve_source_and_access() {
     );
     generic.rollback().await.unwrap();
 
+    let graph_links = "/api/property-graph/edges?representation=graph";
+    let attendance = json!({"from":co_owner,"to":meeting,"label":"attended"});
+    for (actor, expected) in [
+        (READER, StatusCode::FORBIDDEN),
+        (OUTSIDER, StatusCode::NOT_FOUND),
+    ] {
+        assert_eq!(
+            request(&app, "POST", graph_links, Some(actor), attendance.clone())
+                .await
+                .0,
+            expected
+        );
+    }
+    let added = request(
+        &app,
+        "POST",
+        graph_links,
+        Some(IMPORTER),
+        attendance.clone(),
+    )
+    .await;
+    assert_eq!(added.0, StatusCode::CREATED, "{}", added.1);
+    assert_eq!(added.1["from_label"], "person");
+    assert_eq!(added.1["to_label"], "meeting");
+    let replay = request(
+        &app,
+        "POST",
+        graph_links,
+        Some(IMPORTER),
+        attendance.clone(),
+    )
+    .await;
+    assert_eq!(replay, (StatusCode::OK, added.1));
+    let visible_links = read(
+        format!("/api/property-graph?kind=edge&node={meeting}"),
+        READER,
+    )
+    .await;
+    assert_eq!(
+        visible_links["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|edge| edge["label"] == "attended" && edge["from"] == co_owner)
+            .count(),
+        1
+    );
+    assert_eq!(
+        read(
+            format!("/api/property-graph?kind=edge&node={meeting}"),
+            OUTSIDER
+        )
+        .await["total"],
+        0
+    );
+
+    let owner_link = json!({"from":item_ids[0],"to":co_owner,"label":"owned_by"});
+    assert_eq!(
+        request(
+            &app,
+            "POST",
+            graph_links,
+            Some(IMPORTER),
+            owner_link.clone()
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        request(&app, "POST", graph_links, Some(READER), owner_link)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+
+    let other_path = format!("/api/meetings/{SERIES}/other-occurrence");
+    let other = request(
+        &app,
+        "PUT",
+        &other_path,
+        None,
+        json!({
+            "series_revision":2, "title":"Another occurrence", "starts_at":"2026-01-06T13:00:00Z",
+            "captures":[], "ticket_links":[]
+        }),
+    )
+    .await;
+    assert_eq!(other.0, StatusCode::OK, "{}", other.1);
+    let other_id = other.1["node_id"].as_str().unwrap();
+    for invalid_link in [
+        json!({"from":co_owner,"to":other_id,"label":"attended"}),
+        json!({"from":item_ids[0],"to":other_id,"label":"recorded_in"}),
+        json!({"from":existing_evidence["from"],"to":meeting,"label":"discussed_in","properties":private_cue}),
+    ] {
+        assert_eq!(
+            request(&app, "POST", graph_links, Some(IMPORTER), invalid_link)
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(stored_snapshot(&owner).await, source_before_graph_links);
+
     snapshot["captures"][0]["segments"][1]["speaker"] = json!("A corrected speaker");
     let edited = request(&app, "PUT", OCCURRENCE, None, snapshot).await;
     assert_eq!(edited.0, StatusCode::OK, "{}", edited.1);
@@ -421,6 +562,68 @@ async fn meeting_knowledge_retries_preserve_source_and_access() {
         historical["items"][0]["properties"]["source_evidence_current"],
         false
     );
+
+    let mut rebound = tx::begin(&owner, &login_actor).await.unwrap();
+    tx::set_fresh(&mut rebound).await.unwrap();
+    sqlx::query("update graph.person_login set retired_at=now(), retired_by='-' where account=public.instance_account()
+                 and handle='knowledge-fixture-person' and user_id=$1 and retired_at is null")
+        .bind(IMPORTER).execute(&mut *rebound).await.unwrap();
+    sqlx::query(
+        "insert into graph.person_login (user_id,handle) values ($1,'knowledge-fixture-person')",
+    )
+    .bind(IMPORTER)
+    .execute(&mut *rebound)
+    .await
+    .unwrap();
+    rebound.commit().await.unwrap();
+    assert_eq!(
+        request(
+            &app,
+            "POST",
+            graph_links,
+            Some(IMPORTER),
+            attendance.clone()
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        request(&app, "POST", grant_path, Some(IMPORTER), grant(true)).await,
+        (StatusCode::OK, json!({"enabled":true,"changed":true}))
+    );
+
+    assert_eq!(
+        request(&app, "POST", grant_path, Some(IMPORTER), grant(false)).await,
+        (StatusCode::OK, json!({"enabled":false,"changed":true}))
+    );
+    assert_eq!(
+        request(&app, "POST", grant_path, Some(IMPORTER), grant(false)).await,
+        (StatusCode::OK, json!({"enabled":false,"changed":false}))
+    );
+    assert_eq!(
+        request(&app, "POST", graph_links, Some(IMPORTER), attendance)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        add(
+            Some(IMPORTER),
+            json!({"series_revision":2,"attendees":[person]})
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    let changes: Vec<bool> = sqlx::query_scalar(
+        "select enabled from graph.meeting_write_grant_audit where meeting_id=$1 order by id",
+    )
+    .bind(parent)
+    .fetch_all(&owner)
+    .await
+    .unwrap();
+    assert_eq!(changes, [true, true, false]);
 
     let cleared = request(
         &app,
