@@ -81,9 +81,10 @@ async fn projects_and_repository_membership_are_graph_writes() {
         "insert into auth.\"user\" (id, name, email, \"emailVerified\", \"updatedAt\") values
            ('alice', 'Alice', 'alice@example.com', true, now()),
            ('bob', 'Bob', 'bob@example.com', true, now());
-         insert into graph.circle (id, home) values ('home', true);
+         insert into graph.circle (id, home) values ('home', true), ('beta', false);
+         insert into graph.circle_parent (child, parent) values ('beta', 'home');
          insert into graph.circle_member (circle, principal, can_write) values
-           ('home', 'user:alice', true), ('home', 'user:bob', false);
+           ('home', 'user:alice', true), ('home', 'user:bob', false), ('beta', 'user:bob', true);
          select set_config('hub.actor', 'fixture', false), set_config('hub.actor_kind', 'seed', false);
          insert into graph.node (kind, key, circle_labels, writer_circle) values
            ('repository', 'https://github.com/acme/widgets', array['home'], 'home');",
@@ -206,6 +207,52 @@ async fn projects_and_repository_membership_are_graph_writes() {
     )
     .await;
     assert_eq!(denied.0, StatusCode::FORBIDDEN, "{denied:?}");
+
+    // Squatting: circle labels outside the caller's writable circles are refused by the same check as any write.
+    let project_in = |key: &str, circle: &str| json!({"label": "project", "name": key, "key": key, "circle_labels": [circle], "writer_circle": circle});
+    let squat = request(
+        &hub,
+        "alice",
+        "POST",
+        NODES,
+        project_in("beta-squat", "beta"),
+    )
+    .await;
+    assert_eq!(squat.0, StatusCode::FORBIDDEN, "{squat:?}");
+    let squatted: bool = sqlx::query_scalar(
+        "select exists (select from graph.node where kind = 'project' and key = 'beta-squat')",
+    )
+    .fetch_one(&owner)
+    .await
+    .unwrap();
+    assert!(!squatted);
+    // A slug taken in a circle the caller cannot see answers exactly like an unauthorized write.
+    let hidden = request(
+        &hub,
+        "bob",
+        "POST",
+        NODES,
+        project_in("hidden-slug", "beta"),
+    )
+    .await;
+    assert_eq!(hidden.0, StatusCode::CREATED, "{hidden:?}");
+    let probe = request(
+        &hub,
+        "alice",
+        "POST",
+        NODES,
+        project_in("hidden-slug", "home"),
+    )
+    .await;
+    assert_eq!(
+        probe, squat,
+        "a hidden project slug must not be an existence oracle"
+    );
+    // A visible conflict still reports the conflict.
+    let mut renamed = widgets.clone();
+    renamed["name"] = json!("Other widgets");
+    let visible = request(&hub, "alice", "POST", NODES, renamed).await;
+    assert_eq!(visible.0, StatusCode::CONFLICT, "{visible:?}");
 
     let node = format!("{NODES}/{project_id}");
     let (status, updated) = request(

@@ -346,10 +346,29 @@ async fn write_node(
             and graph.scope_labels(circle_labels) <@ graph.scope_labels($5) and graph.scope_writer(writer_circle) = graph.scope_writer($6))) \
          and graph.writable(circle_labels,writer_circle) and meeting_parent_id is not distinct from $7"
     ))
-    .bind(input.label).bind(key).bind(input.name).bind(properties).bind(labels).bind(writer).bind(parent)
-    .fetch_optional(&mut **tx).await.context("replay graph record creation")?
-    .ok_or(AppError::Client(StatusCode::CONFLICT, "graph key already exists with different content or scope"))?;
-    Ok((false, node))
+    .bind(&input.label).bind(&key).bind(input.name).bind(properties).bind(labels).bind(writer).bind(parent)
+    .fetch_optional(&mut **tx).await.context("replay graph record creation")?;
+    if let Some(node) = node {
+        return Ok((false, node));
+    }
+    // Project slugs are installation-wide: a slug taken in a circle the caller cannot see answers like an
+    // unauthorized write, so the response reveals no hidden project.
+    if input.label == PROJECT
+        && !sqlx::query_scalar::<_, bool>(
+            "select exists (select from graph.node where account = public.instance_account() \
+             and kind = 'project' and key = $1 and graph.fact_visible(circle_labels))",
+        )
+        .bind(&key)
+        .fetch_one(&mut **tx)
+        .await
+        .context("check visible project slug")?
+    {
+        return Err(WRITABLE_NODE_LABEL);
+    }
+    Err(AppError::Client(
+        StatusCode::CONFLICT,
+        "graph key already exists with different content or scope",
+    ))
 }
 
 async fn prepare_parent(

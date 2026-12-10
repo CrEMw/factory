@@ -116,8 +116,10 @@ Both publish a ticket invalidation after commit.
 A project is a graph node with label `project`. A writer with a circle write grant creates it with `createNode` or
 `writeGraph` and changes its name and declared properties with `updateNode`. The `key` is the project slug
 (lowercase letters, digits and hyphens, up to 40 characters). It is required on creation and cannot change: tickets,
-the document registry, plans and flows refer to the project by it. Project slugs are unique in the installation, so
-creating a slug that already exists in another circle returns a conflict.
+the document registry, plans and flows refer to the project by it. Project slugs are unique in the installation. Circle
+labels and a writer circle outside the caller's write grants are refused like any other write. Creating a slug taken
+by a project the caller can see returns a conflict; a slug taken in a circle the caller cannot see answers exactly
+like an unauthorized write.
 
 ```graphql
 mutation CreateProject {
