@@ -70,6 +70,16 @@ async fn another_circle_does_not_change_the_visible_graph() {
         .execute(&owner)
         .await
         .unwrap();
+    sqlx::raw_sql(include_str!("../tests/node_anchored_circles.sql"))
+        .execute(&owner)
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../tests/policy_virtual_team_registration.sql"
+    ))
+    .execute(&owner)
+    .await
+    .unwrap();
     sqlx::query("select public.seed_instance('demo', 'Etc/UTC', 20, null, '{}')")
         .execute(&owner)
         .await
@@ -498,6 +508,24 @@ async fn another_circle_does_not_change_the_visible_graph() {
     let handle = tx::set_actor(&mut actor_tx, &bob).await.unwrap();
     assert_eq!(handle.as_deref(), Some("bob"));
     actor_tx.rollback().await.unwrap();
+
+    let team = json!({
+        "label": "virtual_team", "name": "Example virtual team", "key": "example-team",
+        "circle_labels": ["beta"], "writer_circle": "beta"
+    });
+    let denied = request(&hub, "bob", "POST", NODES, team.clone()).await;
+    assert_eq!(denied.0, StatusCode::FORBIDDEN, "{denied:?}");
+    sqlx::query("insert into graph.circle_policy_admin (user_id) values ('bob')")
+        .execute(&owner)
+        .await
+        .unwrap();
+    let registered = request(&hub, "bob", "POST", NODES, team.clone()).await;
+    assert_eq!(registered.0, StatusCode::CREATED, "{registered:?}");
+    assert_eq!(registered.1["label"], "virtual_team");
+    assert_eq!(
+        request(&hub, "bob", "POST", NODES, team).await,
+        (StatusCode::OK, registered.1)
+    );
 
     drop(hub);
     db.close().await;

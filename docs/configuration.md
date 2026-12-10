@@ -260,10 +260,28 @@ The command applies the changes atomically and rejects a different write against
 Membership grants access to ancestor circles. Reading a fact requires access to every label and any source-specific
 permission. Writing also requires a direct write grant in the fact's writer circle.
 
+A personal scope is anchored to the existing `person` node. A team scope is anchored to a `virtual_team` node.
+Use `node-` followed by the canonical scoped Crockford ID of that node in the existing circle `id` and scope
+references. The policy validates the anchor against the active graph node in the current installation. The personal
+scope is available to the verified login bound to its person. MCP also requires an explicit `agentRead` grant for
+that login. Personal scopes are leaves. Team access uses explicit memberships, with no automatic grant on account
+creation. Original source and ownership checks still apply to every protected fact.
+
+The circle policy operator can register a `virtual_team` node with `createNode`. Supply a stable `key`, a `name`,
+and the same existing circle for its sole `circleLabels` entry and its `writerCircle`. Use the returned node ID for
+the node-anchored team scope. A read-only team roster can reference an existing `person` node by supplying `person-`
+followed by its canonical scoped ID in the existing membership `userId` field. The Person must already exist, and
+the grant becomes usable through that Person's active verified login. Use the same identifier to revoke the grant.
+
 For an existing installation, rehearse the migration and classification on an isolated database copy. Use a reviewed
 mapping with `classifyNodes` and `classifyEdges` to assign labels and writer circles to existing facts. The command
 classifies nodes before their edges and preserves their database IDs. PostgreSQL keeps unclassified facts out of reads,
 writes, counts, relation traversal, and subscription events.
+
+To move access from a temporary single-person circle without rewriting its historical records, add the node-anchored
+personal scope as a child of that circle. In the same policy request, give the verified owner the required MCP grant
+on the personal scope and revoke the old direct grant. Confirm both the approved records and the existing cursor are
+still available to that owner. Check that the migration adds no other members or descendants through the old circle.
 
 The scoped API supports the same MCP tools and exposes available circles through `ontology { circles }`. Specify
 `circleLabels` and `writerCircle` when creating a custom node. Links derive their labels from the endpoints and shape.
