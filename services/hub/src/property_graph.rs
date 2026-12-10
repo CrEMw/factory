@@ -151,7 +151,8 @@ fn edges() -> String {
     from graph.edge e join visible src on src.id = e.src join visible dst on dst.id = e.dst
     join graph.rel_shape shape on (shape.account,shape.rel,shape.src_kind,shape.dst_kind) =
         (e.account,e.rel,e.src_kind,e.dst_kind)
-    where e.valid_to is null and graph.visible(e.circle_labels) and graph.visible(shape.circle_labels)
+    where (e.valid_to is null or e.rel = 'in_sprint' and e.src_kind = 'ticket' and e.dst_kind = 'jira_sprint')
+      and graph.visible(e.circle_labels) and graph.visible(shape.circle_labels)
       and ($2::text is null or e.rel = $2)",
         properties = graph::EDGE_PROPERTIES,
     )
@@ -221,7 +222,7 @@ pub(crate) async fn get(
             query.push_str(meeting_graph::EDGES);
             query.push_str(transcript_graph::EDGES);
             if filter.label.as_deref().is_none_or(sprints::edge_label)
-                && sqlx::query_scalar("select to_regclass('sync.jira_board_sprint') is not null")
+                && sqlx::query_scalar("select not graph.scoped() and to_regclass('sync.jira_board_sprint') is not null")
                     .fetch_one(&mut *tx)
                     .await
                     .context("check Jira sprint graph availability")?

@@ -20,10 +20,15 @@ env:
   GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
 jobs:
   dagger:
-    if: github.repository == 'CrEMw/factory'
+    needs: jira-sprint-sync
+    if: always() && github.repository == 'CrEMw/factory'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
+      - name: Require the Aspire synchronization checks
+        env:
+          ASPIRE_RESULT: ${{ needs.jira-sprint-sync.result }}
+        run: test "$ASPIRE_RESULT" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -41,6 +46,48 @@ jobs:
         env:
           DAGGER_NO_NAG: "1"
         run: dagger call check --source=.
+
+  jira-sprint-sync:
+    if: github.repository == 'CrEMw/factory'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned .NET SDK and Aspire CLI
+        env:
+          DOTNET_VERSION: 10.0.405
+          # Linux x64 digest from Microsoft's .NET 10 release metadata.
+          DOTNET_SHA512: 04194d97c08e371b9a91fa0617ad23dc6b228d3f7c776201c01af1433d569f95f3f30c88c6617c3bbc70f54eb8b4c4333a8b02bdb3ec80fb684dce54e2a37da5
+        run: |
+          sdk_dir="$RUNNER_TEMP/dotnet"
+          archive="$RUNNER_TEMP/dotnet-sdk.tar.gz"
+          mkdir -p "$sdk_dir"
+          curl -fsSLo "$archive" "https://builds.dotnet.microsoft.com/dotnet/Sdk/${DOTNET_VERSION}/dotnet-sdk-${DOTNET_VERSION}-linux-x64.tar.gz"
+          echo "$DOTNET_SHA512  $archive" | sha512sum -c -
+          tar -xzf "$archive" -C "$sdk_dir"
+          DOTNET_ROOT="$sdk_dir" "$sdk_dir/dotnet" tool install Aspire.Cli --tool-path "$RUNNER_TEMP/aspire" --version 17.0.0
+          echo "$sdk_dir" >>"$GITHUB_PATH"
+          echo "$RUNNER_TEMP/aspire" >>"$GITHUB_PATH"
+          echo "DOTNET_ROOT=$sdk_dir" >>"$GITHUB_ENV"
+      - name: Fetch Rust dependencies
+        working-directory: services
+        run: cargo fetch --locked
+      - name: Check Jira sprint synchronization with synthetic credentials and source
+        run: |
+          set -euo pipefail
+          apphost="$PWD/apphost/jira-sprint-sync-tests/apphost.cs"
+          start_log="$(mktemp)"
+          aspire start --isolated --non-interactive --apphost "$apphost" --format Json >"$start_log"
+          apphost_pid="$(sed -n '/^{/,$p' "$start_log" | jq -er .appHostPid)"
+          trap 'aspire stop --non-interactive --apphost "$apphost" --pid "$apphost_pid"' EXIT
+          for resource in sprint-graph jira-http jira-oauth; do
+            aspire wait "$resource" --status down --timeout 1200 --non-interactive --apphost "$apphost"
+            aspire logs "$resource" --non-interactive --apphost "$apphost"
+            aspire describe "$resource" --format Json --non-interactive --apphost "$apphost" |
+              jq -e '[.resources[] | select(.state == "Finished" and .exitCode == 0)] | length == 1'
+          done
 
   leak:
     if: github.repository == 'CrEMw/factory'

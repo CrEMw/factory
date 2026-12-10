@@ -2,44 +2,55 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    future::Future,
+    path::Path,
     time::Duration,
 };
 
 use anyhow::{Context, ensure};
 use chrono::{DateTime, Utc};
-use reqwest::Method;
+use reqwest::{
+    Method, Response, StatusCode,
+    header::{ACCEPT, AUTHORIZATION, HeaderValue, RETRY_AFTER},
+    redirect::Policy,
+};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sqlx::PgPool;
 
-use super::{Config, Tracker, valid_issue_key};
+use super::{Config, MAX_BACKOFF_SECS, RateLimited, Tracker, valid_issue_key};
+use crate::tracker_oauth::OAuth;
 use crate::tx::{self, Actor};
+
+#[cfg(test)]
+mod http_tests;
 
 const PAGE_LIMIT: usize = 1_000;
 pub(super) const RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Deserialize, Serialize)]
-struct Board {
-    id: i64,
-    name: String,
+pub(crate) struct Board {
+    pub(crate) id: i64,
+    pub(crate) name: String,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all(deserialize = "camelCase"))]
-struct Sprint {
-    id: i64,
-    name: String,
-    state: SprintState,
-    goal: Option<String>,
-    origin_board_id: Option<i64>,
-    start_date: Option<DateTime<Utc>>,
-    end_date: Option<DateTime<Utc>>,
-    activated_date: Option<DateTime<Utc>>,
-    complete_date: Option<DateTime<Utc>>,
+pub(crate) struct Sprint {
+    pub(crate) id: i64,
+    pub(crate) name: String,
+    pub(crate) state: SprintState,
+    pub(crate) goal: Option<String>,
+    pub(crate) origin_board_id: Option<i64>,
+    pub(crate) start_date: Option<DateTime<Utc>>,
+    pub(crate) end_date: Option<DateTime<Utc>>,
+    pub(crate) activated_date: Option<DateTime<Utc>>,
+    pub(crate) complete_date: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Copy, Clone, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
-enum SprintState {
+pub(crate) enum SprintState {
     Future,
     Active,
     Closed,
@@ -68,25 +79,285 @@ struct Issue {
 }
 
 #[derive(Debug, PartialEq, Serialize)]
-struct Member {
-    sprint_id: i64,
-    issue_id: String,
-    issue_key: String,
-    project: String,
+pub(crate) struct Member {
+    pub(crate) sprint_id: i64,
+    pub(crate) issue_id: String,
+    pub(crate) issue_key: String,
+    pub(crate) project: String,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
-struct Visibility {
-    board_id: i64,
-    sprint_id: i64,
+pub(crate) struct Visibility {
+    pub(crate) board_id: i64,
+    pub(crate) sprint_id: i64,
 }
 
-#[derive(Default)]
-struct Snapshot {
-    boards: Vec<Board>,
-    sprints: BTreeMap<i64, Sprint>,
-    visibility: Vec<Visibility>,
-    members: Vec<Member>,
+#[derive(Debug, Default)]
+pub(crate) struct Snapshot {
+    pub(crate) boards: Vec<Board>,
+    pub(crate) sprints: BTreeMap<i64, Sprint>,
+    pub(crate) visibility: Vec<Visibility>,
+    pub(crate) members: Vec<Member>,
+}
+
+enum Authorization {
+    Service(OAuth),
+    Delegated(HeaderValue),
+}
+
+pub(crate) struct ReadOnlyJira {
+    api_base: String,
+    http: reqwest::Client,
+    authorization: Authorization,
+}
+
+impl ReadOnlyJira {
+    pub(crate) fn new(site: &str, credentials_file: &Path) -> anyhow::Result<Self> {
+        Self::build(
+            Self::api_base(site)?,
+            Authorization::Service(OAuth::load(credentials_file)?),
+        )
+    }
+
+    #[cfg(test)]
+    fn delegated(site: &str, access_token_file: &Path) -> anyhow::Result<Self> {
+        Self::delegated_at(Self::api_base(site)?, access_token_file)
+    }
+
+    pub(crate) fn for_reader(&self, access_token_file: &Path) -> anyhow::Result<Self> {
+        Self::delegated_at(self.api_base.clone(), access_token_file)
+    }
+
+    fn delegated_at(api_base: String, access_token_file: &Path) -> anyhow::Result<Self> {
+        let token =
+            std::fs::read_to_string(access_token_file).context("read delegated Jira token file")?;
+        let token = token.trim();
+        ensure!(
+            !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic()),
+            "invalid delegated Jira token"
+        );
+        let mut header = HeaderValue::try_from(format!("Bearer {token}"))
+            .context("invalid delegated Jira authorization header")?;
+        header.set_sensitive(true);
+        Self::build(api_base, Authorization::Delegated(header))
+    }
+
+    fn api_base(site: &str) -> anyhow::Result<String> {
+        ensure!(
+            (1..=64).contains(&site.len())
+                && site
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() || byte == b'-'),
+            "invalid Jira Cloud site ID"
+        );
+        Ok(format!("https://api.atlassian.com/ex/jira/{site}"))
+    }
+
+    fn build(api_base: String, authorization: Authorization) -> anyhow::Result<Self> {
+        Ok(Self {
+            api_base,
+            http: reqwest::Client::builder()
+                .redirect(Policy::none())
+                .timeout(Duration::from_secs(20))
+                .build()
+                .context("Jira sprint HTTP client")?,
+            authorization,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_endpoints(
+        credentials_file: &Path,
+        api_base: String,
+        token_endpoint: String,
+    ) -> anyhow::Result<Self> {
+        Self::build(
+            api_base,
+            Authorization::Service(OAuth::with_endpoint(credentials_file, token_endpoint)?),
+        )
+    }
+
+    #[tracing::instrument(name = "jira.sprints.verify_reader", skip_all)]
+    pub(crate) async fn verify_reader(&self, expected_jira_account_id: &str) -> anyhow::Result<()> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Reader {
+            account_id: String,
+            active: Option<bool>,
+        }
+
+        ensure!(
+            matches!(&self.authorization, Authorization::Delegated(_))
+                && !expected_jira_account_id.is_empty(),
+            "Jira reader verification requires a delegated identity"
+        );
+        let reader: Reader = get(self, "/rest/api/3/myself").await?;
+        ensure!(
+            reader.account_id == expected_jira_account_id && reader.active == Some(true),
+            "delegated Jira account does not match the configured active reader"
+        );
+        Ok(())
+    }
+
+    #[tracing::instrument(name = "jira.sprints.verify_historical_issues", skip_all)]
+    pub(crate) async fn visible_historical_issues(
+        &self,
+        ids: &[String],
+    ) -> anyhow::Result<BTreeSet<String>> {
+        ensure!(
+            matches!(&self.authorization, Authorization::Delegated(_)),
+            "historical Jira issue checks require a delegated identity"
+        );
+        let mut visible = BTreeSet::new();
+        for batch in ids.chunks(50) {
+            ensure!(
+                batch
+                    .iter()
+                    .all(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())),
+                "invalid historical Jira issue ID"
+            );
+            let jql = format!("id in ({})", batch.join(","));
+            let mut cursor: Option<String> = None;
+            let mut cursors = BTreeSet::new();
+            for index in 0..PAGE_LIMIT {
+                let mut url =
+                    reqwest::Url::parse("https://api.atlassian.com/rest/api/3/search/jql")?;
+                {
+                    let mut query = url.query_pairs_mut();
+                    query
+                        .append_pair("jql", &jql)
+                        .append_pair("fields", "key")
+                        .append_pair("maxResults", "50");
+                    if let Some(cursor) = &cursor {
+                        query.append_pair("nextPageToken", cursor);
+                    }
+                }
+                let page: IssuePage = get(
+                    self,
+                    &format!("{}?{}", url.path(), url.query().unwrap_or_default()),
+                )
+                .await?;
+                for issue in page.issues {
+                    ensure!(
+                        batch.contains(&issue.id),
+                        "unexpected historical Jira issue ID"
+                    );
+                    visible.insert(issue.id);
+                }
+                if page.is_last {
+                    break;
+                }
+                cursor = page
+                    .next_page_token
+                    .filter(|token| !token.is_empty() && cursors.insert(token.clone()));
+                ensure!(
+                    cursor.is_some() && index + 1 < PAGE_LIMIT,
+                    "incomplete historical Jira issue check"
+                );
+            }
+        }
+        Ok(visible)
+    }
+
+    #[tracing::instrument(
+        name = "jira.sprints.fetch",
+        skip_all,
+        fields(board_count = boards.len(), project_count = projects.len())
+    )]
+    pub(crate) async fn fetch(
+        &self,
+        boards: &[i64],
+        projects: &BTreeMap<String, String>,
+    ) -> anyhow::Result<Snapshot> {
+        ensure!(
+            (1..=50).contains(&boards.len())
+                && boards.iter().all(|id| *id > 0)
+                && boards.iter().collect::<BTreeSet<_>>().len() == boards.len(),
+            "expected one to 50 distinct positive Jira board IDs"
+        );
+        ensure!(
+            !projects.is_empty()
+                && projects.iter().all(|(jira, hub)| {
+                    (1..=50).contains(&jira.len())
+                        && jira.starts_with(|c: char| c.is_ascii_uppercase())
+                        && jira.bytes().all(|byte| {
+                            byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_'
+                        })
+                        && crate::valid_project(hub)
+                }),
+            "invalid Jira sprint project mapping"
+        );
+        let projects = projects
+            .iter()
+            .map(|(jira, hub)| (jira.as_str(), hub.as_str()))
+            .collect::<Vec<_>>();
+        fetch_snapshot(self, boards, &projects).await
+    }
+
+    async fn get(&self, path: &str, authorization: &HeaderValue) -> anyhow::Result<Response> {
+        self.http
+            .get(format!("{}{path}", self.api_base))
+            .header(AUTHORIZATION, authorization.clone())
+            .header(ACCEPT, "application/json")
+            .send()
+            .await
+            .map_err(|error| error.without_url())
+            .context("read Jira sprint source")
+    }
+}
+
+trait JiraSprintRead {
+    fn read(&self, path: &str) -> impl Future<Output = anyhow::Result<Value>> + Send;
+}
+
+impl JiraSprintRead for ReadOnlyJira {
+    async fn read(&self, path: &str) -> anyhow::Result<Value> {
+        let response = match &self.authorization {
+            Authorization::Service(oauth) => {
+                let token = oauth.token().await?;
+                let response = self.get(path, &token).await?;
+                if response.status() == StatusCode::UNAUTHORIZED {
+                    oauth.invalidate(&token).await;
+                    let retry = oauth.token().await?;
+                    let response = self.get(path, &retry).await?;
+                    if response.status() == StatusCode::UNAUTHORIZED {
+                        oauth.invalidate(&retry).await;
+                    }
+                    response
+                } else {
+                    response
+                }
+            }
+            Authorization::Delegated(token) => self.get(path, token).await?,
+        };
+        let status = response.status();
+        let retry_after = response.headers().get(RETRY_AFTER);
+        if status == StatusCode::TOO_MANY_REQUESTS
+            || (status == StatusCode::SERVICE_UNAVAILABLE && retry_after.is_some())
+        {
+            let seconds = retry_after
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.trim().parse::<i64>().ok())
+                .unwrap_or(60)
+                .clamp(1, MAX_BACKOFF_SECS);
+            return Err(RateLimited(seconds)).context("Jira sprint source is rate limited");
+        }
+        ensure!(status.is_success(), "Jira sprint source returned {status}");
+        let body = response
+            .bytes()
+            .await
+            .map_err(|error| error.without_url())
+            .context("read Jira sprint response")?;
+        serde_json::from_slice(&body).context("invalid Jira sprint response")
+    }
+}
+
+impl JiraSprintRead for Tracker {
+    async fn read(&self, path: &str) -> anyhow::Result<Value> {
+        self.send(Method::GET, path, None, false)
+            .await?
+            .context("configured Jira sprint source unavailable")
+    }
 }
 
 pub(crate) fn edge_label(label: &str) -> bool {
@@ -113,11 +384,11 @@ pub(super) fn event(kind: &serde_json::Value) -> bool {
     )
 }
 
-async fn get<T: serde::de::DeserializeOwned>(tracker: &Tracker, path: &str) -> anyhow::Result<T> {
-    let value = tracker
-        .send(Method::GET, path, None, false)
-        .await?
-        .context("configured Jira sprint source unavailable")?;
+async fn get<T: serde::de::DeserializeOwned>(
+    source: &impl JiraSprintRead,
+    path: &str,
+) -> anyhow::Result<T> {
+    let value = source.read(path).await?;
     serde_json::from_value(value).context("invalid Jira sprint response")
 }
 
@@ -143,9 +414,23 @@ fn issue_path(sprint: i64, token: Option<&str>, jql: &str) -> anyhow::Result<Str
 }
 
 async fn fetch(tracker: &Tracker) -> anyhow::Result<Snapshot> {
+    let projects = tracker
+        .cfg
+        .projects
+        .iter()
+        .map(|project| (project.jira.as_str(), project.hub.as_str()))
+        .collect::<Vec<_>>();
+    fetch_snapshot(tracker, &tracker.cfg.sprint_boards, &projects).await
+}
+
+async fn fetch_snapshot(
+    source: &impl JiraSprintRead,
+    boards: &[i64],
+    projects: &[(&str, &str)],
+) -> anyhow::Result<Snapshot> {
     let mut result = Snapshot::default();
-    for &board_id in &tracker.cfg.sprint_boards {
-        let board: Board = get(tracker, &format!("/rest/agile/1.0/board/{board_id}")).await?;
+    for &board_id in boards {
+        let board: Board = get(source, &format!("/rest/agile/1.0/board/{board_id}")).await?;
         ensure!(
             board.id == board_id && !board.name.trim().is_empty(),
             "invalid Jira board"
@@ -155,7 +440,7 @@ async fn fetch(tracker: &Tracker) -> anyhow::Result<Snapshot> {
         let mut seen = BTreeSet::new();
         loop {
             let page: BoardPage = get(
-                tracker,
+                source,
                 &format!("/rest/agile/1.0/board/{board_id}/sprint?startAt={start}&maxResults=50"),
             )
             .await?;
@@ -197,11 +482,9 @@ async fn fetch(tracker: &Tracker) -> anyhow::Result<Snapshot> {
     }
     let jql = format!(
         "project in ({})",
-        tracker
-            .cfg
-            .projects
+        projects
             .iter()
-            .map(|project| project.jira.as_str())
+            .map(|(jira, _)| *jira)
             .collect::<Vec<_>>()
             .join(",")
     );
@@ -213,11 +496,11 @@ async fn fetch(tracker: &Tracker) -> anyhow::Result<Snapshot> {
         let mut seen = BTreeSet::new();
         loop {
             let page: IssuePage =
-                get(tracker, &issue_path(sprint_id, token.as_deref(), &jql)?).await?;
+                get(source, &issue_path(sprint_id, token.as_deref(), &jql)?).await?;
             for issue in page.issues {
                 ensure!(valid_issue_key(&issue.key), "invalid Jira sprint issue key");
-                let Some(project) = tracker.cfg.by_jira(issue.key.split_once('-').unwrap().0)
-                else {
+                let key = issue.key.split_once('-').unwrap().0;
+                let Some((_, project)) = projects.iter().find(|(jira, _)| *jira == key) else {
                     continue;
                 };
                 ensure!(
@@ -238,7 +521,7 @@ async fn fetch(tracker: &Tracker) -> anyhow::Result<Snapshot> {
                     sprint_id,
                     issue_id: issue.id,
                     issue_key: issue.key,
-                    project: project.hub.clone(),
+                    project: (*project).to_owned(),
                 });
             }
             if page.is_last {

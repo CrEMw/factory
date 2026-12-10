@@ -108,6 +108,9 @@ hub:
   # HUB_SEED_REQUIRED true, a changed seed rolls hub. null: no seed.
   seed:
     files: null
+  # Existing Secret with config.toml and its credential files. Empty disables the private Restate endpoint.
+  jiraSprintSync:
+    secretName: ""
   # More hub env, e.g. HUB_DEFAULT_DOCS_REPO (services/hub/src/documents.rs); HUB_SEED_* come from hub.seed.
   env: {}
 web:

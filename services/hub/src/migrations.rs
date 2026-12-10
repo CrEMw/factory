@@ -398,7 +398,7 @@ mod source_tests {
                 .iter()
                 .map(|x| x.version)
                 .collect::<Vec<_>>(),
-            (1000..=1031).collect::<Vec<_>>()
+            (1000..=1033).collect::<Vec<_>>()
         );
     }
 }

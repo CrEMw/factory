@@ -46,6 +46,11 @@ spec:
             name: hub-seed
             items: '{{= include "hub.seed-items" . | nindent 14 }}'
         - '{{=- end }}'
+        - '{{=- if .Values.hub.jiraSprintSync.secretName }}'
+        - name: jira-sprints
+          secret:
+            secretName: '{{= .Values.hub.jiraSprintSync.secretName | quote }}'
+        - '{{=- end }}'
       containers:
         # name is required: tools/chart.sh uses it to check that the patch lands on the same container.
         - name: hub
@@ -75,6 +80,10 @@ spec:
             - name: HUB_SEED_REQUIRED
               value: "true"
             - '{{=- end }}'
+            - '{{=- if .Values.hub.jiraSprintSync.secretName }}'
+            - name: HUB_JIRA_SPRINT_CONFIG
+              value: /var/run/factory/jira-sprints/config.toml
+            - '{{=- end }}'
             - '{{=- with include "hub.extra-env" (dict "root" . "env" .Values.hub.env) }}{{ nindent 12 . }}{{ end }}'
           volumeMounts:
             - name: callers
@@ -83,6 +92,11 @@ spec:
             - '{{=- if .Values.hub.seed.files }}'
             - name: seed
               mountPath: /var/run/hub-seed
+              readOnly: true
+            - '{{=- end }}'
+            - '{{=- if .Values.hub.jiraSprintSync.secretName }}'
+            - name: jira-sprints
+              mountPath: /var/run/factory/jira-sprints
               readOnly: true
             - '{{=- end }}'
           # hub writes only to sockets: the image root is read-only.
