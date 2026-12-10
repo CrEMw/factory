@@ -4,10 +4,16 @@ All notable changes to this project are documented in this file.
 
 The format is based on Keep a Changelog 1.1.0, and this project adheres to Semantic Versioning 2.0.0.
 
-## [Unreleased]
+## [0.16.0] - 2026-12-10
+
+### Added
+
+- Register directory-backed people through standard graph writes with a stable Entra tenant and object identity.
+  Registration adds no sign-in binding, membership or grant.
 
 ### Changed
 
+- Require matching verified directory identity before linking a new sign-in to a person. Keep existing sign-in bindings.
 - Generate typed domain views and commands from module declarations and expose them through `graphView` and
   `graphCommand`. Migrate the browser meeting views and retire the individual domain fields from GraphQL.
 - Use shared graph operations to resolve established node references, connect directed edges and close writable edges.

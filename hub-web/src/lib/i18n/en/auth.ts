@@ -42,11 +42,12 @@ export default {
   'auth.logins.freshRequired': 'A fresh sign-in is required (no older than 5 minutes): sign in again and retry.',
   'auth.logins.requiresHuman': 'Only a human with a hub session can do this.',
   'auth.logins.alreadyBound': 'Your sign-in is already linked to a person: retire the old link first.',
-  'auth.logins.handleTaken': 'This person is already linked to another sign-in. A wrong link can be retired.',
+  'auth.logins.handleTaken': 'This person is already linked to another sign-in.',
   'auth.logins.unknownPerson': 'There is no such person in the directory.',
   'auth.logins.agentPerson': 'This is an agent: a sign-in links only to a human.',
   'auth.logins.retired': 'The person is retired.',
   'auth.logins.notYourLogin': 'You can link only your own sign-in.',
+  'auth.logins.directoryIdentityRequired': 'Linking a person requires a verified Entra sign-in.',
   'auth.logins.noLogin': 'First link your sign-in on the People page ("this is me").',
   'auth.logins.notKeyOwner':
     "The key belongs to someone else: its owner approves and revokes it; someone else's key can only be revoked while it is pending and its owner has no link.",

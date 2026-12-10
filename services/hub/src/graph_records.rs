@@ -15,6 +15,7 @@ use sqlx::{PgPool, Postgres, Transaction, types::Json as DbJson};
 use crate::{
     AppError, bad,
     callers::Caller,
+    directory_identity::{self, DirectoryIdentity},
     graph, handoffs, logins, meeting_knowledge,
     tx::{self, Actor},
 };
@@ -36,6 +37,7 @@ pub(crate) struct CreateNode {
     parent: Option<String>,
     expected_revision: Option<i64>,
     evidence: Option<meeting_knowledge::Cue>,
+    directory_identity: Option<DirectoryIdentity>,
 }
 
 #[derive(Deserialize)]
@@ -174,7 +176,9 @@ pub(crate) async fn write_graph(
     for node in input.nodes {
         let fields: CreateNode = serde_json::from_value(Value::Object(node.fields))
             .map_err(|_| bad("invalid graph node input"))?;
-        if fields.key.is_none() || fields.label == handoffs::KIND {
+        if (fields.key.is_none() && fields.directory_identity.is_none())
+            || fields.label == handoffs::KIND
+        {
             return Err(bad(
                 "batch nodes require a stable key and must support record creation",
             ));
@@ -222,6 +226,7 @@ pub(crate) async fn create_node(
             || input.parent.is_some()
             || input.evidence.is_some()
             || input.expected_revision.is_some()
+            || input.directory_identity.is_some()
         {
             return Err(bad("handoff identity comes from its domain properties"));
         }
@@ -256,6 +261,22 @@ async fn write_node(
         return Err(bad("invalid graph label"));
     }
     check_name(&input.name)?;
+    if let Some(identity) = input.directory_identity.take() {
+        if input.label != "person"
+            || input.key.is_some()
+            || input.parent.is_some()
+            || input.expected_revision.is_some()
+            || input.evidence.is_some()
+            || !input.properties.is_empty()
+            || input.circle_labels.is_some()
+            || input.writer_circle.is_some()
+        {
+            return Err(bad(
+                "directory registration supplies the person key and accepts only its name",
+            ));
+        }
+        return directory_identity::register(tx, identity, &input.name).await;
+    }
     if input.key.as_deref().is_some_and(|key| !valid_key(key)) {
         return Err(bad("invalid stable graph key"));
     }

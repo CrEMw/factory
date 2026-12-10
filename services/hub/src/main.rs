@@ -8,6 +8,7 @@ mod circles_pg_tests;
 mod ccpm;
 mod config;
 mod delivery_graph;
+mod directory_identity;
 mod documents;
 mod graph;
 mod graph_events;

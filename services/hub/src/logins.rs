@@ -3,18 +3,19 @@
 //!
 //! GET  /api/people/logins[?user_id=]       live bindings (with `user_id`: zero or one)
 //! POST /api/people/logins                  `{handle}` -> 201: "this is me", bind one's own account
-//! POST /api/people/logins/{handle}/retire  retire a person's binding (a wrong one or someone else's)
+//! POST /api/people/logins/{handle}/retire  retire one's own binding
 //!
 //! Both writes only from a human (`human`, hub-web form) with a fresh sign-in (`x-hub-fresh: 1`, signed in no more than 5
 //! minutes ago): otherwise 403 `requires_human` or `fresh_session_required`. The account comes from the actor `user:<id>`, not from
-//! the body. Invariants in the database (0022_person_login.sql): one live binding per account (409 `already_bound`) and per
+//! the body. A new binding also requires the signed-in directory identity to match the person's registration.
+//! The database enforces one live binding per account (409 `already_bound`) and per
 //! person (409 `handle_taken`), binding only one's own account, not to an agent (409 `agent_person`) and not to a retired one
 //! (409 `retired`); unknown person 404 `unknown_person`, retiring without a live binding 404 `no_login`.
 //! The binding makes the handle the owner of the account's MCP key in the mailbox (a database trigger).
 
 use anyhow::Context;
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, Query, State},
     http::StatusCode,
 };
@@ -25,6 +26,9 @@ use tracing::Instrument;
 
 use crate::{
     AppError, bad,
+    callers::Caller,
+    directory_identity::VerifiedDirectoryIdentity,
+    migrations,
     people::valid_handle,
     telemetry,
     tx::{self, Actor, Fresh},
@@ -130,8 +134,10 @@ pub struct BindLogin {
 
 pub async fn bind_login(
     State(db): State<PgPool>,
+    Extension(caller): Extension<Caller>,
     actor: Actor,
     Fresh(fresh): Fresh,
+    VerifiedDirectoryIdentity(identity): VerifiedDirectoryIdentity,
     Json(b): Json<BindLogin>,
 ) -> Result<(StatusCode, Json<Login>), AppError> {
     let handle = b.handle.trim().to_lowercase();
@@ -139,11 +145,21 @@ pub async fn bind_login(
         return Err(bad("handle: ^[a-z][a-z0-9-]{0,39}$, not none"));
     }
     require_fresh_human(&actor, fresh)?;
+    if caller.0 != "hub-web" {
+        return Err(err(StatusCode::FORBIDDEN, "not_your_login"));
+    }
+    if !migrations::uses_baseline() {
+        return Err(err(StatusCode::FORBIDDEN, "directory_identity_required"));
+    }
+    let Some(identity) = identity else {
+        return Err(err(StatusCode::FORBIDDEN, "directory_identity_required"));
+    };
     let Some(user) = login_user(&actor) else {
         return Err(err(StatusCode::FORBIDDEN, "not_your_login"));
     };
     let mut tx = tx::begin(&db, &actor).await?;
     tx::set_fresh(&mut tx).await?;
+    identity.set_verified(&mut tx).await?;
     let person: Option<(bool, bool)> = sqlx::query_as(
         "select p.is_agent, n.retired_at is not null from graph.person p join graph.node n on n.id = p.node_id \
          where p.account = (select public.instance_account()) and p.handle = $1",
@@ -175,6 +191,7 @@ pub async fn bind_login(
 
 pub async fn retire_login(
     State(db): State<PgPool>,
+    Extension(caller): Extension<Caller>,
     actor: Actor,
     Fresh(fresh): Fresh,
     Path(handle): Path<String>,
@@ -184,19 +201,39 @@ pub async fn retire_login(
         return Err(bad("handle: ^[a-z][a-z0-9-]{0,39}$, not none"));
     }
     require_fresh_human(&actor, fresh)?;
+    if caller.0 != "hub-web" {
+        return Err(err(StatusCode::FORBIDDEN, "not_your_login"));
+    }
+    let Some(user) = login_user(&actor) else {
+        return Err(err(StatusCode::FORBIDDEN, "not_your_login"));
+    };
     let mut tx = tx::begin(&db, &actor).await?;
     tx::set_fresh(&mut tx).await?;
     // retired_by is set by a trigger (the transaction actor); here only a non-empty value for the CHECK.
     let login: Option<Login> = sqlx::query_as(&format!(
         "update graph.person_login set retired_at = now(), retired_by = '-' \
-         where account = (select public.instance_account()) and handle = $1 and retired_at is null returning {LOGIN_COLUMNS}"
+         where account = (select public.instance_account()) and handle = $1 and user_id = $2 and retired_at is null
+         returning {LOGIN_COLUMNS}"
     ))
     .bind(&handle)
+    .bind(user)
     .fetch_optional(&mut *tx)
     .instrument(telemetry::db_span("retire login"))
     .await
     .map_err(|e| identity_error(e, "retire login"))?;
     let Some(login) = login else {
+        let held_by_another_user: bool = sqlx::query_scalar(
+            "select exists (select from graph.person_login
+             where account = public.instance_account() and handle = $1 and user_id <> $2 and retired_at is null)",
+        )
+        .bind(&handle)
+        .bind(user)
+        .fetch_one(&mut *tx)
+        .await
+        .context("check retired login owner")?;
+        if held_by_another_user {
+            return Err(err(StatusCode::FORBIDDEN, "not_your_login"));
+        }
         return Err(err(StatusCode::NOT_FOUND, "no_login"));
     };
     tx.commit().await.context("commit login retire")?;

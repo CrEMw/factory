@@ -126,6 +126,30 @@ test('cloudflare-access: the JWT is checked by signature, issuer and audience, a
   assert.throws(() => cloudflareAccessProvider({ teamDomain: 't', aud: 'a', hosts: [] }, jwks), /host/);
 });
 
+test('only signed application claims from the configured Entra tenant prove a directory identity', async () => {
+  const { jwks, sign } = await cfFixture();
+  const tenantId = '12345678-4321-4321-8321-000000000001';
+  const objectId = '12345678-4321-4321-8321-000000000002';
+  const p = cloudflareAccessProvider({ teamDomain: 'team.cloudflareaccess.com', aud: 'aud-1', hosts: ['hub.example'], entraTenantId: tenantId }, jwks);
+  const app = { sub: 'access-user', type: 'app', email: 'alice@example.com' };
+  const identify = async (claims: Record<string, unknown>) => p.identify(h({
+    host: 'hub.example', 'cf-access-jwt-assertion': await sign(claims),
+    'x-hub-entra-tenant-id': tenantId, 'x-hub-entra-object-id': objectId
+  }));
+  assert.deepEqual((await identify({ ...app, custom: { tid: tenantId, oid: objectId } }))?.directoryIdentity, { tenantId, objectId });
+  for (const claims of [
+    app,
+    { ...app, tid: tenantId, oid: objectId },
+    { ...app, custom: { tid: objectId, oid: objectId } },
+    { ...app, custom: { tid: tenantId, oid: 'alice@example.com' } },
+    { ...app, type: 'org', custom: { tid: tenantId, oid: objectId } }
+  ]) {
+    const identity = await identify(claims);
+    assert.equal(identity?.email, app.email);
+    assert.equal(identity?.directoryIdentity, undefined);
+  }
+});
+
 test('dev: the development login is refused with NODE_ENV=production', async () => {
   assert.throws(() => devSettings({ AUTH_DEV_LOGIN: 'dev@local', NODE_ENV: 'production' }), /production/);
   assert.throws(() => readIdentityConfig({ AUTH_DEV_LOGIN: 'dev@local', NODE_ENV: 'production' }, BASE), /production/);

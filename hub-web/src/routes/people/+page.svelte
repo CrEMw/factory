@@ -28,7 +28,7 @@
           {#if p.retired}<span class="tag">{t('agents.people.tagRetired')}</span>{/if}
           {#if data.mine === p.handle}<span class="tag">{t('agents.people.tagYou')}</span>{:else if bound.has(p.handle)}<span class="tag">{t('agents.people.tagBound')}</span>{/if}
           <span class="muted count">{p.active} / {p.tickets}</span>
-          {#if bound.has(p.handle) && data.signedIn}
+          {#if data.mine === p.handle}
             <form method="POST" action="?/retire" use:enhance>
               <input type="hidden" name="handle" value={p.handle} />
               <button class="link danger" title={t('agents.people.retireTitle')}>{t('agents.people.retire')}</button>
@@ -53,6 +53,8 @@
         <p class="muted pad">{t('agents.people.signInToBind')} <a href={data.relogin}>{t('agents.people.signIn')}</a>.</p>
       {:else if data.mine}
         <p class="pad">{t('agents.people.mineBefore')} <code>@{data.mine}</code>. {t('agents.people.mineAfter')}</p>
+      {:else if !data.canBind}
+        <p class="muted pad">{t('auth.logins.directoryIdentityRequired')}</p>
       {:else}
         <p class="muted pad">
           {t('agents.people.choose')}

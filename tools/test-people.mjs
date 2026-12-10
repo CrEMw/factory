@@ -8,6 +8,8 @@ import test from 'node:test';
 import { migrationFiles, migrationSql } from './hub-migrations.mjs';
 
 const { PGlite } = await import(new URL('../.tools/node_modules/@electric-sql/pglite/dist/index.js', import.meta.url));
+const migrations = await migrationFiles();
+const hasDirectoryIdentity = migrations.some((file) => file.endsWith('_directory_person_identity.sql'));
 const root = new URL('../', import.meta.url);
 const read = (path) => readFile(new URL(path, root), 'utf8');
 
@@ -17,7 +19,6 @@ async function fresh(t) {
   await db.exec(`CREATE ROLE app; CREATE ROLE hub; CREATE ROLE hub_web; GRANT ALL ON SCHEMA public TO app;
     DO $$ BEGIN EXECUTE format('GRANT CREATE ON DATABASE %I TO app', current_database()); END $$;
     SET ROLE app;`);
-  const migrations = await migrationFiles();
   for (const file of migrations) {
     await db.exec('BEGIN;\n' + (await migrationSql(file)) + '\nCOMMIT;');
   }
@@ -208,6 +209,15 @@ await test('people and components: checks, key match, actor, no delete, identity
 const bind = (sql, user, handle) =>
   sql(`INSERT INTO graph.person_login(user_id, handle) VALUES ($1, $2) RETURNING user_id, handle, actor, actor_kind`, [user, handle]).then((r) => r[0]);
 const freshLogin = (sql, on = true) => sql(`SELECT set_config('hub.fresh', $1, false)`, [on ? 'on' : '']);
+async function bindWithProof(sql, user, handle) {
+  if (hasDirectoryIdentity) {
+    const tenant = '10000000-0000-4000-8000-000000000001';
+    await sql(`INSERT INTO graph.person_directory_identity (handle, tenant_id, object_id, registered_by, registered_kind)
+      VALUES ($1, $2::uuid, md5($1)::uuid, 'user:directory-fixture', 'human') ON CONFLICT (account, handle) DO NOTHING`, [handle, tenant]);
+    await sql(`SELECT set_config('hub.entra_tenant_id', $2, false), set_config('hub.entra_object_id', md5($1)::uuid::text, false)`, [handle, tenant]);
+  }
+  return bind(sql, user, handle);
+}
 
 await test('person_login: only a fresh human binds own login, one live per login and per person', async (t) => {
   const { sql, as } = await fresh(t);
@@ -223,19 +233,27 @@ await test('person_login: only a fresh human binds own login, one live per login
   await freshLogin(sql);
   await assert.rejects(bind(sql, 'u-bob', 'bob'), code('GRLGN'), 'someone else login');
   await assert.rejects(bind(sql, 'u-alice', 'bot'), code('GRLGN'), 'agent person');
-  await assert.rejects(bind(sql, 'u-alice', 'nobody'), (e) => e.code === '23503', 'unknown person');
-  assert.deepEqual(await bind(sql, 'u-alice', 'alice'), { user_id: 'u-alice', handle: 'alice', actor: 'user:u-alice', actor_kind: 'human' });
-  await assert.rejects(bind(sql, 'u-alice', 'bob'), (e) => e.code === '23505' && /person_login_user/.test(e.message), 'second login');
+  await assert.rejects(bind(sql, 'u-alice', 'nobody'), code(hasDirectoryIdentity ? 'GRLGN' : '23503'), 'unknown person');
+  if (hasDirectoryIdentity) await assert.rejects(bind(sql, 'u-alice', 'alice'), code('GRLGN'), 'missing directory proof');
+  assert.deepEqual(await bindWithProof(sql, 'u-alice', 'alice'), { user_id: 'u-alice', handle: 'alice', actor: 'user:u-alice', actor_kind: 'human' });
+  if (hasDirectoryIdentity) await assert.rejects(bind(sql, 'u-alice', 'bob'), code('GRLGN'), 'wrong directory person');
+  await assert.rejects(bindWithProof(sql, 'u-alice', 'bob'), (e) => e.code === '23505' && /person_login_user/.test(e.message), 'second login');
   await as('user:u-bob', 'human');
-  await assert.rejects(bind(sql, 'u-bob', 'alice'), (e) => e.code === '23505' && /person_login_handle/.test(e.message), 'taken');
+  await assert.rejects(bindWithProof(sql, 'u-bob', 'alice'), (e) => e.code === '23505' && /person_login_handle/.test(e.message), 'taken');
   // A retired person cannot be bound.
   await sql(`UPDATE graph.node SET retired_at = now(), retire_reason = 'test' WHERE kind = 'person' AND key = 'old'`);
-  await assert.rejects(bind(sql, 'u-bob', 'old'), code('GRRET'), 'retired person');
+  await assert.rejects(bindWithProof(sql, 'u-bob', 'old'), code('GRRET'), 'retired person');
 
-  // Retirement: any person with a fresh sign-in, once; the database writes the actor.
+  // Retirement: once with a fresh sign-in; current schemas also require the bound owner.
   await as('user:u-bob', 'agent');
-  await assert.rejects(sql(`UPDATE graph.person_login SET retired_at = now(), retired_by = 'x' WHERE handle = 'alice'`), code('GRHUM'));
+  const retire = `UPDATE graph.person_login SET retired_at = now(), retired_by = 'x' WHERE handle = 'alice'`;
+  await assert.rejects(sql(retire), code('GRHUM'));
   await as('user:u-bob', 'human');
+  const retiringUser = hasDirectoryIdentity ? 'user:u-alice' : 'user:u-bob';
+  if (hasDirectoryIdentity) {
+    await assert.rejects(sql(retire), code('GRLGN'), 'another user cannot retire the binding');
+    await as(retiringUser, 'human');
+  }
   for (const q of [
     `UPDATE graph.person_login SET handle = 'bob' WHERE handle = 'alice'`,
     `UPDATE graph.person_login SET user_id = 'u-bob' WHERE handle = 'alice'`,
@@ -245,12 +263,12 @@ await test('person_login: only a fresh human binds own login, one live per login
   ]) {
     await assert.rejects(sql(q), code('GRFRB'), q);
   }
-  const [r] = await sql(`UPDATE graph.person_login SET retired_at = now(), retired_by = 'x' WHERE handle = 'alice' RETURNING retired_by`);
-  assert.equal(r.retired_by, 'user:u-bob', 'retired_by is the actor');
-  await assert.rejects(sql(`UPDATE graph.person_login SET retired_at = now(), retired_by = 'x' WHERE handle = 'alice'`), code('GRFRB'), 'retired once');
+  const [r] = await sql(retire + ' RETURNING retired_by');
+  assert.equal(r.retired_by, retiringUser, 'retired_by is the actor');
+  await assert.rejects(sql(retire), code('GRFRB'), 'retired once');
   // After retirement the real owner binds again.
   await as('user:u-alice', 'human');
-  assert.equal((await bind(sql, 'u-alice', 'alice')).handle, 'alice');
+  assert.equal((await bindWithProof(sql, 'u-alice', 'alice')).handle, 'alice');
 });
 
 await test('mailbox keys: the login owns its MCP key, only the bound owner with a fresh login reviews a key', async (t) => {
@@ -270,13 +288,13 @@ await test('mailbox keys: the login owns its MCP key, only the bound owner with 
   await assert.rejects(review(curl, 'approved'), code('GRNLG'));
   // Binding of alice: their MCP key, registered with someone else's prefix, passes to them.
   await as('user:u-alice', 'human');
-  await bind(sql, 'u-alice', 'alice');
+  await bindWithProof(sql, 'u-alice', 'alice');
   assert.deepEqual(await key('user:u-alice'), { owner: 'alice', status: 'approved' });
   // A non-owner (bound to alice) does not approve the key of bob.
   await assert.rejects(review(curl, 'approved'), code('GROWN'));
   // The owner: only with a fresh sign-in and only a person.
   await as('user:u-bob', 'human');
-  await bind(sql, 'u-bob', 'bob');
+  await bindWithProof(sql, 'u-bob', 'bob');
   await freshLogin(sql, false);
   await assert.rejects(review(curl, 'approved'), code('GRFSH'));
   await freshLogin(sql);
@@ -317,7 +335,7 @@ await test('mailbox keys: 20 stray pending keys of an unbound owner are revoked 
   await freshLogin(sql);
   // Without its own binding it does not revoke garbage either.
   await assert.rejects(review(stray[0], 'revoked'), code('GRNLG'));
-  await bind(sql, 'u-alice', 'alice');
+  await bindWithProof(sql, 'u-alice', 'alice');
   // Approving someone else's key is still impossible, even without the owner's binding.
   await assert.rejects(review(stray[0], 'approved'), code('GROWN'));
   await freshLogin(sql, false);
@@ -336,6 +354,6 @@ await test('mailbox keys: 20 stray pending keys of an unbound owner are revoked 
   assert.equal((await exchange(blocked, 'alice')).registered, true);
   // A pending key of a bound owner is not revoked by someone else.
   await as('user:u-bob', 'human');
-  await bind(sql, 'u-bob', 'bob');
+  await bindWithProof(sql, 'u-bob', 'bob');
   await assert.rejects(review(blocked, 'revoked'), code('GROWN'));
 });

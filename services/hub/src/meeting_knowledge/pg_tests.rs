@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tower::ServiceExt;
 
-use crate::{app, callers, ticket_seed, tx};
+use crate::{app, callers, directory_identity::DirectoryIdentity, ticket_seed, tx};
 
 const SERIES: &str = "knowledge-route-fixture";
 const OCCURRENCE: &str = "/api/meetings/knowledge-route-fixture/occurrence";
@@ -110,6 +110,20 @@ async fn meeting_knowledge_retries_preserve_source_and_access() {
     .execute(&mut *setup)
     .await
     .unwrap();
+    let tenant = "aa000000-0000-4000-8000-000000000001";
+    let object = "ab000000-0000-4000-8000-000000000006";
+    let directory_identity: DirectoryIdentity =
+        serde_json::from_value(json!({"tenant_id":tenant,"object_id":object})).unwrap();
+    sqlx::query(
+        "insert into graph.person_directory_identity (handle,tenant_id,object_id,registered_by,registered_kind)
+         values ('knowledge-fixture-person',$1::text::uuid,$2::text::uuid,$3,'human')",
+    )
+    .bind(tenant)
+    .bind(object)
+    .bind(format!("user:{IMPORTER}"))
+    .execute(&mut *setup)
+    .await
+    .unwrap();
     sqlx::query("insert into graph.ontology_admin(principal) values ($1)")
         .bind(format!("user:{IMPORTER}"))
         .execute(&mut *setup)
@@ -123,6 +137,7 @@ async fn meeting_knowledge_retries_preserve_source_and_access() {
     };
     let mut binding = tx::begin(&owner, &login_actor).await.unwrap();
     tx::set_fresh(&mut binding).await.unwrap();
+    directory_identity.set_verified(&mut binding).await.unwrap();
     sqlx::query(
         "insert into graph.person_login (user_id,handle) values ($1,'knowledge-fixture-person')",
     )
@@ -614,6 +629,7 @@ async fn meeting_knowledge_retries_preserve_source_and_access() {
 
     let mut rebound = tx::begin(&owner, &login_actor).await.unwrap();
     tx::set_fresh(&mut rebound).await.unwrap();
+    directory_identity.set_verified(&mut rebound).await.unwrap();
     sqlx::query("update graph.person_login set retired_at=now(), retired_by='-' where account=public.instance_account()
                  and handle='knowledge-fixture-person' and user_id=$1 and retired_at is null")
         .bind(IMPORTER).execute(&mut *rebound).await.unwrap();

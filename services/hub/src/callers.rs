@@ -293,6 +293,12 @@ pub fn route_allowed(caller: &str, method: &Method, path: &str) -> bool {
     if path == crate::meeting_grants::PATH {
         return caller == "hub-web" && method == Method::POST;
     }
+    if method == Method::POST
+        && (path == "/api/people/logins"
+            || (path.starts_with("/api/people/logins/") && path.ends_with("/retire")))
+    {
+        return caller == "hub-web";
+    }
     if path.starts_with("/api/property-graph/nodes/")
         || path.starts_with(crate::graph::EDGE_PATH_PREFIX)
     {

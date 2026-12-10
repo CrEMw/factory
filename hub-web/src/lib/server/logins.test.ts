@@ -13,6 +13,7 @@ setLocale('en');
 const NOW = Date.parse('2030-01-13T10:00:00Z');
 const user = { id: 'u1', email: 'alice@example.org', name: 'Alice' };
 const locals = (createdAt: number | null): App.Locals => ({ user, sessionCreatedAt: createdAt });
+const directoryIdentity = { tenantId: '12345678-4321-4321-8321-000000000001', objectId: '12345678-4321-4321-8321-000000000002' };
 
 type Seen = { url: string; method: string; headers: Record<string, string>; body?: string };
 function fakeHub(res: () => Response) {
@@ -58,28 +59,32 @@ test('forms without a fresh session are refused before hub; fresh ones reach hub
   try {
     const hub = fakeHub(() => new Response('{}', { status: 201 }));
     for (const out of [
-      await bindLogin(hub.fetch, locals(NOW - FRESH_MS - 1), 'alice', NOW),
+      await bindLogin(hub.fetch, locals(NOW - FRESH_MS - 1), 'alice', directoryIdentity, NOW),
       await retireLogin(hub.fetch, locals(NOW - FRESH_MS - 1), 'alice', NOW),
       await reviewKey(hub.fetch, locals(NOW - FRESH_MS - 1), 'sha256:ab', 'approved', NOW)
     ]) {
       assert.deepEqual(out, { ok: false, status: 403, message: 'A fresh sign-in is required (no older than 5 minutes): sign in again and retry.', relogin: true });
     }
-    const noSession = await bindLogin(hub.fetch, { user: null, sessionCreatedAt: null }, 'alice', NOW);
+    const noSession = await bindLogin(hub.fetch, { user: null, sessionCreatedAt: null }, 'alice', directoryIdentity, NOW);
     assert.equal(noSession.ok, false);
     assert.equal(!noSession.ok && noSession.status, 401);
+    assert.deepEqual(await bindLogin(hub.fetch, locals(NOW - 1000), 'alice', undefined, NOW),
+      { ok: false, status: 403, message: t('auth.logins.directoryIdentityRequired') });
     assert.equal(hub.seen.length, 0, 'nothing reached hub');
 
-    assert.equal((await bindLogin(hub.fetch, locals(NOW - 1000), ' Alice ', NOW)).ok, true);
+    assert.equal((await bindLogin(hub.fetch, locals(NOW - 1000), ' Alice ', directoryIdentity, NOW)).ok, true);
     assert.equal(hub.seen[0].url, 'http://hub.test/api/people/logins');
     assert.equal(hub.seen[0].body, '{"handle":"alice"}');
     assert.equal(hub.seen[0].headers['x-hub-fresh'], '1');
     assert.equal(hub.seen[0].headers['x-hub-actor'], 'user:u1');
+    assert.equal(hub.seen[0].headers['x-hub-entra-tenant-id'], directoryIdentity.tenantId);
+    assert.equal(hub.seen[0].headers['x-hub-entra-object-id'], directoryIdentity.objectId);
     await reviewKey(hub.fetch, locals(NOW - 1000), 'sha256:ab', 'revoked', NOW);
     assert.equal(hub.seen[1].method, 'PATCH');
     assert.equal(hub.seen[1].url, 'http://hub.test/api/mailbox/keys/sha256%3Aab');
     await retireLogin(hub.fetch, locals(NOW - 1000), 'bob', NOW);
     assert.equal(hub.seen[2].url, 'http://hub.test/api/people/logins/bob/retire');
-    assert.equal((await bindLogin(hub.fetch, locals(NOW - 1000), 'none', NOW)).ok, false);
+    assert.equal((await bindLogin(hub.fetch, locals(NOW - 1000), 'none', directoryIdentity, NOW)).ok, false);
     assert.equal((await reviewKey(hub.fetch, locals(NOW - 1000), 'x', 'maybe', NOW)).ok, false);
     assert.equal(hub.seen.length, 3, 'bad input does not reach hub');
   } finally {
@@ -92,16 +97,16 @@ test('hub refusals in human words; empty 404 of an old hub = still rolling out',
   try {
     const answer = (status: number, body: string) => fakeHub(() => new Response(body, { status })).fetch;
     const fresh = locals(NOW - 1000);
-    assert.deepEqual(await bindLogin(answer(404, ''), fresh, 'alice', NOW), { ok: false, status: 503, message: t('auth.logins.rollingOut') });
+    assert.deepEqual(await bindLogin(answer(404, ''), fresh, 'alice', directoryIdentity, NOW), { ok: false, status: 503, message: t('auth.logins.rollingOut') });
     assert.deepEqual(await reviewKey(answer(404, ''), fresh, 'sha256:ab', 'approved', NOW), { ok: false, status: 503, message: t('auth.logins.rollingOut') });
-    const taken = await bindLogin(answer(409, '{"error":"handle_taken"}'), fresh, 'alice', NOW);
+    const taken = await bindLogin(answer(409, '{"error":"handle_taken"}'), fresh, 'alice', directoryIdentity, NOW);
     assert.equal(!taken.ok && taken.message.startsWith('This person is already linked'), true);
     const notOwner = await reviewKey(answer(403, '{"error":"not_key_owner"}'), fresh, 'sha256:ab', 'approved', NOW);
     assert.equal(!notOwner.ok && notOwner.status, 403);
     assert.equal(!notOwner.ok && notOwner.message, "The key belongs to someone else: its owner approves and revokes it; someone else's key can only be revoked while it is pending and its owner has no link.");
     const stale = await reviewKey(answer(403, '{"error":"fresh_session_required"}'), fresh, 'sha256:ab', 'approved', NOW);
     assert.equal(!stale.ok && stale.relogin, true);
-    const other = await bindLogin(answer(500, 'internal error'), fresh, 'alice', NOW);
+    const other = await bindLogin(answer(500, 'internal error'), fresh, 'alice', directoryIdentity, NOW);
     assert.equal(!other.ok && other.message, 'hub: 500 internal error');
 
     assert.equal(await listLogins(answer(404, '')), 'missing');

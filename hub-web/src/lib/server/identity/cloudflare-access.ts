@@ -7,14 +7,21 @@ import { asIdentity, envValue, hostList, onHost, type EdgeProvider, type Env } f
 
 const ACCESS_JWT = 'cf-access-jwt-assertion';
 
-export type CloudflareAccessSettings = { teamDomain: string; aud: string; hosts: string[] };
+const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+
+export type CloudflareAccessSettings = { teamDomain: string; aud: string; hosts: string[]; entraTenantId?: string };
 
 export function cloudflareAccessSettings(env: Env, baseURL: string): CloudflareAccessSettings | undefined {
   const teamDomain = envValue(env, 'AUTH_CF_ACCESS_TEAM_DOMAIN');
   const aud = envValue(env, 'AUTH_CF_ACCESS_AUD');
   if (!teamDomain || !aud) return undefined;
   const hosts = hostList(env.AUTH_CF_ACCESS_HOSTS);
-  return { teamDomain, aud, hosts: hosts.length ? hosts : [new URL(baseURL).hostname.toLowerCase()] };
+  const entraTenantId = envValue(env, 'AUTH_CF_ACCESS_ENTRA_TENANT_ID')?.toLowerCase();
+  if (entraTenantId && !UUID.test(entraTenantId)) throw new Error('AUTH_CF_ACCESS_ENTRA_TENANT_ID must be a UUID');
+  return {
+    teamDomain, aud, hosts: hosts.length ? hosts : [new URL(baseURL).hostname.toLowerCase()],
+    ...(entraTenantId && { entraTenantId })
+  };
 }
 
 const jwksByIssuer = new Map<string, JWTVerifyGetKey>();
@@ -43,7 +50,15 @@ export function cloudflareAccessProvider(s: CloudflareAccessSettings, jwks?: JWT
       try {
         // Access signs with RS256; any other algorithm is rejected before the key check.
         const { payload } = await jwtVerify(token, jwks ?? remoteJwks(issuer), { issuer, audience: s.aud, algorithms: ['RS256'] });
-        return typeof payload.email === 'string' ? asIdentity(payload.email, '', false, 'cloudflare-access') : null;
+        const identity = typeof payload.email === 'string' ? asIdentity(payload.email, '', false, 'cloudflare-access') : null;
+        if (identity && s.entraTenantId && payload.type === 'app' && payload.sub && typeof payload.exp === 'number') {
+          const claims = payload.custom as { tid?: unknown; oid?: unknown } | undefined;
+          if (typeof claims?.tid === 'string' && claims.tid.toLowerCase() === s.entraTenantId &&
+              typeof claims.oid === 'string' && UUID.test(claims.oid)) {
+            identity.directoryIdentity = { tenantId: s.entraTenantId, objectId: claims.oid.toLowerCase() };
+          }
+        }
+        return identity;
       } catch {
         return null;
       }

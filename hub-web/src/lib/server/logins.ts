@@ -3,7 +3,8 @@
 // database (services/hub/src/logins.rs, 0022_person_login.sql); here only the human behind the form, sign-in freshness
 // and hub answers in human words. hub-web rolls out before hub: an empty 404 means "still rolling out".
 import { t, type Key } from '#lib/i18n/index';
-import { formActor, hubFetch, missingRoute, refused, sendJson } from '#lib/server/hub';
+import { actorHeaders, formActor, hubFetch, missingRoute, refused, sendJson } from '#lib/server/hub';
+import type { DirectoryIdentity } from '#lib/server/identity/index';
 
 /** A live link from GET /api/people/logins. */
 export type Login = { user_id: string; handle: string; actor: string; created_at: string };
@@ -49,6 +50,7 @@ const MESSAGES: Record<string, { key: Key; relogin?: boolean }> = {
   handle_taken: { key: 'auth.logins.handleTaken' },
   unknown_person: { key: 'auth.logins.unknownPerson' },
   agent_person: { key: 'auth.logins.agentPerson' },
+  directory_identity_required: { key: 'auth.logins.directoryIdentityRequired' },
   retired: { key: 'auth.logins.retired' },
   not_your_login: { key: 'auth.logins.notYourLogin' },
   no_login: { key: 'auth.logins.noLogin' },
@@ -80,12 +82,23 @@ function freshHuman(locals: App.Locals, now: number) {
   return { actor };
 }
 
-export async function bindLogin(fetch: typeof globalThis.fetch, locals: App.Locals, handle: string, now = Date.now()): Promise<FormOutcome> {
+export async function bindLogin(fetch: typeof globalThis.fetch, locals: App.Locals, handle: string, directoryIdentity?: DirectoryIdentity, now = Date.now()): Promise<FormOutcome> {
   const h = handle.trim().toLowerCase();
   if (!/^(?!none$)[a-z][a-z0-9-]{0,39}$/.test(h)) return { ok: false, status: 400, message: t('auth.logins.pickPerson') };
   const who = freshHuman(locals, now);
   if (who.refused) return who.refused;
-  return outcome('POST /api/people/logins', await sendJson(fetch, 'POST', '/api/people/logins', { handle: h }, who.actor));
+  if (!directoryIdentity) return { ok: false, status: 403, message: t('auth.logins.directoryIdentityRequired') };
+  const path = '/api/people/logins';
+  return outcome(`POST ${path}`, await hubFetch(fetch, path, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      ...actorHeaders(who.actor),
+      'x-hub-entra-tenant-id': directoryIdentity.tenantId,
+      'x-hub-entra-object-id': directoryIdentity.objectId
+    },
+    body: JSON.stringify({ handle: h })
+  }));
 }
 
 export async function retireLogin(fetch: typeof globalThis.fetch, locals: App.Locals, handle: string, now = Date.now()): Promise<FormOutcome> {

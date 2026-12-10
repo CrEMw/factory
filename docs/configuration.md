@@ -278,6 +278,21 @@ current `revision` with `added: 0`. A conflicting definition, a generated GraphQ
 with new changes rejects the whole declaration. Revisions track MCP declarations. Hub journals each applied revision
 with the authenticated actor and write claim.
 
+#### Registering directory people through MCP
+
+With circles off, a global graph administrator can register a person after verifying the display name and immutable
+tenant and object IDs in the installation's Entra directory. Use `createNode` or `writeGraph` with
+`label: "person"`, `name` and `directoryIdentity: { tenantId, objectId }`. The directory pair supplies the stable
+key. Replaying a registration returns the same node ID. A different name on replay returns a conflict. The Hub
+keeps the identity pair in a private, audited mapping and adds no sign-in binding, membership or grants. Legacy
+people keep their IDs and existing sign-in links.
+
+New self-bindings require a fresh session and a signed application token for that same directory identity. For a
+Cloudflare Access application restricted to the installation's Entra provider, forward the signed OIDC claims
+`tid` and `oid` and set `AUTH_CF_ACCESS_ENTRA_TENANT_ID` in the Hub Web environment. Without that proof the Hub
+refuses new self-bindings. People can retire their own links. Retiring a legacy link without a registered directory
+identity leaves the profile without a self-binding path.
+
 ### Scheduled meeting import
 
 Enable `meetingSync` to run a federated workload on its declared schedule. Set `image` to a signed `factory-tools`

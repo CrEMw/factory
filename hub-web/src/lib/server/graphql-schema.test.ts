@@ -546,6 +546,38 @@ test('writeGraph uses one generic request for typed meeting evidence and batch-l
   assert.equal(Object.hasOwn(schema.getMutationType()!.getFields(), 'addMeetingKnowledge'), false);
 });
 
+test('normal node writes accept directory-backed person records only for global graph administrators', async () => {
+  const requests: unknown[][] = [];
+  const person = { label: 'person', name: 'Alice', id: '14', properties: {} };
+  const context: GraphqlContext = { ...fixture(), async request(method, path, body) {
+    requests.push([method, path, body]);
+    return path.endsWith('/write') ? { nodes: [person], edges: [] } : person;
+  } };
+  const tenantId = '12345678-4321-4321-8321-000000000001';
+  const objectId = '12345678-4321-4321-8321-000000000002';
+  const input = `{ label: "person", name: "Alice", directoryIdentity: { tenantId: "${tenantId}", objectId: "${objectId}" } }`;
+  const source = `mutation {
+    createNode(input: ${input}) { id label }
+    writeGraph(input: { nodes: [${input}] }) { nodes { id label } }
+  }`;
+  const edit_scopes = [{ circle: null, namespace: null, revision: 1 }];
+  const settings = { ...ontology, node_kinds: [...ontology.node_kinds, { name: 'Person', label: 'person', properties: {} }] };
+  for (const denied of [settings, { ...settings, scoped: true, edit_scopes }]) {
+    const result = await graphql({ schema: createGraphqlSchema(denied), contextValue: context, source });
+    assert.match(result.errors?.[0]?.message ?? '', /unknown field "directoryIdentity"/);
+  }
+  const result = await graphql({ schema: createGraphqlSchema({ ...settings, edit_scopes }), contextValue: context, source });
+  assert.equal(result.errors, undefined);
+  const record = { label: 'person', name: 'Alice', directory_identity: { tenant_id: tenantId, object_id: objectId } };
+  assert.deepEqual(requests, [
+    ['POST', '/api/property-graph/nodes', record],
+    ['POST', '/api/property-graph/write', { nodes: [record], edges: [] }]
+  ]);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.data)), {
+    createNode: { id: 'e', label: 'person' }, writeGraph: { nodes: [{ id: 'e', label: 'person' }] }
+  });
+});
+
 test('only global graph administrators get the occurrence grant mutation', async () => {
   const requests: unknown[][] = [];
   const context: GraphqlContext = { ...fixture(), async request(method, path, body) {

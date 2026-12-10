@@ -34,7 +34,7 @@ export default {
   'agents.people.tagRetired': 'retired',
   'agents.people.tagYou': 'you',
   'agents.people.tagBound': 'sign-in bound',
-  'agents.people.retireTitle': "Retire the sign-in binding (mistaken or someone else's)",
+  'agents.people.retireTitle': 'Retire your sign-in binding',
   'agents.people.retire': 'unbind sign-in',
   'agents.people.empty': 'No people.',
   'agents.people.noAssignee': 'No assignee',
