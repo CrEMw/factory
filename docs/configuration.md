@@ -35,7 +35,7 @@ against that row at startup.
 | `HUB_ADOPT_CHECKSUMS` | none | `hub migrate --adopt` | Expected journal of the migration chain, one `<version> <sha384 hex>` per line, see [migrations.md](migrations.md). |
 | `HUB_CALLERS_DIR` | unset | `hub` | Directory of caller secrets: one file per caller, the file name is the caller name, the content its secret. Reread every 30 seconds. The chart mounts it at `/var/run/secrets/hub-callers`. |
 | `HUB_CALLERS_REQUIRED` | `false` | `hub` | `true` or `1`: refuse to start without caller secrets. Without secrets and without this flag, `/api` is open to anyone who reaches the port (local runs only). The chart sets `true`. |
-| `HUB_SEED_DIR` | unset | `hub` | Directory with seed files (`people.toml`, `components.toml`, `scopes.toml`, `repositories.toml`, `tracker.toml`, `delivery.json`, `ticket-readiness.json`, `project-schedule.json`, `project-flow.json`, `tickets/*.jsonl`, `links/*.jsonl`), see `examples/seed` and [Tracker sync](#tracker-sync). |
+| `HUB_SEED_DIR` | unset | `hub` | Directory with seed files (`people.toml`, `components.toml`, `scopes.toml`, `repositories.toml`, `tracker.toml`, `delivery.json`, `ontology.json`, `ticket-readiness.json`, `project-schedule.json`, `project-flow.json`, `tickets/*.jsonl`, `links/*.jsonl`), see `examples/seed` and [Tracker sync](#tracker-sync). |
 | `HUB_SEED_REQUIRED` | `false` | `hub` | `true` or `1`: fail the start when the seed directory is missing or empty. |
 | `HUB_DEFAULT_DOCS_REPO` | unset | `hub` | `owner/name` used by `GET /api/documents/<path>` without `?repo=`. Unset: such a request answers 400 `repo_required`. A bad shape fails the start. |
 
@@ -88,7 +88,8 @@ catalog. PostgreSQL enforces declared types and rejects missing or null required
 to a populated type in the same transaction as its backfill.
 
 To enable generic writes for a custom node label, the installation owner adds its `(account, kind)` to
-`graph.node_write_policy`. Use `createNode` and `updateNode` for writable types, and `connectNodes` for linkable shapes.
+`graph.node_write_policy`. Built-in labels stay closed because a domain table owns their identity. The exception is
+`project`, which is writable by default (see [Projects and repository membership](#projects-and-repository-membership)). Use `createNode` and `updateNode` for writable types, and `connectNodes` for linkable shapes.
 The same property declarations generate typed output fields and the corresponding `typedProperties` inputs. Use the
 node label as the input branch for nodes and the lower-camel-case GraphQL edge type for edges. `updateNode` merges
 supplied properties and keeps omitted values. The Hub checks the target shape, record permissions, and required fields
@@ -110,6 +111,43 @@ inputs and effort estimate and returns null until both exist. Read it with `node
 or the node in a `changes` subscription event. The `setWsjf` and `setEstimate` command cases edit the planning inputs.
 Both publish a ticket invalidation after commit.
 
+#### Projects and repository membership
+
+A project is a graph node with label `project`. A writer with a circle write grant creates it with `createNode` or
+`writeGraph` and changes its name and declared properties with `updateNode`. The `key` is the project slug
+(lowercase letters, digits and hyphens, up to 40 characters). It is required on creation and cannot change: tickets,
+the document registry, plans and flows refer to the project by it. Project slugs are unique in the installation, so
+creating a slug that already exists in another circle returns a conflict.
+
+```graphql
+mutation CreateProject {
+  createNode(input: { label: "project", name: "Widgets", key: "widgets",
+    typedProperties: { project: { code: "WID" } }, circleLabels: ["example"], writerCircle: "example" }) { id }
+}
+```
+
+A repository belongs to a project through an `in_project` edge from the repository to the project. A repository can
+belong to several projects. Use `connectNodes` with `label: "in_project"` to add a membership and `disconnectEdge` to
+close it. Both use the circle checks of other graph edges, and a closed membership stays in the edge history.
+
+Project properties such as `code` or `url` are ordinary property definitions. Declare them in the seed file
+`ontology.json` (below) or with the owner connection in `graph.property_definition`.
+
+#### Declaring installation properties in the seed
+
+`ontology.json` in `HUB_SEED_DIR` declares property definitions of installation types, in the shape of the
+`properties` section of `applyOntology`:
+
+```json
+{"properties": [{"nodeKind": "project", "key": "code", "type": "string"}]}
+```
+
+An entry targets a node label (`nodeKind`) or an edge shape (`edgeType`, `from`, `to`) and may set `required`.
+`hub migrate` applies the file as the schema owner after the migrations, so in the chart `hub.seed.files` is mounted
+into the `hub-db-migrate` Job as well. A definition takes the circle scope of its type. Repeating a declaration
+adds nothing. A different type or `required` for an existing key fails the Job. Each added revision is journaled
+with the actor `seed:ontology`. Removing an entry from the file does not remove a definition.
+
 #### Module views and commands
 
 Use `graphView` for typed searches, pages and projections described by a Hub module. Use `graphCommand` for behavior
@@ -124,8 +162,9 @@ query Planning($code: String!) {
 }
 ```
 
-Use `connectNodes` to add a directed edge. In project mode, use `disconnectEdge(id:, reason: REMOVED)` to close a writable edge.
-`disconnectEdge` uses the edge's writer and lifecycle checks. An imported occurrence grant authorizes additive writes.
+Use `connectNodes` to add a directed edge. Use `disconnectEdge(id:, reason: REMOVED)` to close a writable edge.
+`disconnectEdge` uses the edge's writer and lifecycle checks. In scoped mode it accepts the edge's scoped ID and closes
+only an edge whose shape `connectNodes` accepts, with a write grant in its writer circle. A closed edge stays in history. An imported occurrence grant authorizes additive writes.
 REST page clients and signed scheduled adapters keep their existing contracts with Hub modules. Browser meeting pages
 use the authenticated GraphQL executor shared with MCP.
 
@@ -503,13 +542,15 @@ Add `hub-delivery` to `hub.callers` with its secret store key in `secrets.remote
 publish a delivery import to the internal Hub API. The job needs HTTPS to the GitHub and Atlassian APIs and access to
 `hub-service` on port 8000. Mount the source credentials through `deliverySync.remoteKeys`.
 
-Set `deliverySync.config` with the project slug (`project`), GitHub repository names (`repositories`),
+Set `deliverySync.config` with an optional project slug (`project`), GitHub repository names (`repositories`),
 `github_app_id`, `github_installation_id`, and `jira_sites`. Each Jira site is keyed by its hostname and has a `cloud_id`
 and a list of allowed `projects`. Install the GitHub App on the listed repositories with pull request read access.
 Grant the Jira service account read access to those projects and an OAuth 2.0 credential scoped to Jira reads.
 
 Each complete pass imports open pull requests, recent merges and their verified Jira and Replit references. The import
 is additive and safe to repeat. Previously recorded relationships remain available as delivery history.
+Repository membership belongs to the graph: with `project` set, the import places only a repository that never had
+an `in_project` edge, and it never recreates a membership closed or moved through the graph.
 Set `deliverySync.suspend: true` before disabling the feature in an installation that retains untracked resources.
 
 ### Tracker sync

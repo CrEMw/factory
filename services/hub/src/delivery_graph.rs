@@ -1,5 +1,7 @@
 //! Delivery evidence from the installation's optional `delivery.json`: a repository, its PRs and their sources.
 //! The seed adds confirmed graph relationships. Removing a seed entry does not remove a recorded relationship.
+//! Repository membership in a project is a graph edge owned by the graph: the optional `project` only places a
+//! repository that never had an `in_project` edge, so a membership closed or moved through the graph stays as it is.
 
 use anyhow::{Context, ensure};
 use axum::{
@@ -23,7 +25,8 @@ pub(crate) const IMPORT_LIMIT: usize = 512 * 1024;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Seed {
-    project: String,
+    #[serde(default)]
+    project: Option<String>,
     repositories: Vec<Repository>,
 }
 
@@ -120,7 +123,7 @@ impl Seed {
     fn parse(text: &[u8]) -> anyhow::Result<Self> {
         let mut seed: Seed = serde_json::from_slice(text).context("parse delivery.json")?;
         ensure!(
-            valid_project(&seed.project),
+            seed.project.as_deref().is_none_or(valid_project),
             "delivery.json: invalid project slug"
         );
         for repository in &mut seed.repositories {
@@ -158,8 +161,7 @@ async fn edge(
     sqlx::query(
         "insert into graph.edge (src, src_kind, rel, dst, dst_kind) \
         select s.id, s.kind, $1, d.id, d.kind from graph.node s cross join graph.node d \
-        where s.id = $2 and d.id = $3 \
-        on conflict (account, src, rel, dst) where valid_to is null do nothing",
+        where s.id = $2 and d.id = $3 on conflict do nothing",
     )
     .bind(rel)
     .bind(src)
@@ -167,6 +169,22 @@ async fn edge(
     .execute(&mut **t)
     .await
     .context("add delivery edge")?;
+    Ok(())
+}
+
+/// The first membership of a repository: no `in_project` edge of it, live or closed, exists yet.
+async fn place(t: &mut Transaction<'_, Postgres>, repo: i64, project: i64) -> anyhow::Result<()> {
+    sqlx::query(
+        "insert into graph.edge (src, src_kind, rel, dst, dst_kind) \
+        select $1, 'repository', 'in_project', $2, 'project' where not exists ( \
+            select from graph.edge where account = public.instance_account() \
+            and src = $1 and rel = 'in_project' and dst_kind = 'project')",
+    )
+    .bind(repo)
+    .bind(project)
+    .execute(&mut **t)
+    .await
+    .context("add delivery repository membership")?;
     Ok(())
 }
 
@@ -193,20 +211,28 @@ async fn apply(db: &PgPool, seed: Seed) -> anyhow::Result<bool> {
         .execute(&mut *t)
         .await
         .context("lock delivery seed")?;
-    let Some(project) = sqlx::query_scalar(
-        "select id from graph.node where account = public.instance_account() \
-        and kind = 'project' and key = $1 and retired_at is null",
-    )
-    .bind(&seed.project)
-    .fetch_optional(&mut *t)
-    .await
-    .context("read delivery project")?
-    else {
-        return Ok(false);
+    let project: Option<i64> = match &seed.project {
+        None => None,
+        Some(key) => {
+            let id = sqlx::query_scalar(
+                "select id from graph.node where account = public.instance_account() \
+                and kind = 'project' and key = $1 and retired_at is null",
+            )
+            .bind(key)
+            .fetch_optional(&mut *t)
+            .await
+            .context("read delivery project")?;
+            if id.is_none() {
+                return Ok(false);
+            }
+            id
+        }
     };
     for repo in seed.repositories {
         let repo_id = node(&mut t, "repository", &repo.name).await?;
-        edge(&mut t, "in_project", repo_id, project).await?;
+        if let Some(project) = project {
+            place(&mut t, repo_id, project).await?;
+        }
         for pr in repo.pull_requests {
             let pr_id = node(
                 &mut t,
@@ -307,3 +333,17 @@ select jsonb_build_object(
         order by s.kind, s.key, e.rel, d.kind, d.key) from edges e join graph.node s on s.id = e.src
         join graph.node d on d.id = e.dst), '[]'::jsonb)
 )";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_project_is_optional_but_must_be_a_slug() {
+        let seed = Seed::parse(br#"{"repositories":[{"name":"acme/widgets"}]}"#).unwrap();
+        assert_eq!(seed.project, None);
+        assert_eq!(seed.repositories[0].name, "https://github.com/acme/widgets");
+        assert!(Seed::parse(br#"{"project":"Widgets","repositories":[]}"#).is_err());
+        assert!(Seed::parse(br#"{"project":"widgets","repositories":[]}"#).is_ok());
+    }
+}

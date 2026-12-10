@@ -1,0 +1,6 @@
+{
+  "properties": [
+    {"nodeKind": "project", "key": "code", "type": "string"},
+    {"nodeKind": "project", "key": "url", "type": "string"}
+  ]
+}

@@ -4,6 +4,26 @@ All notable changes to this project are documented in this file.
 
 The format is based on Keep a Changelog 1.1.0, and this project adheres to Semantic Versioning 2.0.0.
 
+## [Unreleased]
+
+### Added
+
+- Create and update projects through `createNode`, `updateNode` and `writeGraph` with the circle write checks of other
+  writable types. The project key is its slug, required on creation and immutable; tickets, the document registry,
+  plans and flows keep referring to it.
+- Connect a repository to one or more projects with `connectNodes` (`in_project`) and close a membership with
+  `disconnectEdge`. A closed membership stays in the edge history.
+- `disconnectEdge` works with scoped edge IDs: a writer can close an edge it could connect.
+- Declare installation property definitions such as `project.code` in the optional seed file `ontology.json`.
+  `hub migrate` applies it as the schema owner and journals each added revision; a repeat adds nothing.
+
+### Changed
+
+- `project` in `delivery.json` and in delivery imports is optional. Without it the import adds only repositories,
+  pull requests and their sources. With it, a repository that never had a project membership is placed in that
+  project once; a membership closed or moved through the graph is not recreated.
+- The `hub-seed` ConfigMap syncs in wave -2 and is mounted into the `hub-db-migrate` Job.
+
 ## [0.17.0] - 2026-12-10
 
 ### Added

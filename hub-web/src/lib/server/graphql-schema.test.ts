@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { graphql, parse, subscribe } from 'graphql';
 import { createGraphqlSchema, type GraphqlContext, type Ontology } from '#lib/server/graphql-schema';
-import { decodeNodeId, encodeNodeId } from '#lib/server/node-id';
+import { decodeNodeId, encodeEdgeId, encodeNodeId } from '#lib/server/node-id';
 
 const ontology: Ontology = {
   node_kinds: [
@@ -474,7 +474,7 @@ test('a scoped schema exposes only graph operations and discoverable circles', a
     ['createNode', 'updateNode', 'writeGraph']);
   const current = createGraphqlSchema({ ...catalog, edge_types: catalog.edge_types.map(edge => ({ ...edge, linkable: true })) });
   assert.ok(current.getMutationType()!.getFields().connectNodes);
-  assert.equal(current.getMutationType()!.getFields().disconnectEdge, undefined);
+  assert.ok(current.getMutationType()!.getFields().disconnectEdge);
   assert.deepEqual(Object.keys(schema.getSubscriptionType()!.getFields()), ['changes']);
   const result = await graphql({ schema, source: '{ ontology { scoped circles } }' });
   assert.equal(result.errors, undefined);
@@ -755,6 +755,23 @@ test('only scoped node creation accepts circle labels and a writer circle', asyn
   }` });
   assert.equal(relabel.errors?.length, 2);
   assert.equal(requests.length, 1);
+});
+
+test('a scoped writer disconnects an edge by its scoped ID', async () => {
+  const schema = createGraphqlSchema({ ...ontology, scoped: true,
+    edge_types: ontology.edge_types.map(e => ({ ...e, linkable: true })) });
+  const edgeId = 'c2120fa8-ddc3-401a-b247-6ba9756c00fe';
+  const requests: unknown[][] = [];
+  const context: GraphqlContext = { ...fixture(), async request(method, path, body) {
+    requests.push([method, path, body]);
+    return { id: edgeId, changed: true };
+  } };
+  const result = await graphql({ schema, contextValue: context, source: `mutation {
+    disconnectEdge(id: "${encodeEdgeId(edgeId)}", reason: REMOVED) { id changed }
+  }` });
+  assert.equal(result.errors, undefined);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.data)), { disconnectEdge: { id: encodeEdgeId(edgeId), changed: true } });
+  assert.deepEqual(requests, [['PATCH', `/api/property-graph/edges/${edgeId}`, { reason: 'removed' }]]);
 });
 
 test('scoped queries, mutations and subscriptions publish lowercase node IDs and accept old inputs', async () => {

@@ -17,7 +17,9 @@ const taskBranch = new RegExp(`^replit/task[-/](${taskId})(?:[-/]|$)`, 'i');
 const urlPattern = /https?:\/\/[^\s<>"'`]+/gi;
 
 function parseConfig(config) {
-  if (typeof config?.project !== 'string' || !/^[a-z0-9][a-z0-9-]{0,39}$/.test(config.project) ||
+  // The project is optional: repository membership belongs to the graph.
+  if (!config || (config.project !== undefined &&
+      (typeof config.project !== 'string' || !/^[a-z0-9][a-z0-9-]{0,39}$/.test(config.project))) ||
       !Array.isArray(config.repositories) || !config.repositories.length || config.repositories.length > 500 ||
       !config.repositories.every(repo => typeof repo === 'string' && /^[a-z\d][a-z\d-]{0,38}\/(?!\.{1,2}$)[a-z\d_.-]{1,100}$/i.test(repo)) ||
       ![config.github_app_id, config.github_installation_id].every(id => Number.isSafeInteger(id) && id > 0) ||
@@ -211,7 +213,7 @@ export async function runDeliverySync({ config, privateKey, jiraClientId, jiraCl
   for (const pr of allPulls) pr.issues = pr.issues.flatMap(key => verified.has(key) ? [verified.get(key)] : []);
   await request(fetchImpl, new URL('/api/delivery-graph/import', hub), 'Hub import', {
     token: secret, method: 'POST', headers: { 'x-hub-caller': 'hub-delivery' },
-    body: JSON.stringify({ project: config.project, repositories }),
+    body: JSON.stringify({ ...(config.project !== undefined && { project: config.project }), repositories }),
   });
   return { repositories: repositories.length, pull_requests: allPulls.length,
     jira_links: allPulls.reduce((sum, pr) => sum + pr.issues.length, 0),

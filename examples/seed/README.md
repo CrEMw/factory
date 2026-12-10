@@ -8,9 +8,15 @@ AppHost run seeds from it, and a new install can start from it.
 - `components.toml`: components, `graph.import_components`;
 - `scopes.toml`: plan scopes, `plan.import_scopes`;
 - `repositories.toml`: registry of document repositories, `public.import_document_repositories`;
-- `delivery.json` (optional): repository and pull request references for the delivery graph. Use a project slug,
-  repository names in `owner/repo` form and GitHub pull request numbers. `issues` holds canonical Jira issue URLs,
-  and `replit_tasks` holds verified task IDs or URLs. Both lists may be empty when a source has no verified link.
+- `delivery.json` (optional): repository and pull request references for the delivery graph. Use repository names
+  in `owner/repo` form and GitHub pull request numbers. `issues` holds canonical Jira issue URLs, and `replit_tasks`
+  holds verified task IDs or URLs. Both lists may be empty when a source has no verified link. `project` is optional:
+  repository membership is an `in_project` graph edge that writers connect and disconnect through the graph. With a
+  project slug, the seed places only a repository that never had an `in_project` edge, live or closed, so it never
+  recreates a membership closed or moved through the graph. Changing `project` later does not move a repository;
+- `ontology.json` (optional): installation property definitions, the `properties` section of `applyOntology`, for
+  example `project.code` and `project.url`. `hub migrate` applies it as the schema owner; a repeat adds nothing,
+  a conflicting type fails the migration Job (docs/configuration.md, "Declaring installation properties in the seed").
 - `tickets/*.jsonl` (optional): tickets of an outside tracker keyed by their external key `legacy_id`, in ascending
   file name order, `graph.import_tickets`. One JSON object per line: `legacy_id`, `project` and `summary` are
   required; `body` (markdown, best with the canonical external URL), `status` (`open`, `doing`, `done`,
@@ -33,7 +39,6 @@ For example, `delivery.json` can contain:
 
 ```json
 {
-  "project": "demo",
   "repositories": [{
     "name": "acme/widgets",
     "pull_requests": [{

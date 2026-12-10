@@ -120,3 +120,17 @@ test('rejects invalid repository and Hub destinations before minting credentials
   await assert.rejects(runDeliverySync({ ...input, config: { ...config, repositories: ['Acme/widgets', 'Other/ops'] }, fetchImpl }), /configuration/);
   await assert.rejects(runDeliverySync({ ...input, hubHttp: 'http://acme@example.com:8000/path', fetchImpl }), /Hub origin/);
 });
+
+test('a pass without a project leaves repository membership to the graph', async () => {
+  const { project: _, ...unassigned } = config;
+  let body;
+  await runDeliverySync({ ...input, config: { ...unassigned, repositories: ['Acme/ops'] }, fetchImpl: async (url, options) => {
+    if (url.pathname.endsWith('/access_tokens')) return Response.json({ token: 'example-token' });
+    if (url.hostname === 'api.github.com') return Response.json([]);
+    body = JSON.parse(options.body);
+    return new Response(null, { status: 204 });
+  } });
+  assert.deepEqual(body, { repositories: [{ name: 'Acme/ops', pull_requests: [] }] });
+  const fetchImpl = async () => { throw new Error('unexpected network request'); };
+  await assert.rejects(runDeliverySync({ ...input, config: { ...config, project: 'Widgets' }, fetchImpl }), /configuration/);
+});

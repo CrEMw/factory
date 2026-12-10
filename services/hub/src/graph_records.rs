@@ -156,6 +156,8 @@ fn evidence_property(key: &str) -> bool {
     )
 }
 
+const PROJECT: &str = "project";
+
 const WRITABLE_NODE_LABEL: AppError =
     AppError::Client(StatusCode::FORBIDDEN, "graph label is not writable");
 
@@ -280,11 +282,20 @@ async fn write_node(
     if input.key.as_deref().is_some_and(|key| !valid_key(key)) {
         return Err(bad("invalid stable graph key"));
     }
+    // Tickets, documents, plans and flows refer to a project by its key: it is the slug itself, not a scoped record key.
+    if input.label == PROJECT
+        && (input.parent.is_some() || !input.key.as_deref().is_some_and(crate::valid_project))
+    {
+        return Err(bad(
+            "a project requires a slug key of lowercase letters, digits and hyphens",
+        ));
+    }
     let parent = prepare_parent(tx, &mut input).await?;
     // Include the reader labels in the unique key so a hidden record cannot affect a visible write.
     let (labels, writer, key): (Option<Vec<String>>, Option<String>, String) = sqlx::query_as(
         "select coalesce($2,k.circle_labels), coalesce($3,k.writer_circle), \
             case when $4::text is null then gen_random_uuid()::text \
+                when k.kind = 'project' then $4 \
                 when $5::bigint is not null then 'meeting:' || $5 || ':' || $4 \
                 when graph.scoped() then coalesce(( \
                     select n.key from graph.node n where (n.account,n.kind) = (k.account,k.kind) \
