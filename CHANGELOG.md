@@ -6,6 +6,15 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.20.1] - 2026-12-10
+
+### Fixed
+
+- Compute the actor's visible circles once per statement instead of once per row. Row policies called the circle
+  walk for every row, so a page that read a few thousand graph nodes took seconds and blocked the database CPU.
+  Statement triggers on the circle, membership, anchor, node, person and login tables reset the result inside a
+  transaction. Migration 1040.
+
 ## [0.20.0] - 2026-12-10
 
 ### Added
