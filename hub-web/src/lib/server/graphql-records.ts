@@ -1,5 +1,5 @@
 import {
-  GraphQLError, GraphQLInputObjectType, GraphQLInt, GraphQLList, GraphQLNonNull, GraphQLString,
+  GraphQLError, GraphQLInputObjectType, GraphQLInt, GraphQLList, GraphQLNonNull, GraphQLObjectType, GraphQLString,
   type GraphQLFieldConfigMap, type GraphQLInputFieldConfigMap, type GraphQLInputType, type GraphQLInterfaceType
 } from 'graphql';
 import { GraphJson, type GraphqlContext } from '#lib/server/graphql-schema';
@@ -54,26 +54,58 @@ export function recordMutations(
   const id = { type: new GraphQLNonNull(GraphId) };
   const label = required;
   const properties = { type: GraphJson };
-  const linkFields = { from: id, to: id, label, name, state: name, properties };
+  const expectedRevision = { type: GraphQLInt };
+  const evidence = { type: new GraphQLInputObjectType({ name: 'Graph_SegmentEvidenceInput', fields: {
+    captureId: { ...required, description: 'Original source part ID returned with the transcript segment.' },
+    segmentIndex: { type: new GraphQLNonNull(GraphQLInt), description: 'Zero-based index within that source part.' }
+  } }) };
+  const nodeFields = { label, name: required, properties, ...nodeInput.typedProperties,
+    key: { ...name, description: 'Stable key within the type and parent. An identical write reuses its node.' },
+    parent: { type: GraphId }, expectedRevision, evidence,
+    ...(scoped && { circleLabels: { type: new GraphQLList(new GraphQLNonNull(GraphQLString)) }, writerCircle: name })
+  };
+  const linkFields = { label, name, state: name, properties, expectedRevision, evidence };
   const input = (type: GraphQLInputObjectType) => ({ type: new GraphQLNonNull(type) });
-  const linkBody = (body: Record<string, unknown>) => ({
-    ...body, from: decodeNodeId(body.from, scoped), to: decodeNodeId(body.to, scoped)
-  });
+  const endpoint = input(new GraphQLInputObjectType({ name: 'Graph_WriteEndpointInput', isOneOf: true,
+    fields: { id: { type: GraphId }, ref: name }
+  }));
+  const listOf = (type: GraphQLInputObjectType) => ({ type: new GraphQLList(new GraphQLNonNull(type)) });
+  const coordinate = (value: unknown) => {
+    if (value == null) return undefined;
+    const { captureId, segmentIndex } = value as { captureId: string; segmentIndex: number };
+    return { capture_id: captureId, segment_index: segmentIndex };
+  };
+  const createBody = (value: Record<string, unknown>) => {
+    const { body, kind } = writeProperties(value, nodeInput.definitions);
+    if (kind && kind.label !== body.label) throw new GraphQLError('Typed properties do not match the node label');
+    const { circleLabels, writerCircle, parent, expectedRevision, evidence, ...fields } = body;
+    return { ...fields,
+      ...(parent != null && { parent: decodeNodeId(parent, scoped) }),
+      ...(expectedRevision != null && { expected_revision: expectedRevision }),
+      ...(evidence != null && { evidence: coordinate(evidence) }),
+      ...(circleLabels !== undefined && { circle_labels: circleLabels }),
+      ...(writerCircle !== undefined && { writer_circle: writerCircle })
+    };
+  };
+  const linkBody = (value: Record<string, unknown>, decode: (value: unknown) => unknown) => {
+    const { body, kind } = writeProperties(value, edgeInput.definitions);
+    if (kind && kind.label !== body.label) throw new GraphQLError('Typed properties do not match the edge label');
+    const { from, to, expectedRevision, evidence, ...fields } = body;
+    return { ...fields, from: decode(from), to: decode(to),
+      ...(expectedRevision != null && { expected_revision: expectedRevision }),
+      ...(evidence != null && { evidence: coordinate(evidence) }),
+      ...(kind && { expected_from_label: kind.from, expected_to_label: kind.to })
+    };
+  };
+  const decodeId = (value: unknown) => decodeNodeId(value, scoped);
+  const decodeEndpoint = (value: unknown) => {
+    const { id, ref } = value as { id?: string; ref?: string };
+    return id === undefined ? { ref } : { id: decodeId(id) };
+  };
   return {
     createNode: { type: node, args: { input: input(new GraphQLInputObjectType({
-      name: 'CreateNodeInput', fields: { label, name: required, properties, ...nodeInput.typedProperties,
-        ...(scoped && { circleLabels: { type: new GraphQLList(new GraphQLNonNull(GraphQLString)) }, writerCircle: name })
-      }
-    })) }, resolve: (_, { input }, context) => {
-      const { body, kind } = writeProperties(input, nodeInput.definitions);
-      if (kind && kind.label !== body.label) throw new GraphQLError('Typed properties do not match the node label');
-      const { circleLabels, writerCircle, ...fields } = body;
-      return context.request('POST', '/api/property-graph/nodes', {
-        ...fields,
-        ...(circleLabels !== undefined && { circle_labels: circleLabels }),
-        ...(writerCircle !== undefined && { writer_circle: writerCircle })
-      });
-    } },
+      name: 'CreateNodeInput', fields: nodeFields
+    })) }, resolve: (_, { input }, context) => context.request('POST', '/api/property-graph/nodes', createBody(input)) },
     updateNode: { type: node, args: { id, input: input(new GraphQLInputObjectType({
       name: 'UpdateNodeInput', fields: { name, properties, ...nodeInput.typedProperties }
     })) }, async resolve(_, { id, input }, context) {
@@ -85,22 +117,34 @@ export function recordMutations(
       return context.request('PATCH', `/api/property-graph/nodes/${key}`, body);
     } },
     ...(connectSupported && { connectNodes: { type: edge, args: { input: input(new GraphQLInputObjectType({
-      name: 'Graph_ConnectNodesInput', fields: { ...linkFields, ...edgeInput.typedProperties }
-    })) }, resolve: (_, { input }, context) => {
-      const { body, kind } = writeProperties(input, edgeInput.definitions);
-      if (kind && kind.label !== body.label) throw new GraphQLError('Typed properties do not match the edge label');
-      // Old Hub replicas reject these keys before writing, even when no typed properties were supplied.
-      return context.request('POST', '/api/property-graph/edges?representation=graph', {
-        ...linkBody(body), expected_from_label: kind?.from ?? null, expected_to_label: kind?.to ?? null
-      });
-    } } }),
+      name: 'Graph_ConnectNodesInput', fields: { ...linkFields, from: id, to: id, ...edgeInput.typedProperties }
+    })) }, resolve: (_, { input }, context) => context.request('POST', '/api/property-graph/edges?representation=graph', {
+      expected_from_label: null, expected_to_label: null, ...linkBody(input, decodeId)
+    }) } }),
     linkNodes: { type: GraphJson, deprecationReason: connectSupported ? 'Use connectNodes to select typed edge fields.' : undefined,
-      args: { input: input(new GraphQLInputObjectType({ name: 'LinkNodesInput', fields: linkFields })) },
+      args: { input: input(new GraphQLInputObjectType({ name: 'LinkNodesInput', fields: { ...linkFields, from: id, to: id } })) },
       async resolve(_, { input }, context) {
         const { id, from, to, ...fields } = await context.request(
-          'POST', '/api/property-graph/edges', linkBody(input)) as Record<string, unknown>;
+          'POST', '/api/property-graph/edges', linkBody(input, decodeId)) as Record<string, unknown>;
         return { ...fields, id: encodeEdgeId(id), from: encodeNodeId(from), to: encodeNodeId(to) };
       }
+    },
+    writeGraph: {
+      description: 'Create graph nodes and directed edges in one transaction. Batch nodes require stable keys.',
+      type: new GraphQLObjectType({ name: 'Graph_WriteResult', fields: {
+        nodes: { type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(node))) },
+        edges: { type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(edge))) }
+      } }),
+      args: { input: input(new GraphQLInputObjectType({ name: 'Graph_WriteInput', fields: {
+        nodes: listOf(new GraphQLInputObjectType({ name: 'Graph_WriteNodeInput', fields: { ...nodeFields, key: required, ref: name } })),
+        edges: listOf(new GraphQLInputObjectType({ name: 'Graph_WriteEdgeInput',
+          fields: { ...linkFields, from: endpoint, to: endpoint, ...edgeInput.typedProperties }
+        }))
+      } })) },
+      resolve: (_, { input }, context) => context.request('POST', '/api/property-graph/write', {
+        nodes: input.nodes?.map(createBody) ?? [],
+        edges: input.edges?.map((value: Record<string, unknown>) => linkBody(value, decodeEndpoint)) ?? []
+      })
     },
     ...(canEditOntology && {
       applyOntology: { type: GraphJson, args: {

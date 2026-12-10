@@ -282,7 +282,12 @@ pub fn route_allowed(caller: &str, method: &Method, path: &str) -> bool {
             && caller == crate::delivery_graph::IMPORT_CALLER
             && method == Method::POST;
     }
-    if path == crate::graph_records::NODES_PATH || path == crate::graph::EDGE_BY_ID_PATH {
+    if matches!(
+        path,
+        crate::graph_records::NODES_PATH
+            | crate::graph_records::WRITE_PATH
+            | crate::graph::EDGE_BY_ID_PATH
+    ) {
         return caller == "hub-web" && method == Method::POST;
     }
     if path == crate::meeting_grants::PATH {
@@ -308,9 +313,7 @@ pub fn route_allowed(caller: &str, method: &Method, path: &str) -> bool {
     if crate::transcripts::is_private_embedding_route(path) {
         return caller == "hub-web" && method == Method::PATCH;
     }
-    if crate::transcripts::is_private_transcript_route(path)
-        || crate::meeting_knowledge::is_route(path)
-    {
+    if crate::transcripts::is_private_transcript_route(path) {
         return caller == "hub-web" && method == Method::POST;
     }
     if caller == crate::meetings::CALLER {

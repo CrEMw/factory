@@ -62,7 +62,7 @@ pub(crate) const EDGE_PROPERTIES: &str = "
         ) then e.properties else e.properties || jsonb_build_object('state', e.state) end)";
 
 // Shape support only. Actual endpoints, membership and row policies are checked at write time.
-pub(crate) const GENERIC_EDGE_LINKABLE: &str = "
+const GENERIC_EDGE_LINKABLE: &str = "
     r.src_kind not in ('meeting_series', 'transcript', 'handoff', 'work_session', 'work_message', 'work_evidence', 'work_decision')
     and r.dst_kind not in ('meeting_series', 'transcript', 'handoff', 'work_session', 'work_message', 'work_evidence', 'work_decision')
     and (r.src_kind, r.rel, r.dst_kind) not in (
@@ -85,17 +85,31 @@ pub(crate) const GENERIC_EDGE_LINKABLE: &str = "
           and d.descriptor->'required' = 'true'::jsonb
     )";
 
+pub(crate) fn edge_linkable_catalog() -> String {
+    let evidence_shape = meeting_knowledge::ticket_evidence_shape();
+    format!(
+        "case when {evidence_shape} then not graph.scoped() and not exists (
+            select from graph.property_definition d
+            where (d.account,d.rel,d.src_kind,d.dst_kind) = (r.account,r.rel,r.src_kind,r.dst_kind)
+              and d.key not in ('capture_id','segment_index') and d.descriptor->>'storage' = 'native'
+              and d.descriptor->'required' = 'true'::jsonb
+        ) else ({GENERIC_EDGE_LINKABLE}) end"
+    )
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct NewEdgeById {
-    from: String,
-    to: String,
+    pub(crate) from: String,
+    pub(crate) to: String,
     label: String,
     expected_from_label: Option<String>,
     expected_to_label: Option<String>,
     state: Option<String>,
     name: Option<String>,
     properties: Option<Value>,
+    evidence: Option<meeting_knowledge::Cue>,
+    expected_revision: Option<i64>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -317,6 +331,16 @@ pub fn db_error(e: sqlx::Error, what: &'static str) -> AppError {
     anyhow::Error::new(e).context(what).into()
 }
 
+pub(crate) fn write_error(error: sqlx::Error, what: &'static str) -> AppError {
+    if matches!(&error, sqlx::Error::Database(cause) if cause.code().as_deref() == Some("42501")) {
+        return err(
+            StatusCode::FORBIDDEN,
+            json!({"error":"graph_write_not_authorized"}),
+        );
+    }
+    db_error(error, what)
+}
+
 async fn node_id(tx: &mut Transaction<'_, Postgres>, n: &NodeRef) -> Result<Option<i64>, AppError> {
     let id: Option<(i64,)> = sqlx::query_as(
         "select n.id from graph.node n where n.account = (select public.instance_account()) and n.kind = $1 and n.key = \
@@ -350,7 +374,11 @@ pub async fn create_edge(
 ) -> Result<(StatusCode, Json<Edge>), AppError> {
     check(&mut new)?;
     let mut tx = tx::begin(&db, &actor).await?;
-    let out = insert_edge(&mut tx, new, false).await?;
+    check_edge_shape(&mut tx, &new, "true").await?;
+    let src = edge_node_id(&mut tx, &new.src).await?;
+    let dst = edge_node_id(&mut tx, &new.dst).await?;
+    let (id, _) = insert_edge(&mut tx, src, dst, &new, false).await?;
+    let out = edge(&mut tx, id).await?.context("edge after insert")?;
     tx.commit().await.context("commit edge")?;
     Ok((StatusCode::CREATED, Json(out)))
 }
@@ -358,13 +386,8 @@ pub async fn create_edge(
 async fn check_edge_shape(
     tx: &mut Transaction<'_, Postgres>,
     new: &NewEdge,
-    require_linkable: bool,
+    support: &str,
 ) -> Result<(), AppError> {
-    let support = if require_linkable {
-        GENERIC_EDGE_LINKABLE
-    } else {
-        "true"
-    };
     let shape: Option<bool> = sqlx::query_scalar(&format!(
         "select ({support}) from graph.rel_shape r \
          where r.account = public.instance_account() and r.rel = $1 \
@@ -390,131 +413,76 @@ async fn check_edge_shape(
     }
 }
 
+async fn edge_node_id(tx: &mut Transaction<'_, Postgres>, node: &NodeRef) -> Result<i64, AppError> {
+    node_id(tx, node).await?.ok_or_else(|| {
+        err(
+            StatusCode::NOT_FOUND,
+            json!({"error": "unknown_node", "kind": node.kind, "key": node.key}),
+        )
+    })
+}
+
 async fn insert_edge(
     tx: &mut Transaction<'_, Postgres>,
-    new: NewEdge,
-    require_linkable: bool,
-) -> Result<Edge, AppError> {
-    check_edge_shape(tx, &new, require_linkable).await?;
-    let mut ids = [0i64; 2];
-    for (slot, n) in ids.iter_mut().zip([&new.src, &new.dst]) {
-        *slot = node_id(tx, n).await?.ok_or_else(|| {
-            err(
-                StatusCode::NOT_FOUND,
-                json!({"error": "unknown_node", "kind": n.kind, "key": n.key}),
-            )
-        })?;
-    }
+    src: i64,
+    dst: i64,
+    new: &NewEdge,
+    replay: bool,
+) -> Result<(i64, bool), AppError> {
+    let conflict = if replay {
+        "on conflict (account,src,rel,dst) where valid_to is null do nothing"
+    } else {
+        ""
+    };
     let evidence = new
         .evidence
         .as_ref()
         .filter(|e| !e.is_null())
         .map(Value::to_string);
-    let (id,): (i64,) = sqlx::query_as(
+    let state = new.state.as_deref().unwrap_or("confirmed");
+    let created: Option<i64> = sqlx::query_scalar(&format!(
         "insert into graph.edge (src, src_kind, rel, dst, dst_kind, state, evidence, name, properties) \
-         values ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, coalesce($9, '{}'::jsonb)) returning id",
-    )
-    .bind(ids[0])
+         values ($1, $2, $3, $4, $5, $6, $7::text::jsonb, $8, coalesce($9, '{{}}'::jsonb))
+         {conflict} returning id"
+    ))
+    .bind(src)
     .bind(&new.src.kind)
     .bind(&new.rel)
-    .bind(ids[1])
+    .bind(dst)
     .bind(&new.dst.kind)
-    .bind(new.state.as_deref().unwrap_or("confirmed"))
-    .bind(evidence)
+    .bind(state)
+    .bind(&evidence)
     .bind(new.name.as_deref())
-    .bind(new.properties)
-    .fetch_one(&mut **tx)
+    .bind(&new.properties)
+    .fetch_optional(&mut **tx)
     .instrument(telemetry::db_span("insert edge"))
     .await
-    .map_err(|e| {
-        if require_linkable
-            && matches!(&e, sqlx::Error::Database(cause) if cause.code().as_deref() == Some("42501"))
-        {
-            return err(
-                StatusCode::FORBIDDEN,
-                json!({"error":"graph_write_not_authorized"}),
-            );
-        }
-        db_error(e, "insert edge")
-    })?;
-    Ok(edge(tx, id).await?.context("edge after insert")?)
-}
-
-/// A meeting grant covers additive metadata edges of a single imported occurrence.
-async fn insert_meeting_edge(
-    tx: &mut Transaction<'_, Postgres>,
-    link: &NewEdge,
-    src: &LinkEndpoint,
-    dst: &LinkEndpoint,
-) -> Result<(Edge, bool), AppError> {
-    let occurrence = match (link.rel.as_str(), src.kind.as_str(), dst.kind.as_str()) {
-        ("attended", "person", "meeting") => dst.meeting_parent.filter(|&p| p == dst.id),
-        ("about", "meeting", "project") => src.meeting_parent.filter(|&p| p == src.id),
-        ("has_material", "meeting", "document") => src
-            .meeting_parent
-            .filter(|&p| p == src.id && dst.meeting_parent.is_none_or(|d| d == p)),
-        ("recorded_in", "meeting_action" | "meeting_decision" | "meeting_proposal", "meeting") => {
-            src.meeting_parent
-                .filter(|&p| p == dst.id && Some(p) == dst.meeting_parent)
-        }
-        ("owned_by", "meeting_action", "person") => src.meeting_parent,
-        _ => None,
-    };
-    let Some(occurrence) = occurrence else {
-        return Err(err(
-            StatusCode::FORBIDDEN,
-            json!({"error":"graph_write_not_authorized"}),
-        ));
-    };
-    if link.state.as_deref().is_some_and(|s| s != "confirmed")
-        || link.name.is_some()
-        || link.properties.as_ref().is_some_and(|p| p != &json!({}))
-    {
-        return Err(bad(
-            "meeting graph links require confirmed state and no extra metadata",
-        ));
+    .map_err(|error| write_error(error, "insert edge"))?;
+    if let Some(id) = created {
+        return Ok((id, true));
     }
-    check_edge_shape(tx, link, true).await?;
-    sqlx::query("select graph.lock_meeting_series_write()")
-        .execute(&mut **tx)
-        .await
-        .context("lock meeting graph write")?;
-    let authorized: bool = sqlx::query_scalar(
-        "select graph.meeting_knowledge_authorized(public.instance_account(), $1)",
+    let id = sqlx::query_scalar(
+        "select e.id from graph.edge e join graph.rel_shape r using (account,rel,src_kind,dst_kind)
+         where e.account = public.instance_account() and e.src = $1 and e.dst = $2 and e.rel = $3
+           and e.valid_to is null and graph.writable(e.circle_labels,e.writer_circle)
+           and e.state = case when $4 = 'confirmed' and r.needs_confirm
+                and current_setting('hub.actor_kind',true) not in ('human','seed')
+                then 'proposed' else $4 end
+           and e.evidence is not distinct from $5::text::jsonb and e.name is not distinct from $6
+           and e.properties = coalesce($7, '{}'::jsonb)",
     )
-    .bind(occurrence)
-    .fetch_one(&mut **tx)
-    .await
-    .context("check occurrence write grant")?;
-    if !authorized {
-        return Err(err(
-            StatusCode::FORBIDDEN,
-            json!({"error":"graph_write_not_authorized"}),
-        ));
-    }
-    sqlx::query("select set_config('factory.meeting_knowledge_write','on',true)")
-        .execute(&mut **tx)
-        .await
-        .context("authorize meeting graph write transaction")?;
-    let created = meeting_knowledge::add_edge(tx, src.id, &link.rel, dst.id).await?;
-    let id: i64 = sqlx::query_scalar(
-        "select id from graph.edge where account = public.instance_account()
-         and src = $1 and rel = $2 and dst = $3 and state = 'confirmed' and valid_to is null",
-    )
-    .bind(src.id)
-    .bind(&link.rel)
-    .bind(dst.id)
+    .bind(src)
+    .bind(dst)
+    .bind(&new.rel)
+    .bind(state)
+    .bind(evidence)
+    .bind(new.name.as_deref())
+    .bind(&new.properties)
     .fetch_optional(&mut **tx)
     .await
-    .context("read meeting graph link")?
-    .ok_or_else(|| {
-        err(
-            StatusCode::CONFLICT,
-            json!({"error":"meeting_link_not_confirmed"}),
-        )
-    })?;
-    let edge = edge(tx, id).await?.context("meeting link after insert")?;
-    Ok((edge, created))
+    .context("replay graph link")?
+    .ok_or_else(|| err(StatusCode::CONFLICT, json!({"error":"exists"})))?;
+    Ok((id, false))
 }
 
 pub(crate) async fn create_edge_by_id(
@@ -525,10 +493,28 @@ pub(crate) async fn create_edge_by_id(
     Json(new): Json<NewEdgeById>,
 ) -> Result<(StatusCode, Json<Value>), AppError> {
     graph_records::check_writer(&caller, &actor)?;
+    let mut tx = tx::begin(&db, &actor).await?;
+    let graph_representation = matches!(query.representation, Some(EdgeRepresentation::Graph));
+    let (created, result) = write_edge_by_id(&mut tx, new, graph_representation).await?;
+    tx.commit().await.context("commit graph link")?;
+    Ok((
+        if created {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        },
+        Json(result),
+    ))
+}
+
+pub(crate) async fn write_edge_by_id(
+    tx: &mut Transaction<'_, Postgres>,
+    new: NewEdgeById,
+    graph_representation: bool,
+) -> Result<(bool, Value), AppError> {
     if !property_graph::valid_id(&new.from) || !property_graph::valid_id(&new.to) {
         return Err(bad("invalid node id"));
     }
-    let mut tx = tx::begin(&db, &actor).await?;
     let meeting_parent = if migrations::uses_baseline() {
         "coalesce(n.meeting_parent_id,o.node_id)"
     } else {
@@ -548,7 +534,7 @@ pub(crate) async fn create_edge_by_id(
     .bind(&new.from)
     .bind(&new.to)
     .bind(migrations::uses_baseline())
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut **tx)
     .await
     .context("resolve graph link endpoints")?;
     let endpoint = |id: &str| {
@@ -559,6 +545,15 @@ pub(crate) async fn create_edge_by_id(
     };
     let src = endpoint(&new.from)?;
     let dst = endpoint(&new.to)?;
+    if matches!(
+        (src.meeting_parent, dst.meeting_parent),
+        (Some(a), Some(b)) if a != b,
+    ) {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            json!({"error":"graph_write_not_authorized"}),
+        ));
+    }
     match (
         new.expected_from_label.as_deref(),
         new.expected_to_label.as_deref(),
@@ -578,43 +573,81 @@ pub(crate) async fn create_edge_by_id(
         properties: new.properties,
     };
     check(&mut link)?;
-    let graph_representation = matches!(query.representation, Some(EdgeRepresentation::Graph));
-    let (edge, created) = if src.meeting_parent.is_some() || dst.meeting_parent.is_some() {
-        insert_meeting_edge(&mut tx, &link, src, dst).await?
-    } else {
-        (
-            insert_edge(&mut tx, link, graph_representation).await?,
-            true,
-        )
+    let parent = match src.meeting_parent.or(dst.meeting_parent) {
+        Some(parent) => Some(
+            meeting_knowledge::authorize_parent(tx, &parent.to_string(), new.expected_revision)
+                .await?,
+        ),
+        None if new.expected_revision.is_some() => {
+            return Err(bad("expected revision requires an occurrence"));
+        }
+        None => None,
     };
+    if src.kind == "ticket"
+        && dst.kind == "meeting"
+        && meeting_knowledge::is_ticket_evidence_relation(&link.rel)
+    {
+        let parent = parent
+            .as_ref()
+            .filter(|parent| dst.id == parent.id)
+            .ok_or_else(|| bad("ticket evidence requires an imported meeting occurrence"))?;
+        let cue = new
+            .evidence
+            .as_ref()
+            .ok_or_else(|| bad("ticket evidence requires a shared transcript cue"))?;
+        if link
+            .state
+            .as_deref()
+            .is_some_and(|state| state != "confirmed")
+            || link.name.is_some()
+            || link.properties.as_ref().is_some_and(|p| p != &json!({}))
+        {
+            return Err(bad("ticket evidence properties are supplied by the source"));
+        }
+        check_edge_shape(tx, &link, &edge_linkable_catalog()).await?;
+        return meeting_knowledge::write_ticket_evidence(
+            tx,
+            parent,
+            src.id,
+            &link.rel,
+            cue,
+            graph_representation,
+        )
+        .await;
+    }
+    if new.evidence.is_some() {
+        return Err(bad(
+            "shared transcript evidence is only supported for an occurrence ticket link",
+        ));
+    }
+    let replay = graph_representation || parent.is_some();
+    let support = if replay {
+        GENERIC_EDGE_LINKABLE
+    } else {
+        "true"
+    };
+    check_edge_shape(tx, &link, support).await?;
+    let (edge_id, created) = insert_edge(tx, src.id, dst.id, &link, replay).await?;
     let (id, properties): (String, Value) = sqlx::query_as(&format!(
         "select case when graph.scoped() then e.scope_id::text else e.id::text end, \
             case when $2 then {EDGE_PROPERTIES} \
                 else graph.project_properties(e.rel, e.src_kind, e.dst_kind, e.circle_labels, e.properties) end \
          from graph.edge e where e.account = public.instance_account() and e.id = $1",
     ))
-    .bind(edge.id)
+    .bind(edge_id)
     .bind(graph_representation)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await
     .context("project graph link")?;
-    tx.commit().await.context("commit graph link")?;
     let mut result = json!({
-        "id": id, "label": edge.rel, "name": edge.name.as_deref().unwrap_or(&edge.rel),
+        "id": id, "label": link.rel, "name": link.name.as_deref().unwrap_or(&link.rel),
         "from": new.from, "to": new.to, "properties": properties
     });
     if graph_representation {
-        result["from_label"] = json!(edge.src_kind);
-        result["to_label"] = json!(edge.dst_kind);
+        result["from_label"] = json!(src.kind);
+        result["to_label"] = json!(dst.kind);
     }
-    Ok((
-        if created {
-            StatusCode::CREATED
-        } else {
-            StatusCode::OK
-        },
-        Json(result),
-    ))
+    Ok((created, result))
 }
 
 pub async fn confirm_edge(

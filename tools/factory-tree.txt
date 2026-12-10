@@ -263,6 +263,7 @@ services/hub/baseline/1024_ticket_readiness.sql
 services/hub/baseline/1025_project_capacity.sql
 services/hub/baseline/1026_project_flow.sql
 services/hub/baseline/1027_occurrence_write_grants.sql
+services/hub/baseline/1028_parent_record_writes.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/pg-schema.sql

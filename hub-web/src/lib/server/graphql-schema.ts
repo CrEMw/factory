@@ -7,7 +7,7 @@ import { compatibilityMutations, compatibilityQueries } from '#lib/server/graphq
 import { recordMutations, type WritableProperty } from '#lib/server/graphql-records';
 import { decodeNodeId, encodeEdgeId, encodeNodeId, GraphId } from '#lib/server/node-id';
 
-type NodeKind = { name: string; label: string; writable?: boolean; properties: Record<string, unknown> };
+type NodeKind = { name: string; label: string; writable?: boolean; parent_writable?: boolean; properties: Record<string, unknown> };
 type EdgeShape = NodeKind & {
   from: string; to: string; single: boolean; acyclic: boolean; needs_confirm: boolean; linkable?: boolean;
 };
@@ -174,7 +174,10 @@ const typeFields = {
 };
 const NodeKindType = new GraphQLObjectType({ name: 'NodeKind', fields: {
   ...typeFields,
-  writable: { type: new GraphQLNonNull(GraphQLBoolean), resolve: (definition: NodeKind) => definition.writable === true }
+  writable: { type: new GraphQLNonNull(GraphQLBoolean), resolve: (definition: NodeKind) => definition.writable === true },
+  parentWritable: { type: new GraphQLNonNull(GraphQLBoolean),
+    description: 'The type supports creation under an authorized parent record.',
+    resolve: (definition: NodeKind) => definition.parent_writable === true }
 } });
 const EdgeShapeType = new GraphQLObjectType({ name: 'EdgeType', fields: {
   ...typeFields,
@@ -282,7 +285,7 @@ export function createGraphqlSchema(ontology: Ontology): GraphQLSchema {
     edgeKinds.push({ ...definition, needsConfirm: definition.needs_confirm, graphqlType, fields: metadata, writeFields });
   }
   const mutations = {
-    ...recordMutations(Node, Edge, scoped, editScopes.length > 0, nodeKinds.filter(kind => kind.writable === true),
+    ...recordMutations(Node, Edge, scoped, editScopes.length > 0, nodeKinds.filter(kind => kind.writable || kind.parent_writable),
       edgeKinds, async (context, id) => (await readGraphNode(context.request, id))?.label),
     ...legacyMutations
   };

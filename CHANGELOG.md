@@ -6,6 +6,18 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-10
+
+### Added
+
+- Commit related graph node and directed edge writes together through the ontology-driven `writeGraph` mutation.
+  Stable record keys and original transcript coordinates preserve graph identities on replay.
+
+### Changed
+
+- Use standard graph writes for evidence and records on imported meetings, under the existing occurrence grant and
+  source visibility policies. Migrate `addMeetingKnowledge` callers to the common contract and retire the mutation.
+
 ## [0.14.0] - 2026-12-10
 
 ### Added

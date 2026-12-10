@@ -372,7 +372,7 @@ test('a scoped schema exposes only graph operations and discoverable circles', a
   assert.deepEqual(Object.keys(schema.getQueryType()!.getFields()).sort(),
     ['changeCursor', 'edges', 'node', 'nodes', 'ontology']);
   assert.deepEqual(Object.keys(schema.getMutationType()!.getFields()).sort(),
-    ['createNode', 'linkNodes', 'updateNode']);
+    ['createNode', 'linkNodes', 'updateNode', 'writeGraph']);
   const current = createGraphqlSchema({ ...catalog, edge_types: catalog.edge_types.map(edge => ({ ...edge, linkable: true })) });
   assert.ok(current.getMutationType()!.getFields().connectNodes);
   assert.deepEqual(Object.keys(schema.getSubscriptionType()!.getFields()), ['changes']);
@@ -435,29 +435,62 @@ test('importMeeting forwards the existing meeting payload with a stable occurren
   assert.deepEqual(requests, [['PUT', `/api/meetings/planning%3Areview/${occurrence}`, snapshot]]);
 });
 
-test('addMeetingKnowledge uses the additive route with decoded endpoints and source coordinates', async () => {
+test('writeGraph uses one generic request for typed meeting evidence and batch-local endpoints', async () => {
+  const schema = createGraphqlSchema({
+    node_kinds: [...ontology.node_kinds, { name: 'Meeting Action', label: 'meeting_action', writable: true,
+      properties: { description: { type: 'string', required: true } } }],
+    edge_types: [...ontology.edge_types, { name: 'Recorded in', label: 'recorded_in',
+      from: 'meeting_action', to: 'meeting', single: false, acyclic: false, needs_confirm: false, linkable: true,
+      properties: {} }]
+  });
   const requests: unknown[][] = [];
-  const input = {
-    series_revision: 2, attendees: ['A'], projects: ['B'], document_ids: ['C'],
-    items: [{ key: 'first', kind: 'meeting_action', owner_ids: ['D'], evidence: { capture_id: 'part-2', segment_index: 11 } }]
-  };
   const context: GraphqlContext = { ...fixture(), async request(method, path, body) {
     requests.push([method, path, body]);
-    return { node_id: '14', items: [{ key: 'first', node_id: '15' }], materials: [{ node_id: '16' }] };
+    return {
+      nodes: [{ id: '14', name: 'Verify the rollout', label: 'meeting_action',
+        properties: { description: 'Check the deployed service.' } }],
+      edges: [
+        { id: '20', label: 'recorded_in', from: '14', to: '5998', from_label: 'meeting_action', to_label: 'meeting',
+          properties: {} },
+        { id: '21', label: 'discussed_in', from: '32', to: '5998', from_label: 'ticket', to_label: 'meeting',
+          properties: { segment_index: 11 } }
+      ]
+    };
   } };
-  const source = `mutation Add($input: JSON!) {
-    addMeetingKnowledge(series: "planning", occurrence: "first", input: $input)
-  }`;
-  const result = await graphql({ schema: createGraphqlSchema(ontology), contextValue: context,
-    source, variableValues: { input } });
+  const result = await graphql({ schema, contextValue: context, source: `mutation {
+    writeGraph(input: {
+      nodes: [{ label: "meeting_action", name: "Verify the rollout", key: "verify-rollout", ref: "action",
+        parent: "5VE", expectedRevision: 2, typedProperties: { meeting_action: { description: "Check the deployed service." } },
+        evidence: { captureId: "part-2", segmentIndex: 11 } }]
+      edges: [
+        { from: { ref: "action" }, to: { id: "5VE" }, label: "recorded_in", expectedRevision: 2 }
+        { from: { id: "010" }, to: { id: "5VE" }, label: "discussed_in", expectedRevision: 2,
+          evidence: { captureId: "part-2", segmentIndex: 11 } }
+      ]
+    }) {
+      nodes { id label ... on MeetingAction { description } }
+      edges { id label from to ... on DiscussedInTicketToMeetingEdge { segmentIndex } }
+    }
+  }` });
   assert.equal(result.errors, undefined);
-  assert.deepEqual(JSON.parse(JSON.stringify(result.data)), { addMeetingKnowledge: {
-    nodeId: 'e', items: [{ key: 'first', nodeId: 'f' }], materials: [{ nodeId: 'g' }]
+  assert.deepEqual(JSON.parse(JSON.stringify(result.data)), { writeGraph: {
+    nodes: [{ id: 'e', label: 'meeting_action', description: 'Check the deployed service.' }],
+    edges: [
+      { id: 'M', label: 'recorded_in', from: 'e', to: '5ve' },
+      { id: 'N', label: 'discussed_in', from: '010', to: '5ve', segmentIndex: 11 }
+    ]
   } });
-  assert.deepEqual(requests, [['POST', '/api/meetings/planning/first/knowledge', {
-    ...input, attendees: ['10'], projects: ['11'], document_ids: ['12'],
-    items: [{ ...input.items[0], owner_ids: ['13'] }]
+  assert.deepEqual(requests, [['POST', '/api/property-graph/write', {
+    nodes: [{ label: 'meeting_action', name: 'Verify the rollout', key: 'verify-rollout', ref: 'action', parent: '5998',
+      properties: { description: 'Check the deployed service.' }, expected_revision: 2,
+      evidence: { capture_id: 'part-2', segment_index: 11 } }],
+    edges: [
+      { from: { ref: 'action' }, to: { id: '5998' }, label: 'recorded_in', expected_revision: 2 },
+      { from: { id: '32' }, to: { id: '5998' }, label: 'discussed_in', expected_revision: 2,
+        evidence: { capture_id: 'part-2', segment_index: 11 } }
+    ]
   }]]);
+  assert.equal(Object.hasOwn(schema.getMutationType()!.getFields(), 'addMeetingKnowledge'), false);
 });
 
 test('only global graph administrators get the occurrence grant mutation', async () => {

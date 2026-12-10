@@ -92,6 +92,10 @@ supplied properties and keeps omitted values. The Hub checks the target shape, r
 when writing. The `writable` and `linkable` catalog fields help clients choose an operation. The result uses the same
 typed `Node` or `Edge` as a graph read.
 
+Use `writeGraph(input:)` to create nodes and connect edges in one transaction. Each new node needs a stable `key`.
+Give a node a batch-local `ref` to use it as an edge endpoint in the same mutation. Each endpoint takes either a
+graph `id` or a local `ref`. `writeGraph` uses the same property declarations and returns typed `nodes` and `edges`.
+
 Domain modules and source adapters own canonical values, relationships, and business rules. The ontology declares
 public types, relationship shapes, field types, and access rules. Property metadata distinguishes `NATIVE` values
 supplied by a module from `PROPERTIES` stored on graph records. The generator publishes both using the same read path.
@@ -335,20 +339,45 @@ local cue index. Private captures have independent timelines.
 
 #### Additive meeting knowledge
 
-A signed-in meeting reader with an active occurrence grant can use the regular graph operations for
-`attended`, `about`, `has_material`, `recorded_in` and `owned_by` on visible meeting records. The existing
-`addMeetingKnowledge(series:, occurrence:, input:)` operation supports atomic additions based on the transcript.
-Supply the current `series_revision` and any of `attendees` (person IDs), `projects` (project IDs), `document_ids`,
-`materials` (`title` and `url`), `ticket_links`, or `items`. Use Crockford IDs for graph references.
-A ticket link takes a `legacy_id`, a meeting `relation`, and `evidence` with the original part `capture_id` and
-zero-based `segment_index`. An item takes `kind`, a stable `key`, `title`, `description` and the same evidence.
-An action can include `owner_ids`, and a proposal can include `status`. The declared ontology controls the relations.
-Each item retains its original cue fingerprint. Its graph properties report `source_evidence_current: false`
-when a later import changes or removes that cue.
+A signed-in meeting reader with an active occurrence grant in project mode can use `createNode`, `connectNodes`
+and `writeGraph` through MCP `mutate`. Use `writeGraph` for a batch that must commit together. Read the meeting and
+ticket graph IDs before writing. Use the current `series_revision` from `meetingSeries` as `expectedRevision` for
+writes to the imported occurrence. For evidence, use `captureId` and `segmentIndex` from the original shared
+transcript part and its zero-based cue index.
 
-Meeting items and URL references inherit the current series reader access. Replaying a request reuses the same
-records and evidence. Reusing an item key with different content fails the batch. The operation reads the shared
-transcript to validate evidence and leaves the imported snapshot, private captures and installation-owned series registration intact.
+```graphql
+mutation RecordMeetingEvidence($meeting: ID!, $ticket: ID!, $revision: Int!, $capture: String!) {
+  writeGraph(input: {
+    nodes: [{
+      label: "meeting_action", name: "Verify the rollout", key: "verify-rollout", ref: "action"
+      parent: $meeting, expectedRevision: $revision
+      typedProperties: { meeting_action: { description: "Check the deployed service." } }
+      evidence: { captureId: $capture, segmentIndex: 11 }
+    }]
+    edges: [
+      { from: { ref: "action" }, to: { id: $meeting }, label: "recorded_in", expectedRevision: $revision }
+      { from: { id: $ticket }, to: { id: $meeting }, label: "discussed_in", expectedRevision: $revision
+        evidence: { captureId: $capture, segmentIndex: 11 } }
+    ]
+  }) {
+    nodes { id label name }
+    edges { id label from to }
+  }
+}
+```
+
+The installed ontology defines which labels, relations and fields the caller can use. Connect person to meeting
+with `attended`, meeting to project with `about`, meeting to document with `has_material`, and an action to its
+owner with `owned_by`. Use the meeting graph ID as `parent` on new items and URL references to inherit the current
+series reader access. A URL reference stores `url` on a `document` node and uses
+`material:` followed by the lowercase SHA-256 of the UTF-8 URL as its key.
+
+Clients migrating from `addMeetingKnowledge` can submit the same records through `writeGraph`. Resolve a legacy
+ticket key to its graph ID and reuse existing item keys and original evidence coordinates.
+
+Replaying the same request reuses the records and evidence. Reusing an item key with different content fails the
+batch. Each item retains its original cue fingerprint. Its graph properties report `source_evidence_current: false`
+when a later import changes or removes that cue. The write validates evidence against the shared transcript.
 
 In project mode, a global graph administrator who already reads the meeting can call
 `setMeetingWriteGrant(meeting:, person:, enabled:)` through MCP `mutate`. Use the meeting and person Crockford

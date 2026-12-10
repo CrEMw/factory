@@ -1,5 +1,7 @@
 //! Generic records are writable only for node kinds enabled by the installation owner.
 
+use std::collections::HashMap;
+
 use anyhow::Context;
 use axum::{
     Extension, Json,
@@ -8,17 +10,18 @@ use axum::{
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
-use sqlx::{PgPool, types::Json as DbJson};
+use sqlx::{PgPool, Postgres, Transaction, types::Json as DbJson};
 
 use crate::{
     AppError, bad,
     callers::Caller,
-    graph, handoffs, logins,
+    graph, handoffs, logins, meeting_knowledge,
     tx::{self, Actor},
 };
 
 pub(crate) const NODES_PATH: &str = "/api/property-graph/nodes";
 pub(crate) const NODE_PATH: &str = "/api/property-graph/nodes/{id}";
+pub(crate) const WRITE_PATH: &str = "/api/property-graph/write";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,6 +32,53 @@ pub(crate) struct CreateNode {
     properties: Map<String, Value>,
     circle_labels: Option<Vec<String>>,
     writer_circle: Option<String>,
+    key: Option<String>,
+    parent: Option<String>,
+    expected_revision: Option<i64>,
+    evidence: Option<meeting_knowledge::Cue>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GraphWrite {
+    #[serde(default)]
+    nodes: Vec<BatchNode>,
+    #[serde(default)]
+    edges: Vec<BatchEdge>,
+}
+
+#[derive(Deserialize)]
+struct BatchNode {
+    r#ref: Option<String>,
+    #[serde(flatten)]
+    fields: Map<String, Value>,
+}
+
+#[derive(Deserialize)]
+struct BatchEdge {
+    from: Endpoint,
+    to: Endpoint,
+    #[serde(flatten)]
+    fields: Map<String, Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum Endpoint {
+    Id(String),
+    Ref(String),
+}
+
+impl Endpoint {
+    fn resolve(self, refs: &HashMap<String, String>) -> Result<String, AppError> {
+        match self {
+            Self::Id(id) => Ok(id),
+            Self::Ref(key) => refs
+                .get(&key)
+                .cloned()
+                .ok_or_else(|| bad("unknown batch node reference")),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -56,6 +106,12 @@ pub(crate) struct NodeRecord {
     properties: Value,
 }
 
+#[derive(Serialize)]
+pub(crate) struct GraphWriteResult {
+    nodes: Vec<NodeRecord>,
+    edges: Vec<Value>,
+}
+
 pub(crate) fn check_writer(caller: &Caller, actor: &Actor) -> Result<(), AppError> {
     let verified = logins::login_user(actor).is_some_and(|id| {
         (1..=128).contains(&id.len())
@@ -79,6 +135,77 @@ fn check_name(name: &str) -> Result<(), AppError> {
     Ok(())
 }
 
+fn valid_key(key: &str) -> bool {
+    (1..=128).contains(&key.len())
+        && key
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b':' | b'.' | b'+'))
+        && !matches!(key, "." | "..")
+}
+
+fn evidence_property(key: &str) -> bool {
+    matches!(
+        key,
+        "source_capture_id"
+            | "source_segment_index"
+            | "source_cue_sha256"
+            | "source_evidence_current"
+            | "start_ms"
+    )
+}
+
+const WRITABLE_NODE_LABEL: AppError =
+    AppError::Client(StatusCode::FORBIDDEN, "graph label is not writable");
+
+pub(crate) async fn write_graph(
+    State(db): State<PgPool>,
+    Extension(caller): Extension<Caller>,
+    actor: Actor,
+    Json(input): Json<GraphWrite>,
+) -> Result<Json<GraphWriteResult>, AppError> {
+    check_writer(&caller, &actor)?;
+    if !(1..=100).contains(&(input.nodes.len() + input.edges.len())) {
+        return Err(bad("expected 1 to 100 graph records"));
+    }
+    let mut tx = tx::begin(&db, &actor).await?;
+    let mut refs = HashMap::new();
+    let mut nodes = Vec::new();
+    let mut edges = Vec::new();
+    for node in input.nodes {
+        let fields: CreateNode = serde_json::from_value(Value::Object(node.fields))
+            .map_err(|_| bad("invalid graph node input"))?;
+        if fields.key.is_none() || fields.label == handoffs::KIND {
+            return Err(bad(
+                "batch nodes require a stable key and must support record creation",
+            ));
+        }
+        if node
+            .r#ref
+            .as_ref()
+            .is_some_and(|key| !valid_key(key) || refs.contains_key(key))
+        {
+            return Err(bad("invalid or duplicate batch node reference"));
+        }
+        let (_, record) = write_node(&mut tx, fields).await?;
+        if let Some(key) = node.r#ref {
+            refs.insert(key, record.id.clone());
+        }
+        nodes.push(record);
+    }
+    for mut edge in input.edges {
+        edge.fields
+            .insert("from".into(), Value::String(edge.from.resolve(&refs)?));
+        edge.fields
+            .insert("to".into(), Value::String(edge.to.resolve(&refs)?));
+        let fields = serde_json::from_value(Value::Object(edge.fields))
+            .map_err(|_| bad("invalid graph edge input"))?;
+        let (_, record) = graph::write_edge_by_id(&mut tx, fields, true).await?;
+        edges.push(record);
+    }
+    tx.commit().await.context("commit graph write")?;
+    Ok(Json(GraphWriteResult { nodes, edges }))
+}
+
 pub(crate) async fn create_node(
     State(db): State<PgPool>,
     Extension(caller): Extension<Caller>,
@@ -86,13 +213,17 @@ pub(crate) async fn create_node(
     Json(input): Json<CreateNode>,
 ) -> Result<(StatusCode, Json<NodeRecord>), AppError> {
     check_writer(&caller, &actor)?;
-    if !graph::valid_word(&input.label) {
-        return Err(bad("invalid graph label"));
-    }
-    check_name(&input.name)?;
     if input.label == handoffs::KIND {
+        check_name(&input.name)?;
         if input.circle_labels.is_some() || input.writer_circle.is_some() {
             return Err(bad("handoff scope comes from its ticket"));
+        }
+        if input.key.is_some()
+            || input.parent.is_some()
+            || input.evidence.is_some()
+            || input.expected_revision.is_some()
+        {
+            return Err(bad("handoff identity comes from its domain properties"));
         }
         let (created, record) = handoffs::queue(&db, &actor, &input.name, input.properties).await?;
         return Ok((
@@ -105,26 +236,114 @@ pub(crate) async fn create_node(
         ));
     }
     let mut tx = tx::begin(&db, &actor).await?;
-    let node = sqlx::query_as(
-        "insert into graph.node (account, kind, key, name, properties, circle_labels, writer_circle) \
-         select p.account, p.kind, gen_random_uuid()::text, $2, $3, \
-            coalesce($4,k.circle_labels), coalesce($5,k.writer_circle) \
-         from graph.node_write_policy p join graph.node_kind k using (account,kind) \
-         where p.account = public.instance_account() and p.kind = $1 and graph.visible(k.circle_labels) \
-         returning case when graph.scoped() then scope_id::text else id::text end as id, name, kind as label, \
-            graph.project_properties(kind, null, null, circle_labels, properties) as properties",
+    let (created, node) = write_node(&mut tx, input).await?;
+    tx.commit().await.context("commit graph record creation")?;
+    Ok((
+        if created {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        },
+        Json(node),
+    ))
+}
+
+async fn write_node(
+    tx: &mut Transaction<'_, Postgres>,
+    mut input: CreateNode,
+) -> Result<(bool, NodeRecord), AppError> {
+    if !graph::valid_word(&input.label) {
+        return Err(bad("invalid graph label"));
+    }
+    check_name(&input.name)?;
+    if input.key.as_deref().is_some_and(|key| !valid_key(key)) {
+        return Err(bad("invalid stable graph key"));
+    }
+    let parent = prepare_parent(tx, &mut input).await?;
+    let (labels, writer, key): (Option<Vec<String>>, Option<String>, String) = sqlx::query_as(
+        "select coalesce($2,k.circle_labels), coalesce($3,k.writer_circle), \
+            case when $4::text is null then gen_random_uuid()::text \
+                when $5::bigint is not null then 'meeting:' || $5 || ':' || $4 \
+                when graph.scoped() then 'record:' || graph.scope_writer(coalesce($3,k.writer_circle)) || ':' || $4 \
+                else 'record:' || $4 end \
+         from graph.node_kind k where k.account = public.instance_account() and k.kind = $1 \
+           and graph.visible(k.circle_labels) and graph.writable(coalesce($2,k.circle_labels), coalesce($3,k.writer_circle)) \
+           and case when $5 is not null then graph.node_parent_writable_kind(k.account,k.kind) \
+                else exists (select from graph.node_write_policy p where (p.account,p.kind) = (k.account,k.kind)) end",
     )
-    .bind(input.label)
-    .bind(input.name)
-    .bind(DbJson(input.properties))
+    .bind(&input.label)
     .bind(input.circle_labels)
     .bind(input.writer_circle)
-    .fetch_optional(&mut *tx)
-    .await
-    .context("create graph record")?
-    .ok_or(AppError::Client(StatusCode::FORBIDDEN, "graph label is not writable"))?;
-    tx.commit().await.context("commit graph record creation")?;
-    Ok((StatusCode::CREATED, Json(node)))
+    .bind(input.key)
+    .bind(parent)
+    .fetch_optional(&mut **tx).await.context("resolve writable graph label")?
+    .ok_or(WRITABLE_NODE_LABEL)?;
+
+    let properties = DbJson(input.properties);
+    let projected_evidence = meeting_knowledge::GRAPH_EVIDENCE_PROPERTIES;
+    let record = format!(
+        "case when graph.scoped() then scope_id::text else id::text end as id, \
+        name, kind as label, graph.project_properties(kind, null, null, circle_labels, \
+        properties || ({projected_evidence})) as properties"
+    );
+    let node = sqlx::query_as(&format!(
+        "insert into graph.node as n (kind,key,name,properties,circle_labels,writer_circle,meeting_parent_id) \
+         values ($1,$2,$3,$4,$5,$6,$7) on conflict (account,kind,key) do nothing returning {record}"
+    ))
+    .bind(&input.label).bind(&key).bind(&input.name).bind(&properties).bind(&labels).bind(&writer).bind(parent)
+    .fetch_optional(&mut **tx).await
+    .map_err(|error| graph::write_error(error, "create graph record"))?;
+    if let Some(node) = node {
+        return Ok((true, node));
+    }
+    let node = sqlx::query_as(&format!(
+        "select {record} from graph.node n where account = public.instance_account() and kind = $1 and key = $2 \
+         and retired_at is null and name = $3 and properties = $4 \
+         and (not graph.scoped() or (graph.scope_labels(circle_labels) @> graph.scope_labels($5) \
+            and graph.scope_labels(circle_labels) <@ graph.scope_labels($5) and graph.scope_writer(writer_circle) = graph.scope_writer($6))) \
+         and graph.writable(circle_labels,writer_circle) and meeting_parent_id is not distinct from $7"
+    ))
+    .bind(input.label).bind(key).bind(input.name).bind(properties).bind(labels).bind(writer).bind(parent)
+    .fetch_optional(&mut **tx).await.context("replay graph record creation")?
+    .ok_or(AppError::Client(StatusCode::CONFLICT, "graph key already exists with different content or scope"))?;
+    Ok((false, node))
+}
+
+async fn prepare_parent(
+    tx: &mut Transaction<'_, Postgres>,
+    input: &mut CreateNode,
+) -> Result<Option<i64>, AppError> {
+    let Some(parent) = input.parent.as_deref() else {
+        if input.evidence.is_some() || input.expected_revision.is_some() {
+            return Err(bad("evidence and expected revision require a parent"));
+        }
+        return Ok(None);
+    };
+    if input.circle_labels.is_some() || input.writer_circle.is_some() || input.key.is_none() {
+        return Err(bad(
+            "a parent requires a stable key and supplies the record's access scope",
+        ));
+    }
+    if input.properties.keys().any(|key| evidence_property(key)) {
+        return Err(bad("transcript evidence fields are supplied by the source"));
+    }
+    let revision = input
+        .expected_revision
+        .filter(|revision| *revision > 0)
+        .ok_or_else(|| bad("the current parent revision is required"))?;
+    let parent = meeting_knowledge::authorize_parent(tx, parent, Some(revision)).await?;
+    meeting_knowledge::validate_record(
+        &input.label,
+        input.key.as_deref().unwrap(),
+        &input.properties,
+        input.evidence.is_some(),
+    )?;
+    if let Some(evidence) = &input.evidence {
+        input
+            .properties
+            .extend(meeting_knowledge::cue_properties(tx, &parent, evidence).await?);
+    }
+    Ok(Some(parent.id))
 }
 
 pub(crate) async fn patch_node(
@@ -307,13 +526,12 @@ mod pg_tests {
             State(db.clone()),
             Extension(Caller("hub-web".into())),
             actor("human", "user:record-writer"),
-            Json(CreateNode {
-                label: created.label.clone(),
-                name: "Reviewer".into(),
-                properties: Map::from_iter([("rank".into(), json!(4))]),
-                circle_labels: None,
-                writer_circle: None,
-            }),
+            Json(
+                serde_json::from_value(
+                    json!({"label":created.label,"name":"Reviewer","properties":{"rank":4}}),
+                )
+                .unwrap(),
+            ),
         )
         .await
         .unwrap();
@@ -382,13 +600,12 @@ mod pg_tests {
             State(db.clone()),
             Extension(Caller("hub-web".into())),
             actor("human", "user:record-writer"),
-            Json(CreateNode {
-                label: created.label.clone(),
-                name: "Third record".into(),
-                properties: Map::from_iter([("rank".into(), json!(5))]),
-                circle_labels: None,
-                writer_circle: None,
-            }),
+            Json(
+                serde_json::from_value(
+                    json!({"label":created.label,"name":"Third record","properties":{"rank":5}}),
+                )
+                .unwrap(),
+            ),
         )
         .await
         .unwrap();
@@ -444,6 +661,31 @@ mod pg_tests {
             .await
             .unwrap();
         assert_eq!(stored, updated.properties);
+
+        let batch = |relation: &str, rank| {
+            write_graph(
+                State(db.clone()),
+                Extension(Caller("hub-web".into())),
+                actor("human", "user:record-writer"),
+                Json(serde_json::from_value(json!({
+                    "nodes":[{"ref":"note","key":"atomic+note","label":created.label,"name":"Atomic note","properties":{"rank":rank}}],
+                    "edges":[{"from":{"ref":"note"},"to":{"id":created.id},"label":relation}]
+                })).unwrap()),
+            )
+        };
+        assert!(batch("unregistered_link", 6).await.is_err());
+        let rolled_back: bool = sqlx::query_scalar(
+            "select exists(select from graph.node where kind='record_api_fixture' and key='record:atomic+note')",
+        ).fetch_one(&owner).await.unwrap();
+        assert!(!rolled_back);
+        let Json(initial) = batch("reviewed_by", 6).await.unwrap();
+        let Json(replay) = batch("reviewed_by", 6).await.unwrap();
+        assert_eq!(initial.nodes[0].id, replay.nodes[0].id);
+        assert_eq!(initial.edges[0]["id"], replay.edges[0]["id"]);
+        assert!(matches!(
+            batch("reviewed_by", 7).await,
+            Err(AppError::Client(StatusCode::CONFLICT, _))
+        ));
 
         let forbidden = create_node(
             State(db.clone()),
