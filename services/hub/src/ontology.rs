@@ -48,6 +48,7 @@ pub(crate) async fn get(
                             where graph.writable(graph.scope_labels(n.circle_labels) || array[c.id], c.id)
                         )
                     ),
+                    'parent_writable', {parent_writable},
                     'properties', coalesce((
                         select jsonb_object_agg(p.key, p.descriptor)
                         from graph.property_definition p
@@ -82,7 +83,12 @@ pub(crate) async fn get(
             )
         )
         "#,
-        linkable = crate::graph::GENERIC_EDGE_LINKABLE,
+        linkable = crate::graph::edge_linkable_catalog(),
+        parent_writable = if crate::migrations::uses_baseline() {
+            "graph.node_parent_writable_kind(n.account,n.kind)"
+        } else {
+            "false"
+        },
     ))
     .fetch_one(&mut *tx)
     .instrument(telemetry::db_span("select ontology catalog"))
@@ -207,15 +213,14 @@ mod pg_tests {
         assert_eq!(blocks["acyclic"], true);
         assert_eq!(blocks["linkable"], true);
         assert!(blocks["properties"].is_object());
-        for label in [
-            "contains",
-            "has_transcript",
-            "in_repository",
-            "tracks",
-            "discussed_in",
-        ] {
+        for label in ["contains", "has_transcript", "in_repository", "tracks"] {
             let shape = edges.iter().find(|row| row["label"] == label).unwrap();
             assert_eq!(shape["linkable"], false, "{label}");
         }
+        let evidence = edges
+            .iter()
+            .find(|row| row["label"] == "discussed_in")
+            .unwrap();
+        assert_eq!(evidence["linkable"], true);
     }
 }

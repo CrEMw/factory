@@ -4,6 +4,7 @@ use axum::{
     http::{Request, StatusCode},
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tower::ServiceExt;
 
@@ -11,7 +12,7 @@ use crate::{app, callers, ticket_seed, tx};
 
 const SERIES: &str = "knowledge-route-fixture";
 const OCCURRENCE: &str = "/api/meetings/knowledge-route-fixture/occurrence";
-const KNOWLEDGE: &str = "/api/meetings/knowledge-route-fixture/occurrence/knowledge";
+const WRITE: &str = crate::graph_records::WRITE_PATH;
 const IMPORTER: &str = "knowledge-fixture-importer";
 const READER: &str = "knowledge-fixture-reader";
 const OUTSIDER: &str = "knowledge-fixture-outsider";
@@ -75,12 +76,17 @@ async fn meeting_knowledge_retries_preserve_source_and_access() {
         .await
         .unwrap();
     sqlx::raw_sql(
-        "insert into graph.node_kind (kind) values ('meeting_action'), ('meeting_decision'), ('meeting_proposal')
+        "insert into graph.node_kind (kind) values
+           ('meeting_action'), ('meeting_decision'), ('meeting_proposal'), ('knowledge_fixture_fact')
            on conflict do nothing;
+         insert into graph.node_write_policy (kind) values ('knowledge_fixture_fact');
+         insert into graph.property_definition (node_kind,key,descriptor) values
+           ('knowledge_fixture_fact','rank','{\"type\":\"integer\",\"required\":true}');
          insert into graph.rel_shape (rel,src_kind,dst_kind) values
            ('attended','person','meeting'), ('about','meeting','project'), ('has_material','meeting','document'),
            ('recorded_in','meeting_action','meeting'), ('recorded_in','meeting_decision','meeting'),
            ('recorded_in','meeting_proposal','meeting'), ('owned_by','meeting_action','person'),
+           ('captured_at','knowledge_fixture_fact','meeting'),
            ('knowledge_material_ref','document','document') on conflict do nothing;",
     )
     .execute(&mut *setup)
@@ -242,16 +248,37 @@ async fn meeting_knowledge_retries_preserve_source_and_access() {
     let source_before = stored_snapshot(&owner).await;
     assert_eq!(source_before["captures"].as_array().unwrap().len(), 2);
 
-    let add = |user, body| request(&app, "POST", KNOWLEDGE, user, body);
+    let add = |user, body| request(&app, "POST", WRITE, user, body);
     let cue = json!({"capture_id":"knowledge-shared","segment_index":1});
+    let material_url = "https://example.com/knowledge-deck";
+    let material_key = format!("material:{:x}", Sha256::digest(material_url.as_bytes()));
     let payload = json!({
-        "series_revision":2, "attendees":[person], "projects":[project], "document_ids":[existing_doc],
-        "materials":[{"title":"Fixture New Material","url":"https://example.com/knowledge-deck"}],
-        "ticket_links":[{"legacy_id":"KNOW-FIXTURE-1","relation":"mentioned_in","evidence":cue}],
-        "items":[
-            {"kind":"meeting_action","key":"action","title":"Fixture Action","description":"Verify the record","evidence":cue,"owner_ids":[person,co_owner]},
-            {"kind":"meeting_decision","key":"decision","title":"Fixture Decision","description":"Use this shared cue","evidence":cue},
-            {"kind":"meeting_proposal","key":"proposal","title":"Fixture Proposal","description":"Try for one sprint","evidence":cue,"status":"Proposed"}
+        "nodes":[
+            {"ref":"action","label":"meeting_action","key":"action","name":"Fixture Action","parent":meeting,"expected_revision":2,
+             "properties":{"description":"Verify the record"},"evidence":cue},
+            {"ref":"decision","label":"meeting_decision","key":"decision","name":"Fixture Decision","parent":meeting,"expected_revision":2,
+             "properties":{"description":"Use this shared cue"},"evidence":cue},
+            {"ref":"proposal","label":"meeting_proposal","key":"proposal","name":"Fixture Proposal","parent":meeting,"expected_revision":2,
+             "properties":{"description":"Try for one sprint","status":"Proposed"},"evidence":cue},
+            {"ref":"material","label":"document","key":material_key,"name":"Fixture New Material","parent":meeting,"expected_revision":2,
+             "properties":{"url":material_url}},
+            {"ref":"fact","label":"knowledge_fixture_fact","key":"fact","name":"Fact from this occurrence","parent":meeting,
+             "expected_revision":2,"properties":{"rank":3}}
+        ],
+        "edges":[
+            {"from":{"id":person},"to":{"id":meeting},"label":"attended"},
+            {"from":{"id":meeting},"to":{"id":project},"label":"about"},
+            {"from":{"id":meeting},"to":{"id":existing_doc},"label":"has_material"},
+            {"from":{"id":meeting},"to":{"ref":"material"},"label":"has_material"},
+            {"from":{"ref":"action"},"to":{"id":meeting},"label":"recorded_in"},
+            {"from":{"ref":"decision"},"to":{"id":meeting},"label":"recorded_in"},
+            {"from":{"ref":"proposal"},"to":{"id":meeting},"label":"recorded_in"},
+            {"from":{"ref":"action"},"to":{"id":person},"label":"owned_by"},
+            {"from":{"ref":"action"},"to":{"id":co_owner},"label":"owned_by"},
+            {"from":{"id":existing_evidence["from"]},"to":{"id":meeting},"label":"mentioned_in","evidence":cue},
+            {"from":{"id":existing_evidence["from"]},"to":{"id":meeting},"label":"discussed_in",
+             "evidence":{"capture_id":"knowledge-shared","segment_index":0}},
+            {"from":{"ref":"fact"},"to":{"id":meeting},"label":"captured_at"}
         ]
     });
     for (actor, expected) in [
@@ -262,36 +289,44 @@ async fn meeting_knowledge_retries_preserve_source_and_access() {
         assert_eq!(add(actor, payload.clone()).await.0, expected);
     }
     let mut stale = payload.clone();
-    stale["series_revision"] = json!(1);
+    stale["nodes"][0]["expected_revision"] = json!(1);
     assert_eq!(add(Some(IMPORTER), stale).await.0, StatusCode::CONFLICT);
     assert_eq!(read(edge_path.clone(), READER).await, initial);
 
     let first = add(Some(IMPORTER), payload.clone()).await;
     assert_eq!(first.0, StatusCode::OK, "{}", first.1);
-    assert_eq!(first.1["node_id"], meeting);
-    assert_eq!(first.1["ticket_links"], 1);
+    assert_eq!(first.1["edges"][10], *existing_evidence);
     assert_eq!(add(Some(IMPORTER), payload.clone()).await, first);
     let mut changed_replay = payload;
-    changed_replay["items"][0]["description"] = json!("Different content for the same key");
+    changed_replay["nodes"][0]["properties"]["description"] =
+        json!("Different content for the same key");
     assert_eq!(
         add(Some(IMPORTER), changed_replay).await.0,
         StatusCode::CONFLICT
     );
-    let item_ids: Vec<&str> = first.1["items"]
+    let item_ids: Vec<&str> = first.1["nodes"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|record| record["node_id"].as_str().unwrap())
+        .take(3)
+        .map(|record| record["id"].as_str().unwrap())
         .collect();
     assert_eq!(item_ids.len(), 3);
-    let material = first.1["materials"][0]["node_id"].as_str().unwrap();
+    let material = first.1["nodes"][3]["id"].as_str().unwrap();
+    let fact = first.1["nodes"][4]["id"].as_str().unwrap();
+    let fact_path = format!("/api/property-graph?kind=node&id={fact}");
+    assert_eq!(
+        read(fact_path.clone(), READER).await["items"][0]["properties"]["rank"],
+        3
+    );
+    assert_eq!(read(fact_path, OUTSIDER).await["total"], 0);
 
     let after = read(edge_path.clone(), READER).await;
     let links = after["items"].as_array().unwrap();
     assert!(links.contains(existing_evidence));
     assert_eq!(
         after["total"].as_u64().unwrap(),
-        initial["total"].as_u64().unwrap() + 8
+        initial["total"].as_u64().unwrap() + 9
     );
     for (relation, from, to) in [
         ("attended", person, meeting),
@@ -301,6 +336,7 @@ async fn meeting_knowledge_retries_preserve_source_and_access() {
         ("recorded_in", item_ids[0], meeting),
         ("recorded_in", item_ids[1], meeting),
         ("recorded_in", item_ids[2], meeting),
+        ("captured_at", fact, meeting),
         (
             "mentioned_in",
             existing_evidence["from"].as_str().unwrap(),
@@ -351,7 +387,7 @@ async fn meeting_knowledge_retries_preserve_source_and_access() {
     );
     assert_eq!(read(material_path, OUTSIDER).await["total"], 0);
     let material_link = json!({"from":material,"to":existing_doc,"label":"knowledge_material_ref"});
-    let legacy = request(
+    let added_material_link = request(
         &app,
         "POST",
         "/api/property-graph/edges",
@@ -359,26 +395,26 @@ async fn meeting_knowledge_retries_preserve_source_and_access() {
         material_link.clone(),
     )
     .await;
-    assert_eq!(legacy.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        added_material_link.0,
+        StatusCode::CREATED,
+        "{}",
+        added_material_link.1
+    );
     let canonical = request(
         &app,
         "POST",
         "/api/property-graph/edges?representation=graph",
         Some(IMPORTER),
-        material_link,
+        material_link.clone(),
     )
     .await;
-    assert_eq!(
-        canonical,
-        (
-            StatusCode::FORBIDDEN,
-            json!({"error":"graph_write_not_authorized"})
-        )
-    );
+    assert_eq!(canonical.0, StatusCode::OK, "{}", canonical.1);
+    assert_eq!(canonical.1["id"], added_material_link.1["id"]);
     assert_eq!(
         read(
             "/api/property-graph?kind=edge&label=knowledge_material_ref".into(),
-            IMPORTER
+            OUTSIDER
         )
         .await["total"],
         0
@@ -394,12 +430,14 @@ async fn meeting_knowledge_retries_preserve_source_and_access() {
 
     let private_cue = json!({"capture_id":private.1["capture_id"],"segment_index":0});
     let rolled_back = add(Some(IMPORTER), json!({
-        "series_revision":2,
-        "materials":[{"title":"Discard this material","url":"https://example.com/knowledge-discard"}],
-        "items":[
-            {"kind":"meeting_action","key":"rollback-valid","title":"Discard this action","description":"Valid first item","evidence":cue},
-            {"kind":"meeting_decision","key":"rollback-private","title":"Reject this private cue","description":"Invalid second item","evidence":private_cue}
-        ]
+        "nodes":[
+            {"ref":"rollback","label":"meeting_action","key":"rollback-valid","name":"Discard this action","parent":meeting,
+             "expected_revision":2,"properties":{"description":"Valid first item"},"evidence":cue}
+        ],
+        "edges":[
+            {"from":{"ref":"rollback"},"to":{"id":meeting},"label":"recorded_in"},
+            {"from":{"id":existing_evidence["from"]},"to":{"id":meeting},"label":"discussed_in","evidence":private_cue}
+        ],
     })).await;
     assert_eq!(rolled_back.0, StatusCode::BAD_REQUEST, "{}", rolled_back.1);
     assert_eq!(read(edge_path.clone(), READER).await, after);
@@ -410,7 +448,7 @@ async fn meeting_knowledge_retries_preserve_source_and_access() {
             .fetch_one(&owner)
             .await
             .unwrap();
-    assert_eq!(children, 4);
+    assert_eq!(children, 5);
     assert_eq!(stored_snapshot(&owner).await, source_before);
 
     snapshot["series_revision"] = json!(2);
@@ -543,7 +581,7 @@ async fn meeting_knowledge_retries_preserve_source_and_access() {
     for invalid_link in [
         json!({"from":co_owner,"to":other_id,"label":"attended"}),
         json!({"from":item_ids[0],"to":other_id,"label":"recorded_in"}),
-        json!({"from":existing_evidence["from"],"to":meeting,"label":"discussed_in","properties":private_cue}),
+        json!({"from":fact,"to":other_id,"label":"captured_at"}),
     ] {
         assert_eq!(
             request(&app, "POST", graph_links, Some(IMPORTER), invalid_link)
@@ -552,6 +590,17 @@ async fn meeting_knowledge_retries_preserve_source_and_access() {
             StatusCode::FORBIDDEN
         );
     }
+    let fake_evidence = json!({"from":existing_evidence["from"],"to":meeting,"label":"discussed_in",
+        "evidence":cue,"properties":{"source":"forged"}});
+    assert_eq!(
+        request(&app, "POST", graph_links, Some(IMPORTER), fake_evidence)
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(request(&app, "POST", graph_links, Some(IMPORTER),
+        json!({"from":existing_evidence["from"],"to":meeting,"label":"discussed_in","evidence":private_cue})).await.0,
+        StatusCode::BAD_REQUEST);
     assert_eq!(stored_snapshot(&owner).await, source_before_graph_links);
 
     snapshot["captures"][0]["segments"][1]["speaker"] = json!("A corrected speaker");
@@ -610,7 +659,7 @@ async fn meeting_knowledge_retries_preserve_source_and_access() {
     assert_eq!(
         add(
             Some(IMPORTER),
-            json!({"series_revision":2,"attendees":[person]})
+            json!({"edges":[{"from":{"id":person},"to":{"id":meeting},"label":"attended"}]})
         )
         .await
         .0,

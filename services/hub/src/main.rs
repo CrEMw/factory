@@ -679,7 +679,6 @@ fn build_app(db: PgPool, callers: callers::Callers, monitor: bool) -> Router {
             transcripts::EMBEDDING_PATH,
             patch(transcripts::set_private_embedding),
         )
-        .route(meeting_knowledge::PATH, post(meeting_knowledge::add))
         .route("/api/graph", get(graph_view::get_graph))
         .route("/api/delivery-graph", get(delivery_graph::get))
         .route(
@@ -727,6 +726,7 @@ fn build_app(db: PgPool, callers: callers::Callers, monitor: bool) -> Router {
         .route(property_graph::PATH, get(property_graph::get))
         .route(graph_records::NODES_PATH, post(graph_records::create_node))
         .route(graph_records::NODE_PATH, patch(graph_records::patch_node))
+        .route(graph_records::WRITE_PATH, post(graph_records::write_graph))
         .route(graph::EDGE_BY_ID_PATH, post(graph::create_edge_by_id))
         .route(meeting_grants::PATH, post(meeting_grants::set))
         .merge(legacy)

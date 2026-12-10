@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Transaction, postgres::PgPoolOptions};
 
-use crate::{migrations, tx};
+use crate::{graph, migrations, tx};
 
 async fn editor(db: &PgPool, id: &str, kind: &str) -> Transaction<'static, Postgres> {
     tx::begin(
@@ -390,11 +390,32 @@ async fn ontology_edits_require_independent_grants_and_isolate_circle_fields() {
         Some("GPRVL")
     );
     let mut writer = editor(&runtime, "user:alice", "human").await;
-    sqlx::query(write_edge)
-        .bind(json!({"rank":2}))
-        .execute(&mut *writer)
+    let (from, to, target_writable): (String, String, bool) = sqlx::query_as(
+        "select a.scope_id::text,b.scope_id::text,graph.writable(b.circle_labels,b.writer_circle)
+         from graph.node a, graph.node b where a.key='inside' and b.key='edge-root'",
+    )
+    .fetch_one(&mut *writer)
+    .await
+    .unwrap();
+    assert!(!target_writable);
+    let input = || {
+        serde_json::from_value(json!({
+            "from":from,"to":to,"label":"alpha_plans","properties":{"rank":2}
+        }))
+        .unwrap()
+    };
+    let (created, receipt) = graph::write_edge_by_id(&mut writer, input(), true)
         .await
         .unwrap();
+    assert!(created);
+    writer.commit().await.unwrap();
+    let mut writer = editor(&runtime, "user:alice", "human").await;
+    assert_eq!(
+        graph::write_edge_by_id(&mut writer, input(), true)
+            .await
+            .unwrap(),
+        (false, receipt)
+    );
     writer.commit().await.unwrap();
     let mut alpha = editor(&runtime, "user:alice", "agent").await;
     assert_eq!(
