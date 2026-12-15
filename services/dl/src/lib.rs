@@ -2180,8 +2180,8 @@ pub fn check(stmts: &[Stmt], old: &Vocab, v: &Vocab) -> Result<(), Errs> {
 // ---------- groups ----------
 
 /// The rules a goal needs, in the order to compute them: each a group of rules that need each other.
-/// A rule that needs itself through not or an aggregate is refused: its answer would not be one. So is one that makes
-/// values (arithmetic, concat) in a recursion with no bound: it would not end.
+/// Reject recursion through negation or aggregates. A recursive step cannot
+/// concatenate strings, and arithmetic in a recursive step requires a numeric guard.
 pub fn strata(
     rules: &HashMap<String, Vec<Clause>>,
     goal: &[String],
@@ -2271,17 +2271,20 @@ pub fn strata(
                         && l.args.iter().any(|t| matches!(t, Term::Var(x) if x != "_"))
                 })
             };
-            let makes = |b: &[Lit]| {
-                b.iter()
-                    .any(|l| ARITH.contains(&l.pred.as_str()) || l.pred == "concat")
-            };
-            if let Some(cl) = rules[r].iter().find(|cl| {
-                cl.body.iter().any(|l| c.contains(&l.pred)) && makes(&cl.body) && !bounded(&cl.body)
-            }) {
-                return Err(format!(
-                    "{r} makes new values in a recursion, with no bound: compare one with a number, as N < 40 ({})",
-                    print_clause(cl)
-                ));
+            for cl in &rules[r] {
+                if !cl.body.iter().any(|l| c.contains(&l.pred)) {
+                    continue;
+                }
+                // A numeric guard does not limit the size of a string in each row.
+                if deep(&cl.body).iter().any(|(l, _)| l.pred == "concat") {
+                    return Err(format!("{r}: concat is not allowed in a recursive step"));
+                }
+                if cl.body.iter().any(|l| ARITH.contains(&l.pred.as_str())) && !bounded(&cl.body) {
+                    return Err(format!(
+                        "{r} makes new values in a recursion, with no bound: compare one with a number, as N < 40 ({})",
+                        print_clause(cl)
+                    ));
+                }
             }
         }
     }

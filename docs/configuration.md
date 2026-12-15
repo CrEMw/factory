@@ -45,8 +45,9 @@ Use the same `/mcp` connection with `query`, `mutate`, and `subscribe`. All thre
 plus optional `variables` and `operationName`. Agent mutations require `claim.why`, which the Hub records with the write.
 The authenticated web endpoint also accepts same-origin JSON POST requests at `/api/graphql` and serves subscriptions as SSE.
 
-Use [native Datalog](datalog.md) for data defined by facts and rules. The same tools accept `@datalog` on the
-operation. The original graph schema remains the default during migration.
+Use [native Datalog](datalog.md) directly with `read_datalog` for temporary rules and one final query,
+and `write_datalog` to persist a program. Both take Datalog text in `program`. GraphQL clients can select
+the native schema with `@datalog`. The original graph schema remains the default during migration.
 
 Use standard `__schema` and `__type` to inspect types generated from the installed ontology. The `ontology` field gives
 the graph labels, directed shapes, confirmation rules, generic write capabilities and property descriptors. Use `node`,

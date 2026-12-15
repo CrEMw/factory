@@ -15,7 +15,8 @@ each other, and it exposes all of that to agents over MCP.
 - **Agent mailbox**: agents post short reports and read the messages of other sessions; the `/agents` page shows
   the feed and the mailbox keys.
 - **GraphQL and MCP**: the Hub serves `query`, `mutate`, and `subscribe` at `<origin>/mcp` (Streamable HTTP with
-  OAuth sign-in). GraphQL clients can also use `<origin>/api/graphql` for authenticated same-origin requests and SSE.
+  OAuth sign-in). [Native Datalog](docs/datalog.md) uses `read_datalog` and `write_datalog` on that connection.
+  GraphQL clients can also use `<origin>/api/graphql` for authenticated same-origin requests and SSE.
   Use `__schema` to inspect types derived from the graph ontology.
 - **Write provenance**: every write records its actor, the person who owns it (the sign-in bound on `/people`) and,
   for MCP, the OAuth client and the reason the agent states (`claim.why`, required on every write tool). The ticket

@@ -1,13 +1,68 @@
-//! Parse and validate the whole program before persisting its declarations, rules and assertions.
+//! Shared Datalog semantics for MCP and GraphQL.
 use std::collections::{BTreeMap, HashSet};
 
-use async_graphql::{Error, Result, dynamic::ResolverContext};
+use axum::http::StatusCode;
 use dl::{Pred, Stmt, Term, Vocab};
 use serde_json::{Value, json};
 use tracing::Instrument;
 
-use super::{Actor, SharedTx, Tx, db_error, schema};
+use super::{Actor, MAX_LIMIT, Tx, db_error, schema};
 use crate::telemetry;
+
+#[derive(Debug)]
+pub(super) struct Error(pub StatusCode, pub String);
+type Result<T> = std::result::Result<T, Error>;
+
+impl Error {
+    pub(super) fn new(message: impl Into<String>) -> Self {
+        Self(StatusCode::BAD_REQUEST, message.into())
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.1)
+    }
+}
+
+#[tracing::instrument(name = "datalog.ask", skip_all)]
+pub(super) async fn ask(tx: &mut Tx, old: &Vocab, program: &str, limit: i64) -> Result<Value> {
+    if program.len() > 32_000 || !(1..=MAX_LIMIT).contains(&limit) {
+        return Err(Error::new("Invalid query length or row limit"));
+    }
+    let parsed = dl::parse_check(program, old).map_err(|e| Error::new(e.show(program)))?;
+    let [prefix @ .., Stmt::Ask { body, .. }] = parsed.as_slice() else {
+        return Err(Error::new("End a read with one ?- query"));
+    };
+    let mut rules = old.rules_map();
+    let dependencies: HashSet<_> = old
+        .0
+        .iter()
+        .flat_map(|pred| &pred.clauses)
+        .flat_map(|clause| dl::deep(&clause.body))
+        .map(|(lit, _)| lit.pred.as_str())
+        .collect();
+    for statement in prefix {
+        let Stmt::Clause(clause) = statement else {
+            return Err(Error::new(
+                "Only temporary facts and rules may precede the query",
+            ));
+        };
+        let name = &clause.head.pred;
+        if old.get(name).is_some() || dependencies.contains(name.as_str()) {
+            return Err(Error::new("Use a fresh name for each temporary predicate"));
+        }
+        // Local predicates consist entirely of these clauses. They have no stored fact branch.
+        rules.entry(name.clone()).or_default().push(clause.clone());
+    }
+    let vocab = dl::declared(prefix, old);
+    let limit = limit as usize;
+    let sql = dl::sql::compile(&rules, body, &vocab, limit).map_err(Error::new)?;
+    let (columns, mut rows) = super::run(tx, sql).await?;
+    let truncated = rows.len() > limit;
+    rows.truncate(limit);
+    Ok(json!({"columns":columns,"rows":rows,"truncated":truncated}))
+}
 
 #[derive(sqlx::FromRow)]
 struct Definition {
@@ -186,7 +241,8 @@ async fn write_facts(
 
 #[tracing::instrument(name = "datalog.apply", skip_all)]
 pub(super) async fn apply_program(
-    ctx: &ResolverContext<'_>,
+    tx: &mut Tx,
+    actor: &Actor,
     program: &str,
     circle: &str,
     private: bool,
@@ -199,17 +255,17 @@ pub(super) async fn apply_program(
     {
         return Err(Error::new("Invalid source key or program size"));
     }
-    let actor = ctx.data::<Actor>()?;
     let owner = private.then_some(actor.id.as_str());
-    let mut guard = ctx.data::<SharedTx>()?.lock().await;
-    let tx = guard.as_mut().expect("active graph operation");
     let authorized: bool = sqlx::query_scalar("select graph.writable(array[$1],$1)")
         .bind(circle)
         .fetch_one(&mut **tx)
         .await
         .map_err(db_error)?;
     if !authorized {
-        return Err(Error::new("Circle write access required"));
+        return Err(Error(
+            StatusCode::FORBIDDEN,
+            "Circle write access required".into(),
+        ));
     }
     sqlx::query("select pg_advisory_xact_lock(hashtext('datalog.write'),hashtext($1))")
         .bind(circle)

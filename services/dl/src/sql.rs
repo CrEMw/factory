@@ -1136,6 +1136,22 @@ mod tests {
     }
 
     #[test]
+    fn concat_is_allowed_in_a_seed_but_never_in_a_recursive_step() {
+        let v = vocab(BASE);
+        let guarded = r#"path("a",0). path(Y,N) :- path(X,N), N < 10, concat(X,X,Y)."#;
+        let err = parse_check(guarded, &v).unwrap_err();
+        assert!(
+            err.show(guarded)
+                .contains("concat is not allowed in a recursive step")
+        );
+        parse_check(
+            r#"path(X) :- person(P), concat(P,"!",X). path(Y) :- path(X), depends(X,Y)."#,
+            &v,
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn declared_rule_types_cover_constants_bindings_and_computed_results() {
         let alias = "decl person(id:string). active(P) :- person(P).";
         let link = "decl link(key:active,v:string). link(1,\"x\").";

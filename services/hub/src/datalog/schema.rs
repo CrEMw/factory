@@ -15,8 +15,7 @@ use async_graphql::{
 use dl::{Pred, Vocab};
 use serde_json::Value as Json;
 
-const DEFAULT_LIMIT: i64 = 100;
-const MAX_LIMIT: i64 = 1000;
+use super::{Actor, DEFAULT_LIMIT, MAX_LIMIT, SharedTx, program};
 
 fn pascal(name: &str) -> String {
     let mut result = String::new();
@@ -329,28 +328,15 @@ fn ask_datalog(shape: Arc<Shape>) -> Field {
         FieldFuture::new(async move {
             let query = ctx.args.try_get("query")?.string()?;
             let limit = ctx.args.try_get("limit")?.i64()?;
-            if query.len() > 32_000 || !(1..=MAX_LIMIT).contains(&limit) {
-                return Err(Error::new("Invalid query length or row limit"));
-            }
-            let parsed =
-                dl::parse_check(query, &shape.vocab).map_err(|e| Error::new(e.show(query)))?;
-            let [dl::Stmt::Ask { body, .. }] = parsed.as_slice() else {
-                return Err(Error::new("Expected a single read-only ?- query"));
-            };
-            let mut guard = ctx.data::<super::SharedTx>()?.lock().await;
-            let limit = limit as usize;
-            let (columns, mut rows) = super::evaluate(
+            let mut guard = ctx.data::<SharedTx>()?.lock().await;
+            let result = program::ask(
                 guard.as_mut().expect("active graph operation"),
                 &shape.vocab,
-                body,
+                query,
                 limit,
             )
             .await?;
-            let truncated = rows.len() > limit;
-            rows.truncate(limit);
-            Ok(Some(Value::from_json(
-                serde_json::json!({"columns":columns,"rows":rows,"truncated":truncated}),
-            )?))
+            Ok(Some(Value::from_json(result)?))
         })
     })
     .argument(InputValue::new("query", TypeRef::named_nn(TypeRef::STRING)))
@@ -366,7 +352,16 @@ fn mutation() -> Object {
             let circle = ctx.args.try_get("circle")?.string()?;
             let private = ctx.args.try_get("private")?.boolean()?;
             let source_key = ctx.args.try_get("sourceKey")?.string()?;
-            let result = super::apply_program(&ctx, program, circle, private, source_key).await?;
+            let mut guard = ctx.data::<SharedTx>()?.lock().await;
+            let result = program::apply_program(
+                guard.as_mut().expect("active graph operation"),
+                ctx.data::<Actor>()?,
+                program,
+                circle,
+                private,
+                source_key,
+            )
+            .await?;
             Ok(Some(Value::from_json(result)?))
         })
     })

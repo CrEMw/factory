@@ -794,6 +794,8 @@ fn build_app(db: PgPool, callers: callers::Callers, legacy: Router<PgPool>) -> R
                 .layer(DefaultBodyLimit::max(ontology::EDIT_BODY_LIMIT)),
         )
         .route(graph_events::PATH, get(graph_events::get))
+        .route(datalog::READ_PATH, post(datalog::read))
+        .route(datalog::WRITE_PATH, post(datalog::write))
         .route(
             datalog::PATH,
             post(datalog::execute).layer(DefaultBodyLimit::max(2 * 1024 * 1024)),

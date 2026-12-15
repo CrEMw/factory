@@ -63,7 +63,7 @@ export async function waitForGraphqlEvent(
   }
 }
 
-function output(data: unknown, isError = false) {
+export function output(data: unknown, isError = false) {
   return { ...(isError && { isError: true }), content: [{ type: 'text' as const, text: JSON.stringify(data) }] };
 }
 

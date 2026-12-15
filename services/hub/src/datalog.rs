@@ -13,7 +13,7 @@ mod schema;
 use std::{sync::Arc, time::Duration};
 
 use async_graphql::{
-    Error, Request, Response as GraphResponse, ServerError, dynamic::ResolverContext,
+    Request, Response as GraphResponse, ServerError, dynamic::ResolverContext,
     parser::types::OperationType,
 };
 use axum::{
@@ -26,7 +26,7 @@ use axum::{
 use dl::{Lit, Pos, Term, Val, Vocab};
 use futures_util::StreamExt;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Transaction};
 use tokio::sync::Mutex;
 use tracing::Instrument;
@@ -38,9 +38,13 @@ use crate::{
     tx::{self, Actor},
 };
 use events::subscription;
-use program::apply_program;
+use program::Error;
 
 pub(crate) const PATH: &str = "/api/datalog/graphql";
+pub(crate) const READ_PATH: &str = "/api/datalog/read";
+pub(crate) const WRITE_PATH: &str = "/api/datalog/write";
+const DEFAULT_LIMIT: i64 = 100;
+const MAX_LIMIT: i64 = 1000;
 type Tx = Transaction<'static, Postgres>;
 type SharedTx = Arc<Mutex<Option<Tx>>>;
 
@@ -49,6 +53,68 @@ type SharedTx = Arc<Mutex<Option<Tx>>>;
 pub(crate) struct Operation {
     operation: String,
     request: Request,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Read {
+    program: String,
+    limit: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Write {
+    program: String,
+    circle: String,
+    source_key: String,
+    #[serde(default)]
+    private: bool,
+}
+
+impl From<Error> for AppError {
+    fn from(Error(status, message): Error) -> Self {
+        Self::Json(status, json!({"error":message}))
+    }
+}
+
+pub(crate) async fn read(
+    State(db): State<PgPool>,
+    Extension(caller): Extension<Caller>,
+    actor: Actor,
+    Json(input): Json<Read>,
+) -> Result<Json<Value>, AppError> {
+    let mut tx = begin(&db, &caller, &actor, false).await?;
+    let vocab = program::catalog(&mut tx).await?;
+    let result = program::ask(
+        &mut tx,
+        &vocab,
+        &input.program,
+        input.limit.unwrap_or(DEFAULT_LIMIT),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(result))
+}
+
+pub(crate) async fn write(
+    State(db): State<PgPool>,
+    Extension(caller): Extension<Caller>,
+    actor: Actor,
+    Json(input): Json<Write>,
+) -> Result<Json<Value>, AppError> {
+    let mut tx = begin(&db, &caller, &actor, true).await?;
+    let result = program::apply_program(
+        &mut tx,
+        &actor,
+        &input.program,
+        &input.circle,
+        input.private,
+        &input.source_key,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(result))
 }
 
 fn select(request: &mut Request, expected: &str) -> Result<OperationType, ServerError> {
@@ -78,21 +144,9 @@ fn failed(message: &'static str) -> Response {
     .into_response()
 }
 
-pub(crate) async fn execute(
-    State(db): State<PgPool>,
-    Extension(caller): Extension<Caller>,
-    actor: Actor,
-    Json(Operation {
-        mut request,
-        operation,
-    }): Json<Operation>,
-) -> Result<Response, AppError> {
-    let kind = match select(&mut request, &operation) {
-        Ok(kind) => kind,
-        Err(error) => return Ok(Json(GraphResponse::from_errors(vec![error])).into_response()),
-    };
-    let mut transaction = if kind == OperationType::Mutation {
-        graph_records::check_writer(&caller, &actor)?;
+async fn begin(db: &PgPool, caller: &Caller, actor: &Actor, write: bool) -> Result<Tx, AppError> {
+    let mut transaction = if write {
+        graph_records::check_writer(caller, actor)?;
         if actor.kind == "agent"
             && actor
                 .meta
@@ -106,9 +160,9 @@ pub(crate) async fn execute(
                 "a write claim is required",
             ));
         }
-        tx::begin_graph(&db, &actor).await?
+        tx::begin_graph(db, actor).await?
     } else {
-        meetings::read_graph_scope(&db, &caller, &actor).await?.0
+        meetings::read_graph_scope(db, caller, actor).await?.0
     };
     sqlx::query(
         "select set_config('search_path','pg_catalog,datalog,pg_temp',true),
@@ -116,6 +170,23 @@ pub(crate) async fn execute(
     )
     .execute(&mut *transaction)
     .await?;
+    Ok(transaction)
+}
+
+pub(crate) async fn execute(
+    State(db): State<PgPool>,
+    Extension(caller): Extension<Caller>,
+    actor: Actor,
+    Json(Operation {
+        mut request,
+        operation,
+    }): Json<Operation>,
+) -> Result<Response, AppError> {
+    let kind = match select(&mut request, &operation) {
+        Ok(kind) => kind,
+        Err(error) => return Ok(Json(GraphResponse::from_errors(vec![error])).into_response()),
+    };
+    let mut transaction = begin(&db, &caller, &actor, kind == OperationType::Mutation).await?;
     let vocab = program::catalog(&mut transaction).await?;
     let Ok(schema) = schema::build(vocab.clone()) else {
         return Ok(failed("Invalid native catalog"));
@@ -169,13 +240,23 @@ pub(crate) async fn execute(
 fn db_error(error: sqlx::Error) -> Error {
     let code = error.as_database_error().and_then(|e| e.code());
     let message = match code.as_deref() {
-        Some("GRDEN" | "42501" | "GRCIR") => "Datalog operation not authorized",
-        Some("23505") => "Conflicting Datalog assertion",
+        Some("GRDEN" | "42501" | "GRCIR") => {
+            return Error(
+                StatusCode::FORBIDDEN,
+                "Datalog operation not authorized".into(),
+            );
+        }
+        Some("23505") => {
+            return Error(StatusCode::CONFLICT, "Conflicting Datalog assertion".into());
+        }
         Some("22023" | "23514") => "Invalid Datalog declaration or fact",
         Some("57014" | "54000" | "25P04") => "Datalog query exceeded its resource limit",
         _ => {
             tracing::error!(?code, "Datalog database error");
-            "Datalog operation failed"
+            return Error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Datalog operation failed".into(),
+            );
         }
     };
     Error::new(message)
@@ -186,8 +267,12 @@ async fn evaluate(
     vocab: &Vocab,
     body: &[Lit],
     limit: usize,
-) -> async_graphql::Result<(Vec<String>, Vec<Vec<Value>>)> {
+) -> Result<(Vec<String>, Vec<Vec<Value>>), Error> {
     let sql = dl::sql::compile(&vocab.rules_map(), body, vocab, limit).map_err(Error::new)?;
+    run(tx, sql).await
+}
+
+async fn run(tx: &mut Tx, sql: dl::Sql) -> Result<(Vec<String>, Vec<Vec<Value>>), Error> {
     let mut query = sqlx::query_scalar::<_, sqlx::types::Json<Vec<Vec<Value>>>>(&sql.text);
     for bind in sql.binds {
         query = query.bind(bind);

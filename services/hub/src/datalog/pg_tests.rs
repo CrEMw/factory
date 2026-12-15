@@ -58,6 +58,118 @@ async fn first_change(hub: &Router, user: &str, cursor: &Value) -> Value {
     serde_json::from_slice(&bytes).unwrap()
 }
 
+async fn plain_programs(hub: &Router, owner: &sqlx::PgPool) {
+    let write = |program: &str, private: bool| {
+        json!({
+            "program":program,"circle":"home","sourceKey":"sample:links","private":private
+        })
+    };
+    let shared = r#"decl home_link(src:string,dst:string).
+        home_link("a","b"). home_link("b","c")."#;
+    for _ in 0..2 {
+        for (program, private, count) in [(shared, false, 3), (r#"home_link("c","d")."#, true, 1)] {
+            let (status, result) = call(
+                hub,
+                "alice",
+                "agent",
+                "POST",
+                super::WRITE_PATH,
+                write(program, private),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{result}");
+            assert_eq!(
+                result,
+                json!({"sourceKey":"sample:links","statements":count})
+            );
+        }
+    }
+    let denied = call(
+        hub,
+        "bob",
+        "agent",
+        "POST",
+        super::WRITE_PATH,
+        write(r#"home_link("a","z")."#, false),
+    )
+    .await;
+    assert_eq!(denied.0, StatusCode::FORBIDDEN);
+    let malformed = call(
+        hub,
+        "alice",
+        "agent",
+        "POST",
+        super::WRITE_PATH,
+        write(r#"home_link("a","z"). ?- home_link(X,Y)."#, false),
+    )
+    .await;
+    assert_eq!(malformed.0, StatusCode::BAD_REQUEST);
+    let before: i64 = sqlx::query_scalar("select count(*) from datalog.event")
+        .fetch_one(owner)
+        .await
+        .unwrap();
+    let program = r#"start("a").
+        reach(X,Y) :- home_link(X,Y).
+        reach(X,Z) :- reach(X,Y), home_link(Y,Z).
+        ?- start(X), reach(X,Y)."#;
+    for (actor, limit, truncated, rows) in [
+        (
+            "alice",
+            10,
+            false,
+            json!([["a", "b"], ["a", "c"], ["a", "d"]]),
+        ),
+        ("bob", 10, false, json!([["a", "b"], ["a", "c"]])),
+        ("bob", 1, true, json!([["a", "b"]])),
+    ] {
+        let (status, result) = call(
+            hub,
+            actor,
+            "agent",
+            "POST",
+            super::READ_PATH,
+            json!({"program":program,"limit":limit}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(
+            result,
+            json!({"columns":["X","Y"],"rows":rows,"truncated":truncated})
+        );
+    }
+    for program in [
+        "?- reach(X,Y).",
+        "?- start(X).",
+        "decl local(key:string). ?- local(X).",
+        "home_link(X,Y) :- home_link(Y,X). ?- home_link(X,Y).",
+        r#"home_link("x","y"). ?- home_link(X,Y)."#,
+        r#"retract home_link("a","b"). ?- home_link(X,Y)."#,
+        "?- home_link(X,Y). ?- home_link(Y,X).",
+        "q(X,Y) :- home_link(X,Y).",
+    ] {
+        let (status, result) = call(
+            hub,
+            "alice",
+            "agent",
+            "POST",
+            super::READ_PATH,
+            json!({"program":program}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{program}: {result}");
+    }
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "select (select count(*) from datalog.event),
+           (select count(*) from datalog.predicate where name in ('start','reach')),
+           (select count(*) from datalog.event where source_key='sample:links' and kind='fact'
+                and actor='user:alice' and actor_meta #>> '{claim,why}' is not null)",
+    )
+    .fetch_one(owner)
+    .await
+    .unwrap();
+    assert_eq!(counts, (before, 0, 3));
+}
+
 #[tokio::test]
 #[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
 async fn native_programs_use_the_readers_facts_even_for_rules_and_events() {
@@ -69,6 +181,24 @@ async fn native_programs_use_the_readers_facts_even_for_rules_and_events() {
             ('home','user:alice',true,true,true,true), ('home','user:bob',false,false,true,false),
             ('home','user:carol',true,false,true,true);"
     ).execute(&owner).await.unwrap();
+    let example = r#"link("a","b"). link("b","c").
+        reach(X,Y) :- link(X,Y).
+        reach(X,Z) :- reach(X,Y), link(Y,Z).
+        ?- reach("a",Y)."#;
+    let (status, result) = call(
+        &hub,
+        "bob",
+        "agent",
+        "POST",
+        super::READ_PATH,
+        json!({"program":example}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(
+        result,
+        json!({"columns":["Y"],"rows":[["b"],["c"]],"truncated":false})
+    );
     let declarations = include_str!("../../examples/transcripts.dl");
     for _ in 0..2 {
         let result = apply(&hub, "alice", declarations, false).await;
@@ -228,6 +358,7 @@ async fn native_programs_use_the_readers_facts_even_for_rules_and_events() {
     }
     let count:i64=sqlx::query_scalar("select count(*) from datalog.event where kind='fact' and predicate=(select id from datalog.predicate where name='home_name')").fetch_one(&owner).await.unwrap();
     assert_eq!(count, 4);
+    plain_programs(&hub, &owner).await;
     let denied = first_change(&hub, "alice", cursor).await;
     assert!(denied["errors"].is_array(), "{denied}");
     sqlx::query("delete from graph.circle_member where principal='user:bob'")
