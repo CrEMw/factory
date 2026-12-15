@@ -120,6 +120,38 @@ fn encode(
     Ok(format!("{CURSOR_PREFIX}{}", seal(key, &aad, data)?))
 }
 
+pub(crate) struct DatalogCursor {
+    key: LessSafeKey,
+    reader: String,
+}
+
+impl DatalogCursor {
+    pub(crate) fn new(secret: &[u8], actor: &Actor) -> anyhow::Result<Self> {
+        let key = UnboundKey::new(&AES_256_GCM, secret)
+            .map_err(|_| anyhow::anyhow!("read graph event cursor key"))?;
+        Ok(Self {
+            key: LessSafeKey::new(key),
+            reader: format!("datalog\0{}\0{}", actor.kind, actor.id),
+        })
+    }
+
+    pub(crate) fn encode(&self, delivered: i64) -> anyhow::Result<String> {
+        encode(
+            &self.key,
+            &self.reader,
+            &Position {
+                delivered,
+                legacy: None,
+            },
+            false,
+        )
+    }
+
+    pub(crate) fn decode(&self, cursor: &str) -> Result<i64, AppError> {
+        Ok(decode(&self.key, &self.reader, cursor)?.delivered)
+    }
+}
+
 fn seal(key: &LessSafeKey, aad: &str, mut data: Vec<u8>) -> anyhow::Result<String> {
     let mut nonce = [0; NONCE_LEN];
     rand::fill(&mut nonce).map_err(|_| anyhow::anyhow!("generate graph event cursor nonce"))?;

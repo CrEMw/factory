@@ -285,6 +285,9 @@ pub fn route_allowed(caller: &str, method: &Method, path: &str) -> bool {
     if matches!(
         path,
         crate::graph_records::NODES_PATH
+            | crate::datalog::PATH
+            | crate::datalog::READ_PATH
+            | crate::datalog::WRITE_PATH
             | crate::graph_records::WRITE_PATH
             | crate::graph::EDGE_BY_ID_PATH
     ) {

@@ -1,0 +1,123 @@
+//! Rollback-only rehearsal on a disposable migrated database. All reads and copies run as hub.
+
+use serde_json::Value;
+
+use super::{Tx, evaluate, program};
+
+const SOURCE: &str = include_str!("ticket_source.sql");
+
+async fn parity(tx: &mut Tx, expected: i64) -> anyhow::Result<()> {
+    let (facts, events, differs): (i64, i64, bool) = sqlx::query_as(&format!(
+        "with source as ({SOURCE}), loaded as (
+            select p.name, f.args, f.circle_labels, f.writer_circle, f.private_owner, f.source_key
+            from datalog.fact f join datalog.predicate p on p.id=f.predicate
+         )
+         select (select count(*) from loaded), (select count(*) from datalog.event where kind='fact'),
+             exists ((table source except all table loaded) union all (table loaded except all table source))"
+    ))
+    .fetch_one(&mut **tx)
+    .await?;
+    assert_eq!((facts, events, differs), (expected, expected, false));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "needs the Aspire Hub PostgreSQL test database"]
+async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
+    let (admin, database, owner, db, _hub) =
+        crate::scoped_domain_pg_tests::fixture("rehearsal").await;
+    sqlx::raw_sql(
+        "begin;
+         set local hub.actor='fixture';
+         set local hub.actor_kind='seed';
+         insert into public.tickets(code,project,summary,status) values
+            ('a','demo','Design','doing'), ('b','demo','Build','open'),
+            ('c','demo','Review','open'), ('d','demo','Unclassified','open');
+         insert into graph.circle values ('home',true),('team',false);
+         insert into graph.circle_parent values ('team','home');
+         insert into graph.circle_ontology(circle,namespace) values ('home','factory');
+         insert into graph.circle_member(circle,principal,can_write,can_schema) values
+            ('home','user:alice',true,true), ('team','user:alice',true,false),
+            ('home','user:bob',false,false);
+         update graph.node n set circle_labels=array[m.scope], writer_circle=m.scope
+         from graph.ticket g join public.tickets t on t.seq=g.ticket_seq
+         join (values ('a','home'),('b','home'),('c','team')) m(code,scope) using(code)
+         where n.id=g.node_id;
+         insert into graph.edge(src,src_kind,rel,dst,dst_kind,state)
+         select a.node_id,'ticket','blocks',b.node_id,'ticket',m.state
+         from (values ('a','b','confirmed'),('b','c','confirmed'),('a','c','proposed')) m(src,dst,state)
+         join public.tickets ta on ta.code=m.src join graph.ticket a on a.ticket_seq=ta.seq
+         join public.tickets tb on tb.code=m.dst join graph.ticket b on b.ticket_seq=tb.seq;
+         commit;",
+    )
+    .execute(&owner)
+    .await?;
+
+    let mut tx = db.begin().await?;
+    sqlx::raw_sql(
+        r#"set transaction isolation level repeatable read;
+           set local search_path=pg_catalog,datalog,pg_temp;
+           set local hub.actor='user:alice';
+           set local hub.actor_kind='human';
+           set constraints all immediate;
+           insert into predicate(name,places,one,inverse,circle_labels,writer_circle) values
+              ('factory_ticket','[{"name":"id","type":"string"}]',false,null,array['home'],'home'),
+              ('factory_status','[{"name":"ticket","type":"factory_ticket"},{"name":"status","type":"string"}]',
+               true,null,array['home'],'home'),
+              ('factory_blocks','[{"name":"before","type":"factory_ticket"},{"name":"after","type":"factory_ticket"}]',
+               false,'factory_blocked_by',array['home'],'home');"#,
+    )
+    .execute(&mut *tx)
+    .await?;
+    for inserted in [8, 0] {
+        let rows = sqlx::query(&format!(
+            "insert into datalog.fact(predicate,args,circle_labels,writer_circle,private_owner,source_key)
+             select p.id,s.args,s.labels,s.writer_circle,s.private_owner,s.source_key
+             from ({SOURCE}) s join datalog.predicate p using(name)
+             on conflict (predicate,circle_labels,private_owner,source_key,fact_key) do nothing"
+        ))
+        .execute(&mut *tx)
+        .await?;
+        assert_eq!(rows.rows_affected(), inserted);
+        parity(&mut tx, 8).await?;
+    }
+
+    for (actor, facts, dependencies) in [("user:alice", 8, 2), ("user:bob", 5, 1)] {
+        sqlx::query("select set_config('hub.actor',$1,true)")
+            .bind(actor)
+            .execute(&mut *tx)
+            .await?;
+        parity(&mut tx, facts).await?;
+        let vocab = program::catalog(&mut tx).await?;
+        let query = "?- factory_blocks(A,B), factory_ticket(A), factory_ticket(B), factory_status(A,S), factory_status(B,T).";
+        let dl::Stmt::Ask { body, .. } = &dl::parse_check(query, &vocab).unwrap()[0] else {
+            unreachable!()
+        };
+        let (_, actual) = evaluate(&mut tx, &vocab, body, 10).await.unwrap();
+        let expected: Vec<Value> = sqlx::query_scalar(
+            "select jsonb_build_array(datalog.public_id(a.scope_id),datalog.public_id(b.scope_id),ta.status,tb.status)
+             from graph.edge e join graph.node a on a.id=e.src join graph.node b on b.id=e.dst
+             join graph.ticket ga on ga.node_id=a.id join public.tickets ta on ta.seq=ga.ticket_seq
+             join graph.ticket gb on gb.node_id=b.id join public.tickets tb on tb.seq=gb.ticket_seq
+             where e.rel='blocks' and e.state='confirmed' and e.valid_to is null order by 1",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        assert_eq!(expected.len(), dependencies);
+        assert_eq!(serde_json::to_value(actual)?, Value::Array(expected));
+    }
+    tx.rollback().await?;
+    let empty: bool = sqlx::query_scalar(
+        "select not exists(table datalog.predicate) and not exists(table datalog.fact)
+                and not exists(table datalog.event) and (select count(*) from public.tickets)=4",
+    )
+    .fetch_one(&owner)
+    .await?;
+    assert!(empty);
+    db.close().await;
+    owner.close().await;
+    sqlx::query(&format!("drop database {database}"))
+        .execute(&admin)
+        .await?;
+    Ok(())
+}

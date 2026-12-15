@@ -7,6 +7,9 @@ repository = "https://github.com/CrEMw/factory"
 publish = false
 
 [dependencies]
+async-graphql = { version = "7.2.1", default-features = false, features = ["dynamic-schema", "tracing"] }
+dl = { path = "../dl" }
+futures-util = "0.3"
 anyhow = "1"
 # Tracker sync (src/tracker.rs): the Forge Invocation Token signature (RS256) with the crypto rustls already builds,
 # base64url of the JWT, and the HTTP client opentelemetry-otlp already pulls in.

@@ -5,6 +5,8 @@ import { readGraphNode, type GraphChange, type GraphqlContext, type Ontology } f
 
 export type { GraphqlContext } from '#lib/server/graphql-schema';
 
+export const DATALOG_ENDPOINT = '/api/datalog/graphql';
+
 type ContextOptions = {
   userId: string;
   clientId?: string;
@@ -50,6 +52,11 @@ export function createGraphqlContext({
       headers: { ...actorHeaders(actor), ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
       body: body === undefined ? undefined : JSON.stringify(body)
     });
+    // Keep the authenticated fetch and abort signal alive for the lifetime of the subscription.
+    if (response.ok && path === DATALOG_ENDPOINT &&
+        response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() === 'application/x-ndjson') {
+      return response;
+    }
     const text = await response.text();
     let data: unknown = text || null;
     if (text && response.headers.get('content-type')?.includes('application/json')) {

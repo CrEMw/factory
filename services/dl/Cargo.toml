@@ -1,0 +1,10 @@
+[package]
+name = "dl"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[dependencies]
+# float_roundtrip: a number comes back from the database as it was written.
+serde_json = { version = "1", features = ["float_roundtrip"] }
