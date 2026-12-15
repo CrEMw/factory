@@ -111,7 +111,7 @@ test('direct Datalog forwards public rejections and masks upstream failures', as
   }
 });
 
-test('GraphQL @datalog tools preserve the agent claim and close an open subscription after one result', { timeout: 3000 }, async () => {
+test('GraphQL @datalog rejects writes and closes an open subscription after one result', { timeout: 3000 }, async () => {
   process.env.HUB_HTTP = 'http://hub.test';
   delete process.env.HUB_CALLER_SECRET_FILE;
   const warn = mock.method(console, 'warn', () => {});
@@ -127,11 +127,6 @@ test('GraphQL @datalog tools preserve the agent claim and close an open subscrip
     assert.equal(headers.get('x-hub-actor'), 'user:alice');
     const { operation, request } = JSON.parse(String(init.body));
     if (operation === 'query') return Response.json({ data: { changeCursor: 'start' } });
-    if (operation === 'mutation') {
-      assert.deepEqual(JSON.parse(headers.get('x-hub-actor-meta')!), { client: 'test-client', claim });
-      assert.deepEqual(request.variables, { program });
-      return Response.json({ data: { applyDatalog: { added: 1 } } });
-    }
     assert.equal(operation, 'subscription');
     assert.deepEqual(request.variables, { after: 'start' });
     return new Response(new ReadableStream({
@@ -141,7 +136,7 @@ test('GraphQL @datalog tools preserve the agent claim and close an open subscrip
   });
   try {
     const { result: { tools } } = await request('tools/list');
-    for (const name of ['query', 'mutate', 'subscribe']) {
+    for (const name of ['query', 'subscribe']) {
       assert.match(tools.find((entry: { name: string }) => entry.name === name).description, /@datalog/);
     }
     const mutation = {
@@ -156,13 +151,14 @@ test('GraphQL @datalog tools preserve the agent claim and close an open subscrip
     const start = await tool('query', { query: 'query @datalog { changeCursor }' }, 'alice');
     const after = JSON.parse(start.result.content[0].text).data.changeCursor;
     const written = await tool('mutate', { ...mutation, claim }, 'alice');
-    assert.deepEqual(JSON.parse(written.result.content[0].text), { data: { applyDatalog: { added: 1 } } });
+    assert.equal(written.result.isError, true);
+    assert.match(written.result.content[0].text, /write_datalog/);
     const result = await tool('subscribe', {
       query: 'subscription($after: String!) @datalog { changes(after:$after) { predicate cursor } }', variables: { after }
     }, 'alice');
     assert.deepEqual(JSON.parse(result.result.content[0].text), change);
     await closed.promise;
-    assert.equal(fetchMock.mock.callCount(), 3);
+    assert.equal(fetchMock.mock.callCount(), 2);
   } finally {
     fetchMock.mock.restore();
     warn.mock.restore();
@@ -349,5 +345,20 @@ test('the Hub registers five tools and GraphQL operations use the MCP user', asy
   } finally {
     fetchMock.mock.restore();
     warn.mock.restore();
+  }
+});
+
+test('after client cutover only write_datalog can write over MCP', async () => {
+  const previous = process.env.HUB_GRAPHQL_READ_ONLY;
+  process.env.HUB_GRAPHQL_READ_ONLY = 'true';
+  try {
+    const { result: { tools } } = await request('tools/list');
+    assert.deepEqual(tools.map((entry: { name: string }) => entry.name).sort(),
+      ['query', 'read_datalog', 'subscribe', 'write_datalog']);
+    const rejected = await tool('mutate', { query: 'mutation { __typename }', claim: { why: 'test' } }, 'alice');
+    assert.ok(rejected.error || rejected.result?.isError);
+  } finally {
+    if (previous === undefined) delete process.env.HUB_GRAPHQL_READ_ONLY;
+    else process.env.HUB_GRAPHQL_READ_ONLY = previous;
   }
 });

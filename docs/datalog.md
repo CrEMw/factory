@@ -51,15 +51,9 @@ the authenticated GraphQL endpoint. The web transport selects the operation and 
 budget. Hub checks the operation kind, caller, actor and permissions, then runs the operation
 with `async-graphql`. Omit the directive to use the current graph during migration.
 
-For a circle `home` with ontology namespace `home`, pass the contents of
-[transcripts.dl](../services/hub/examples/transcripts.dl) in the variable `program`. An agent must also
-supply `claim.why` to the MCP `mutate` tool.
-
-```graphql
-mutation Apply($program: String!, $source: String!, $private: Boolean! = false) @datalog {
-  applyDatalog(circle: "home", program: $program, sourceKey: $source, private: $private)
-}
-```
+Native GraphQL supports queries and subscriptions only. Send the contents of
+[transcripts.dl](../services/hub/examples/transcripts.dl) to `write_datalog` as `program`
+with `circle: "home"`, `sourceKey: "sample:schema"` and a reason in `claim.why`.
 
 Use a stable source key for each import. For example, submit these facts with source
 `sample:shared` after the declarations.
@@ -108,7 +102,7 @@ up to 20 seconds for one event.
   PostgreSQL enforces circle and owner visibility before aggregation and for each notification.
   The access model uses Hub circles. Standalone Datalog access declarations, persisted
   constraints, bulk retractions and writes to derived predicates are rejected.
-- Each `write_datalog` call or GraphQL mutation commits or rolls back as a unit. Replaying a fact
+- Each `write_datalog` call commits or rolls back as a unit. Replaying a fact
   with its original audience, source and tuple adds no event. Use `retract home_segment("m","shared","first",0).`
   with the original source for an exact withdrawal. Omission does not delete data.
   Supply at most one change per key in a program. For `one`, a replacement affects only this

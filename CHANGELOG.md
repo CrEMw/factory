@@ -6,6 +6,12 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+### Changed
+
+- Remove native GraphQL `applyDatalog`. Use MCP `write_datalog` with the same program, circle,
+  source key and privacy setting plus a write claim. Queries and subscriptions keep `@datalog`.
+  After migrating legacy clients, set `HUB_GRAPHQL_READ_ONLY=true` on Hub Web to retire `mutate`.
+
 ## [0.21.0] - 2026-12-15
 
 ### Added

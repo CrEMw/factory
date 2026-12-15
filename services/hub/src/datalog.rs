@@ -134,6 +134,9 @@ fn select(request: &mut Request, expected: &str) -> Result<OperationType, Server
     if ty.to_string() != expected {
         return Err(ServerError::new("GraphQL operation mismatch", None));
     }
+    if ty == OperationType::Mutation {
+        return Err(ServerError::new("Use write_datalog for writes", None));
+    }
     Ok(ty)
 }
 
@@ -186,7 +189,7 @@ pub(crate) async fn execute(
         Ok(kind) => kind,
         Err(error) => return Ok(Json(GraphResponse::from_errors(vec![error])).into_response()),
     };
-    let mut transaction = begin(&db, &caller, &actor, kind == OperationType::Mutation).await?;
+    let mut transaction = begin(&db, &caller, &actor, false).await?;
     let vocab = program::catalog(&mut transaction).await?;
     let Ok(schema) = schema::build(vocab.clone()) else {
         return Ok(failed("Invalid native catalog"));
@@ -216,7 +219,7 @@ pub(crate) async fn execute(
             .into_response());
     }
     let shared = Arc::new(Mutex::new(Some(transaction)));
-    let mut result = schema
+    let result = schema
         .execute(request.data(shared.clone()).data(actor))
         .await;
     let transaction = shared
@@ -230,9 +233,6 @@ pub(crate) async fn execute(
         }
     } else {
         transaction.rollback().await?;
-        if kind == OperationType::Mutation {
-            result.data = async_graphql::Value::Null;
-        }
     }
     Ok(Json(result).into_response())
 }
