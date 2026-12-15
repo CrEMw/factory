@@ -6,6 +6,8 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-15
+
 ### Changed
 
 - Remove native GraphQL `applyDatalog`. Use MCP `write_datalog` with the same program, circle,
