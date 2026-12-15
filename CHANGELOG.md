@@ -6,6 +6,8 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-15
+
 ### Added
 
 - Add an opt-in Datalog catalog, typed facts, rules, commit-ordered subscriptions and generated Rust GraphQL
