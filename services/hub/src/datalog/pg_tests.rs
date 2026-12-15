@@ -1,0 +1,241 @@
+//! Real Hub role, migrations, authenticated routes and generated GraphQL.
+use crate::{
+    callers,
+    scoped_domain_pg_tests::{WEB, call, fixture},
+    tx,
+};
+use axum::{
+    Router,
+    body::Body,
+    http::{Request, StatusCode},
+};
+use futures_util::StreamExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+async fn send(hub: &Router, user: &str, operation: &str, request: Value) -> Value {
+    let (status, result) = call(
+        hub,
+        user,
+        "agent",
+        "POST",
+        super::PATH,
+        json!({"operation": operation,"request": request}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    result
+}
+
+async fn apply(hub: &Router, user: &str, program: &str, private: bool) -> Value {
+    send(hub,user,"mutation",json!({
+        "query": "mutation($program:String!, $private:Boolean!) { applyDatalog(program:$program,circle:\"home\",sourceKey:\"import\",private:$private) }",
+        "variables":{"program":program,"private":private}
+    })).await
+}
+
+async fn first_change(hub: &Router, user: &str, cursor: &Value) -> Value {
+    let body = json!({"operation":"subscription","request":{
+        "query":"subscription($after:String!){ changes(predicate:\"home_total\", after:$after){predicate kind op cursor} }",
+        "variables":{"after":cursor}
+    }});
+    let request = Request::post(super::PATH)
+        .header("authorization", format!("Bearer {WEB}"))
+        .header(callers::CALLER_HEADER, "hub-web")
+        .header(tx::ACTOR_HEADER, format!("user:{user}"))
+        .header(tx::ACTOR_KIND_HEADER, "agent")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = hub.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stream = response.into_body().into_data_stream();
+    let bytes = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[tokio::test]
+#[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
+async fn native_programs_use_the_readers_facts_even_for_rules_and_events() {
+    let (admin, database, owner, db, hub) = fixture("datalog").await;
+    sqlx::raw_sql(
+        "insert into graph.circle (id,home) values ('home',true);
+         insert into graph.circle_ontology(circle,namespace) values ('home','home');
+         insert into graph.circle_member(circle,principal,can_write,can_schema,agent_read,agent_write) values
+            ('home','user:alice',true,true,true,true), ('home','user:bob',false,false,true,false),
+            ('home','user:carol',true,false,true,true);"
+    ).execute(&owner).await.unwrap();
+    let declarations = include_str!("../../../../examples/transcripts.dl");
+    for _ in 0..2 {
+        let result = apply(&hub, "alice", declarations, false).await;
+        assert!(result["errors"].is_null(), "{result}");
+    }
+    for (user, program) in [
+        ("carol", "decl home_rogue(x: string)."),
+        ("alice", "decl foreign_rogue(x: string)."),
+        ("bob", r#"home_segment("m","t","p",0)."#),
+        ("alice", r#"home_total("m","forged",123)."#),
+        (
+            "alice",
+            r#"home_segment("m","bad","p",0). home_segment("m","bad","p","oops")."#,
+        ),
+    ] {
+        let result = apply(&hub, user, program, false).await;
+        assert!(result["errors"].is_array(), "{result}");
+    }
+    let mismatch = send(
+        &hub,
+        "alice",
+        "query",
+        json!({"query":"mutation { __typename }"}),
+    )
+    .await;
+    assert!(mismatch["errors"].is_array());
+    let ask = json!({"query":"{ changeCursor homeHasTranscript { meeting transcript } homeTotal { meeting transcript segments } }"});
+    let before = send(&hub, "bob", "query", ask.clone()).await;
+    assert_eq!(before["data"]["homeTotal"], json!([]), "{before}");
+    let cursor = &before["data"]["changeCursor"];
+    assert!(cursor.as_str().unwrap().starts_with("v2."));
+    let shared = [("a", 14), ("b", 241)]
+        .into_iter()
+        .flat_map(|(part, len)| {
+            (0..len).map(move |i| format!(r#"home_segment("m","teams","{part}",{i})."#))
+        })
+        .collect::<String>();
+    for _ in 0..2 {
+        for (program, private) in [
+            (r#"home_segment("m","personal","g",0)."#, true),
+            (shared.as_str(), false),
+        ] {
+            let result = apply(&hub, "alice", program, private).await;
+            assert!(result["errors"].is_null(), "{result}");
+        }
+    }
+    let peer = send(&hub, "bob", "query", ask.clone()).await;
+    assert_eq!(
+        peer["data"]["homeHasTranscript"],
+        json!([{"meeting":"m","transcript":"teams"}]),
+        "{peer}"
+    );
+    assert_eq!(
+        peer["data"]["homeTotal"],
+        json!([{"meeting":"m","transcript":"teams","segments":255}]),
+        "{peer}"
+    );
+    let mine = send(&hub, "alice", "query", ask.clone()).await;
+    assert_eq!(
+        mine["data"]["homeHasTranscript"].as_array().unwrap().len(),
+        2
+    );
+    assert!(
+        mine["data"]["homeTotal"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"meeting":"m","transcript":"personal","segments":1}))
+    );
+    let count: i64 = sqlx::query_scalar("select count(*) from datalog.event where kind='fact'")
+        .fetch_one(&owner)
+        .await
+        .unwrap();
+    assert_eq!(count, 256);
+    let event = first_change(&hub, "bob", cursor).await;
+    assert_eq!(
+        event["data"]["changes"]["predicate"], "home_segment",
+        "{event}"
+    );
+    let (secret, first_shared):(Vec<u8>, i64) = sqlx::query_as(
+        "select secret,(select min(id) from datalog.event where kind='fact' and private_owner is null) from graph.event_cursor_key"
+    ).fetch_one(&owner).await.unwrap();
+    let reader = tx::Actor {
+        id: "user:bob".into(),
+        kind: "agent".into(),
+        meta: None,
+    };
+    let delivered = crate::graph_events::DatalogCursor::new(&secret, &reader)
+        .unwrap()
+        .decode(event["data"]["changes"]["cursor"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(delivered, first_shared);
+    let direct = send(
+        &hub,
+        "bob",
+        "query",
+        json!({"query":"{ askDatalog(query:\"?- home_total(M,T,N).\") }"}),
+    )
+    .await;
+    assert_eq!(
+        direct["data"]["askDatalog"],
+        json!({"columns":["M","T","N"],"rows":[["m","teams",255]],"truncated":false}),
+        "{direct}"
+    );
+    let rejected = send(
+        &hub,
+        "alice",
+        "query",
+        json!({"query":"{ askDatalog(query:\"home_segment(1,2,3,4).\") }"}),
+    )
+    .await;
+    assert!(rejected["errors"].is_array());
+    let functional = r#"decl home_item(key: number). decl home_name(item: home_item, value: string) one.
+        home_item(1). home_name(1,"old")."#;
+    for program in [
+        functional,
+        r#"home_name(1,"new")."#,
+        r#"home_name(1,"new")."#,
+    ] {
+        let out = apply(&hub, "alice", program, false).await;
+        assert!(out["errors"].is_null(), "{out}");
+    }
+    let bad = apply(
+        &hub,
+        "alice",
+        r#"home_name(1,"a"). home_name(1,"b")."#,
+        false,
+    )
+    .await;
+    assert!(bad["errors"].is_array());
+    let nested = send(
+        &hub,
+        "bob",
+        "query",
+        json!({"query":"{ homeItem { id homeName } }"}),
+    )
+    .await;
+    assert_eq!(
+        nested["data"]["homeItem"],
+        json!([{"id":1,"homeName":"new"}]),
+        "{nested}"
+    );
+    for _ in 0..2 {
+        let out = apply(&hub, "alice", r#"retract home_name(1,"new")."#, false).await;
+        assert!(out["errors"].is_null(), "{out}");
+    }
+    let count:i64=sqlx::query_scalar("select count(*) from datalog.event where kind='fact' and predicate=(select id from datalog.predicate where name='home_name')").fetch_one(&owner).await.unwrap();
+    assert_eq!(count, 4);
+    let denied = first_change(&hub, "alice", cursor).await;
+    assert!(denied["errors"].is_array(), "{denied}");
+    sqlx::query("delete from graph.circle_member where principal='user:bob'")
+        .execute(&owner)
+        .await
+        .unwrap();
+    let (status, _) = call(
+        &hub,
+        "bob",
+        "agent",
+        "POST",
+        super::PATH,
+        json!({"operation":"query","request":ask}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    db.close().await;
+    owner.close().await;
+    sqlx::query(&format!("drop database {database} with (force)"))
+        .execute(&admin)
+        .await
+        .unwrap();
+}

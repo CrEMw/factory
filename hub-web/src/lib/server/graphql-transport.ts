@@ -3,7 +3,7 @@ import {
   type DocumentNode, type ExecutionResult, type SelectionSetNode
 } from 'graphql';
 import { createYoga, type Plugin } from 'graphql-yoga';
-import { createGraphqlContext, loadOntology, type GraphqlContext } from '#lib/server/graphql-hub';
+import { createGraphqlContext, DATALOG_ENDPOINT, loadOntology, type GraphqlContext } from '#lib/server/graphql-hub';
 import { createGraphqlSchema } from '#lib/server/graphql-schema';
 
 export const MAX_GRAPHQL_QUERY_LENGTH = 32_000;
@@ -75,6 +75,36 @@ async function* maskEvents(stream: AsyncIterable<ExecutionResult>) {
   }
 }
 
+// Hub already formats public GraphQL errors, including the field path and query locations.
+function datalogResult(value: unknown): ExecutionResult {
+  if (!value || typeof value !== 'object' ||
+      (!('data' in value) && !('errors' in value)) ||
+      ('errors' in value && (!Array.isArray(value.errors) || !value.errors.length ||
+        value.errors.some((issue) => typeof issue?.message !== 'string')))) {
+    throw new Error('Invalid Hub GraphQL response');
+  }
+  return value as ExecutionResult;
+}
+
+async function* datalogEvents(body: ReadableStream<Uint8Array>): AsyncIterable<ExecutionResult> {
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let pending = '';
+  try {
+    for await (const chunk of body) {
+      const lines = (pending + decoder.decode(chunk, { stream: true })).split('\n');
+      pending = lines.pop()!;
+      for (const line of lines) {
+        if (line.trim()) yield datalogResult(JSON.parse(line));
+      }
+      if (pending.length > MAX_GRAPHQL_BODY_BYTES) throw new Error('Unterminated Hub event');
+    }
+    pending += decoder.decode();
+    if (pending.trim()) yield datalogResult(JSON.parse(pending));
+  } catch (error) {
+    yield { errors: [publicError(error)] };
+  }
+}
+
 export async function executeGraphql(
   input: GraphqlInput, context: GraphqlContext, expected?: GraphqlOperation
 ): Promise<GraphqlResult> {
@@ -87,6 +117,27 @@ export async function executeGraphql(
     if (!operation) throw new GraphQLError('Select a GraphQL operation with operationName');
     if (expected && operation.operation !== expected) throw new GraphQLError(`This tool requires a ${expected} operation`);
     checkSelectionBudget(document, operation.selectionSet);
+
+    const routes = operation.directives?.filter((directive) => directive.name.value === 'datalog');
+    if (routes?.length) {
+      const [route] = routes;
+      if (routes.length !== 1 || route.arguments?.length || !route.loc) {
+        throw new GraphQLError('Use @datalog once on the operation, without arguments');
+      }
+      // Blank only the selected AST directive. Preserve source positions for Hub diagnostics.
+      const { start, end } = route.loc;
+      const query = input.query.slice(0, start) + input.query.slice(start, end).replace(/[^\r\n]/g, ' ') +
+        input.query.slice(end);
+      const reply = await context.request('POST', DATALOG_ENDPOINT, {
+        operation: operation.operation, request: { query, operationName: input.operationName, variables: input.variables }
+      });
+      if (!(reply instanceof Response)) return datalogResult(reply);
+      if (operation.operation !== 'subscription' || !reply.body) {
+        await reply.body?.cancel();
+        throw new Error('Unexpected Hub GraphQL stream');
+      }
+      return datalogEvents(reply.body);
+    }
 
     const schema = createGraphqlSchema(await loadOntology(context));
     const errors = validate(schema, document);

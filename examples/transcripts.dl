@@ -1,0 +1,5 @@
+decl home_segment(meeting: string, transcript: string, part: string, idx: number).
+decl home_has_transcript(meeting: string, transcript: string).
+decl home_total(meeting: string, transcript: string, segments: number).
+home_has_transcript(M,T) :- home_segment(M,T,_,_).
+home_total(M,T,N) :- home_has_transcript(M,T), N = count{P,I : home_segment(M,T,P,I)}.

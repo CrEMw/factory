@@ -6,6 +6,11 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+### Added
+
+- Add an opt-in Datalog catalog, typed facts, rules, commit-ordered subscriptions and generated Rust GraphQL
+  for new data via `@datalog` on the existing MCP tools. Migration 1041 leaves existing domains in place.
+
 ## [0.20.1] - 2026-12-10
 
 ### Fixed

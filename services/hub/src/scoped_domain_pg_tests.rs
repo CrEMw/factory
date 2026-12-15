@@ -12,7 +12,7 @@ use tower::ServiceExt;
 
 use crate::{app, callers, migrations, plan, seed, tx};
 
-const WEB: &str = "synthetic-hub-web-secret-for-scoped-domain";
+pub(crate) const WEB: &str = "synthetic-hub-web-secret-for-scoped-domain";
 const WIDGETS: &str = "synthetic-docs-widgets-secret-for-scoped-domain";
 const APPS: &str = "synthetic-docs-apps-secret-for-scoped-domain";
 const REPOSITORIES: &str = "[[repository]]\nrepo = \"acme/widgets\"\nproject = \"widgets\"\ncaller = \"docs-widgets\"\n\n\
@@ -34,7 +34,7 @@ async fn send(hub: &Router, request: Request<Body>) -> (StatusCode, Value) {
 }
 
 /// A hub-web call for a signed-in user: `kind` is `human` or `agent`.
-async fn call(
+pub(crate) async fn call(
     hub: &Router,
     user: &str,
     kind: &str,
@@ -112,13 +112,11 @@ async fn login(hub: &Router, user: &str, path: &str, object_id: &str) -> (Status
     send(hub, request).await
 }
 
-#[tokio::test]
-#[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
-async fn domain_routes_follow_circle_grants() {
+pub(crate) async fn fixture(prefix: &str) -> (PgPool, String, PgPool, PgPool, Router) {
     let _ = tracing_subscriber::fmt().with_test_writer().try_init();
     let uri = std::env::var("HUB_TEST_DB_URI").unwrap();
     let admin = PgPool::connect(&uri).await.unwrap();
-    let database = format!("hub_scoped_domain_{}", std::process::id());
+    let database = format!("hub_{prefix}_{}", std::process::id());
     sqlx::query(&format!("create database {database}"))
         .execute(&admin)
         .await
@@ -165,6 +163,13 @@ async fn domain_routes_follow_circle_grants() {
         ),
     );
 
+    (admin, database, owner, db, hub)
+}
+
+#[tokio::test]
+#[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
+async fn domain_routes_follow_circle_grants() {
+    let (admin, database, owner, db, hub) = fixture("scoped_domain").await;
     // Before a policy exists, the domain routes stay closed.
     let (status, _) = call(&hub, "alice", "human", "GET", "/api/tickets", Value::Null).await;
     assert_eq!(status, StatusCode::FORBIDDEN);

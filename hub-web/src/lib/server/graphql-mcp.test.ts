@@ -5,6 +5,73 @@ import { waitForGraphqlEvent } from '#lib/server/graphql-mcp';
 import { handleGraphqlHttp } from '#lib/server/graphql-transport';
 import { mcpHandler } from '#lib/server/mcp';
 
+async function request(method: string, params = {}, sub?: string) {
+  const response = await mcpHandler.fetch(new Request('https://hub.example.com/mcp', {
+    method: 'POST', headers: { accept: 'application/json, text/event-stream', 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })
+  }), { authInfo: { token: '', clientId: 'test-client', scopes: [], extra: { sub } } });
+  const text = await response.text();
+  const frame = text.split('\n').find((line) => line.startsWith('data: '));
+  return JSON.parse(frame ? frame.slice(6) : text);
+}
+const tool = (name: string, args: object, sub?: string) => request('tools/call', { name, arguments: args }, sub);
+
+test('Datalog MCP tools preserve the agent claim and close an open subscription after one result', { timeout: 3000 }, async () => {
+  process.env.HUB_HTTP = 'http://hub.test';
+  delete process.env.HUB_CALLER_SECRET_FILE;
+  const warn = mock.method(console, 'warn', () => {});
+  const claim = { why: 'verify Datalog provenance' };
+  const program = 'decl note(text: string). note("@datalog").';
+  const change = { data: { changes: { predicate: 'note', cursor: 'next' } } };
+  const closed = Promise.withResolvers<void>();
+  const fetchMock = mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    assert.equal(new URL(url).pathname, '/api/datalog/graphql');
+    assert.equal(init.method, 'POST');
+    const headers = new Headers(init.headers);
+    assert.equal(headers.get('x-hub-actor-kind'), 'agent');
+    assert.equal(headers.get('x-hub-actor'), 'user:alice');
+    const { operation, request } = JSON.parse(String(init.body));
+    if (operation === 'query') return Response.json({ data: { changeCursor: 'start' } });
+    if (operation === 'mutation') {
+      assert.deepEqual(JSON.parse(headers.get('x-hub-actor-meta')!), { client: 'test-client', claim });
+      assert.deepEqual(request.variables, { program });
+      return Response.json({ data: { applyDatalog: { added: 1 } } });
+    }
+    assert.equal(operation, 'subscription');
+    assert.deepEqual(request.variables, { after: 'start' });
+    return new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new TextEncoder().encode(JSON.stringify(change) + '\n')); },
+      cancel() { closed.resolve(); }
+    }), { headers: { 'content-type': 'application/x-ndjson; charset=utf-8' } });
+  });
+  try {
+    const { result: { tools } } = await request('tools/list');
+    for (const entry of tools) assert.match(entry.description, /@datalog/);
+    const mutation = {
+      query: 'mutation($program: String!) @datalog { applyDatalog(program:$program, circle:"home", sourceKey:"note-1") }',
+      variables: { program }
+    };
+    const wrong = await tool('query', mutation, 'alice');
+    assert.match(wrong.result.content[0].text, /requires a query operation/);
+    const unsigned = await tool('mutate', mutation, 'alice');
+    assert.ok(unsigned.error || unsigned.result?.isError);
+    assert.equal(fetchMock.mock.callCount(), 0);
+    const start = await tool('query', { query: 'query @datalog { changeCursor }' }, 'alice');
+    const after = JSON.parse(start.result.content[0].text).data.changeCursor;
+    const written = await tool('mutate', { ...mutation, claim }, 'alice');
+    assert.deepEqual(JSON.parse(written.result.content[0].text), { data: { applyDatalog: { added: 1 } } });
+    const result = await tool('subscribe', {
+      query: 'subscription($after: String!) @datalog { changes(after:$after) { predicate cursor } }', variables: { after }
+    }, 'alice');
+    assert.deepEqual(JSON.parse(result.result.content[0].text), change);
+    await closed.promise;
+    assert.equal(fetchMock.mock.callCount(), 3);
+  } finally {
+    fetchMock.mock.restore();
+    warn.mock.restore();
+  }
+});
+
 test('bounded subscription wait cancels a pending source on timeout or request abort', async () => {
   for (const cancelled of [false, true]) {
     let activeSignal: AbortSignal | undefined;
@@ -72,16 +139,6 @@ test('only query, mutate and subscribe register and operate with the MCP user', 
     assert.match(url, /\/api\/graph-events\?limit=1&after=1$/);
     return Response.json({ cursor: '2', items: [{ cursor: '2', kind: 'updated', nodeId: '10' }] });
   });
-  const request = async (method: string, params = {}, sub?: string) => {
-    const response = await mcpHandler.fetch(new Request('https://hub.example.com/mcp', {
-      method: 'POST', headers: { accept: 'application/json, text/event-stream', 'content-type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })
-    }), { authInfo: { token: '', clientId: 'test-client', scopes: [], extra: { sub } } });
-    const text = await response.text();
-    const frame = text.split('\n').find((line) => line.startsWith('data: '));
-    return JSON.parse(frame ? frame.slice(6) : text);
-  };
-  const tool = (name: string, args: object, sub?: string) => request('tools/call', { name, arguments: args }, sub);
   try {
     const initial = await request('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
     assert.match(initial.result.instructions, /__schema.*ontology/);

@@ -53,6 +53,127 @@ test('standard GraphQL introspection fits the selected field and depth bounds', 
   assert.ok(result.data?.__schema);
 });
 
+test('only the selected Datalog operation routes after tool and selection checks', async () => {
+  const requests: unknown[] = [];
+  const context: GraphqlContext = {
+    userId: 'reader',
+    async request(method, path, body) {
+      requests.push({ method, path, body });
+      return { data: { predicates: [] } };
+    },
+    async *changes() {}
+  };
+  for (const [query, error] of [
+    ['mutation @datalog { applyDatalog }', /query operation/],
+    ['query @datalog { __typename } mutation @datalog { applyDatalog }', /operationName/],
+    ['query @datalog @datalog { __typename }', /once/],
+    ['query @datalog(actor: "alice") { __typename }', /without arguments/],
+    [`query @datalog { ${'name '.repeat(513)} }`, /512/]
+  ] as const) {
+    const result = await executeGraphql({ query }, context, 'query');
+    assert.ok('errors' in result);
+    assert.match(result.errors![0].message, error);
+  }
+  assert.equal(requests.length, 0);
+
+  const query = `query Other { __typename }
+    query Selected($yes: Boolean!) @datalog {
+      predicates @include(if: $yes) { ...Info }
+    }
+    fragment Info on Predicate { name declaration rules } # keep @datalog`;
+  const input = { query, operationName: 'Selected', variables: { yes: true } };
+  assert.deepEqual(await executeGraphql(input, context, 'query'), { data: { predicates: [] } });
+  assert.deepEqual(requests, [{ method: 'POST', path: '/api/datalog/graphql', body: {
+    operation: 'query', request: { ...input, query: query.replace('@datalog', '        ') }
+  } }]);
+});
+
+test('HTTP introspection and errors use the signed-in actor and Datalog schema', async () => {
+  process.env.HUB_HTTP = 'http://hub.test';
+  delete process.env.HUB_CALLER_SECRET_FILE;
+  const warn = mock.method(console, 'warn', () => {});
+  const query = getIntrospectionQuery().replace('query IntrospectionQuery', 'query IntrospectionQuery @datalog');
+  const schema = { data: { __schema: { queryType: { name: 'Query' } } } };
+  const denied = { data: null, errors: [{ message: 'Access denied', path: ['predicates'],
+    locations: [{ line: 1, column: 18 }], extensions: { code: 'FORBIDDEN' } }] };
+  const fetchMock = mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    assert.equal(new URL(url).pathname, '/api/datalog/graphql');
+    assert.equal(new Headers(init.headers).get('x-hub-actor-kind'), 'human');
+    assert.equal(new Headers(init.headers).get('x-hub-actor'), 'user:reader');
+    const { request } = JSON.parse(String(init.body));
+    if (request.query === query.replace('@datalog', '        ')) return Response.json(schema);
+    if (request.query.includes('predicates')) return Response.json(denied);
+    return new Response('private backend diagnostics', { status: 500 });
+  });
+  try {
+    const read = async (document: string) => (await handleGraphqlHttp(post(document), { origin, userId: 'reader' })).json();
+    assert.deepEqual(await read(query), schema);
+    assert.deepEqual(await read('query @datalog { predicates { name } }'), denied);
+    const failure = await read('query @datalog { __typename }');
+    assert.equal(failure.errors[0].extensions.httpStatus, 500);
+    assert.doesNotMatch(JSON.stringify(failure), /private backend diagnostics/);
+    assert.equal(fetchMock.mock.callCount(), 3);
+  } finally {
+    fetchMock.mock.restore();
+    warn.mock.restore();
+  }
+});
+
+test('Datalog subscriptions decode split UTF-8 lines and preserve public errors while masking malformed events', async () => {
+  const first = { data: { changes: { predicate: 'café' } } };
+  const failure = { errors: [{ message: 'Invalid change cursor' }] };
+  const bytes = new TextEncoder().encode(`${JSON.stringify(first)}\r\n\n${JSON.stringify(failure)}`);
+  const split = bytes.indexOf(0xc3) + 1;
+  for (const malformed of [false, true]) {
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(bytes.slice(0, split));
+        controller.enqueue(bytes.slice(split));
+        if (malformed) controller.enqueue(new TextEncoder().encode('\nprivate diagnostics\n'));
+        controller.close();
+      }
+    });
+    const result = await executeGraphql({ query: 'subscription @datalog { changes { predicate } }' }, {
+      userId: 'reader', async *changes() {},
+      async request() { return new Response(stream, { headers: { 'content-type': 'application/x-ndjson' } }); }
+    }, 'subscription');
+    assert.ok(isEventStream(result));
+    const events = [];
+    for await (const event of result) events.push(event);
+    assert.deepEqual(JSON.parse(JSON.stringify(events)), malformed
+      ? [first, failure, { errors: [{ message: 'GraphQL operation failed' }] }]
+      : [first, failure]);
+  }
+});
+
+test('Datalog NDJSON reaches HTTP clients as GraphQL SSE', { timeout: 2000 }, async () => {
+  process.env.HUB_HTTP = 'http://hub.test';
+  delete process.env.HUB_CALLER_SECRET_FILE;
+  const warn = mock.method(console, 'warn', () => {});
+  const events = ['one', 'two'].map((cursor) => ({ data: { changes: { cursor } } }));
+  const fetchMock = mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    assert.equal(new URL(url).pathname, '/api/datalog/graphql');
+    assert.equal(new Headers(init.headers).get('x-hub-actor-kind'), 'human');
+    assert.equal(JSON.parse(String(init.body)).operation, 'subscription');
+    return new Response(events.map((event) => JSON.stringify(event) + '\n').join(''), {
+      headers: { 'content-type': 'application/x-ndjson' }
+    });
+  });
+  try {
+    const response = await handleGraphqlHttp(post('subscription @datalog { changes { cursor } }',
+      new Headers({ accept: 'text/event-stream' })), { origin, userId: 'reader' });
+    assert.match(response.headers.get('content-type')!, /^text\/event-stream/);
+    assert.equal(response.headers.get('cache-control'), 'private, no-store');
+    const sse = await response.text();
+    assert.match(sse, /event: complete/);
+    const results = sse.split('\n').filter((line) => line.startsWith('data: {')).map((line) => JSON.parse(line.slice(6)));
+    assert.deepEqual(results, events);
+  } finally {
+    fetchMock.mock.restore();
+    warn.mock.restore();
+  }
+});
+
 test('typed subscription shares one authorized node read per event across a busy stream', async () => {
   process.env.HUB_HTTP = 'http://hub.test';
   delete process.env.HUB_CALLER_SECRET_FILE;

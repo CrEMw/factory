@@ -1,0 +1,325 @@
+//! Parse and validate the whole program before persisting its declarations, rules and assertions.
+use std::collections::{BTreeMap, HashSet};
+
+use async_graphql::{Error, Result, dynamic::ResolverContext};
+use dl::{Pred, Stmt, Term, Vocab};
+use serde_json::{Value, json};
+use tracing::Instrument;
+
+use super::{Actor, SharedTx, Tx, db_error, schema};
+use crate::telemetry;
+
+#[derive(sqlx::FromRow)]
+struct Definition {
+    id: i64,
+    name: String,
+    places: Value,
+    one: bool,
+    inverse: Option<String>,
+    mine: bool,
+    clauses: Vec<String>,
+}
+
+pub(super) async fn catalog(tx: &mut Tx) -> anyhow::Result<Vocab> {
+    let rows = sqlx::query_as::<_, Definition>(
+        "select p.id, p.name, p.places, p.one, p.inverse, datalog.can_declare(p.writer_circle) as mine,
+           array(select c.text from datalog.clause c where c.predicate = p.id order by position) as clauses
+         from datalog.predicate p order by p.name"
+    ).fetch_all(&mut **tx).instrument(telemetry::db_span("read Datalog catalog")).await?;
+    let mut vocab = Vocab::default();
+    for row in rows {
+        let places = row
+            .places
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("invalid Datalog places"))?
+            .iter()
+            .map(|p| dl::Place {
+                name: p["name"].as_str().unwrap_or_default().into(),
+                ty: p["type"].as_str().map(String::from),
+            })
+            .collect();
+        let mut clauses = vec![];
+        for text in row.clauses {
+            let Ok(parsed) = dl::parse(&text) else {
+                anyhow::bail!("invalid stored rule")
+            };
+            let [Stmt::Clause(c)] = parsed.as_slice() else {
+                anyhow::bail!("invalid stored clause")
+            };
+            anyhow::ensure!(
+                c.head.pred == row.name && !c.body.is_empty(),
+                "invalid stored rule head"
+            );
+            clauses.push(c.clone());
+        }
+        // Write authority is checked against the selected fact audience by RLS at write time.
+        vocab.0.push(Pred {
+            id: row.id,
+            name: row.name,
+            places,
+            one: row.one,
+            inverse: row.inverse,
+            mine: row.mine,
+            writes: true,
+            clauses,
+            ..Default::default()
+        });
+    }
+    Ok(vocab)
+}
+
+fn tuple(lit: &dl::Lit) -> Result<Value> {
+    lit.args
+        .iter()
+        .map(|term| match term {
+            Term::Val(value) => Ok(value.to_json()),
+            _ => Err(Error::new("A stored fact requires literal values")),
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(Value::Array)
+}
+
+async fn declare(tx: &mut Tx, circle: &str, old: &Vocab, vocab: &mut Vocab) -> Result<()> {
+    for p in &mut vocab.0 {
+        if let Some(prior) = old.get(&p.name) {
+            if prior.places != p.places || prior.one != p.one || prior.inverse != p.inverse {
+                return Err(Error::new(
+                    "Existing predicate definitions cannot be replaced",
+                ));
+            }
+            continue;
+        }
+        let places = Value::Array(
+            p.places
+                .iter()
+                .map(|place| json!({"name": place.name, "type": place.ty}))
+                .collect(),
+        );
+        p.id = sqlx::query_scalar(
+            "insert into datalog.predicate(name,places,one,inverse,circle_labels,writer_circle)
+             values($1,$2,$3,$4,array[$5],$5) returning id",
+        )
+        .bind(&p.name)
+        .bind(places)
+        .bind(p.one)
+        .bind(&p.inverse)
+        .bind(circle)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db_error)?;
+    }
+    Ok(())
+}
+
+async fn rules(
+    tx: &mut Tx,
+    vocab: &Vocab,
+    clauses: BTreeMap<String, Vec<String>>,
+    circle: &str,
+) -> Result<()> {
+    for (name, texts) in clauses {
+        let pred = vocab
+            .get(&name)
+            .ok_or_else(|| Error::new("Unknown predicate"))?;
+        if !pred.clauses.is_empty() {
+            if !pred.clauses.iter().map(dl::print_clause).eq(texts) {
+                return Err(Error::new("A different rule already exists"));
+            }
+            continue;
+        }
+        for (index, text) in texts.into_iter().enumerate() {
+            let written = sqlx::query(
+                "insert into datalog.clause(predicate,position,text)
+                 select id,$2,$3 from datalog.predicate where id=$1 and writer_circle=$4",
+            )
+            .bind(pred.id)
+            .bind(index as i32)
+            .bind(text)
+            .bind(circle)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_error)?;
+            if written.rows_affected() != 1 {
+                return Err(Error::new("Predicate belongs to another circle"));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn write_facts(
+    tx: &mut Tx,
+    changes: Vec<Value>,
+    circle: &str,
+    owner: Option<&str>,
+    source: &str,
+) -> Result<()> {
+    if changes.is_empty() {
+        return Ok(());
+    }
+    // A retraction or functional replacement never touches another owner, source or audience.
+    let input = Value::Array(changes);
+    sqlx::query(
+        "delete from datalog.fact f using jsonb_to_recordset($1)
+             as c(predicate bigint, args jsonb, retract boolean, one boolean)
+         where f.predicate=c.predicate and f.circle_labels=array[$2]
+           and f.private_owner is not distinct from $3 and f.source_key=$4
+           and case when c.retract then f.args=c.args
+                    else c.one and f.args - -1 = c.args - -1 and f.args <> c.args end",
+    )
+    .bind(&input)
+    .bind(circle)
+    .bind(owner)
+    .bind(source)
+    .execute(&mut **tx)
+    .await
+    .map_err(db_error)?;
+    sqlx::query(
+        "insert into datalog.fact(predicate,args,circle_labels,writer_circle,private_owner,source_key)
+         select predicate,args,array[$2],$2,$3,$4 from jsonb_to_recordset($1)
+             as c(predicate bigint, args jsonb, retract boolean) where not retract
+         on conflict (predicate,circle_labels,private_owner,source_key,fact_key) do nothing")
+        .bind(&input).bind(circle).bind(owner).bind(source)
+        .execute(&mut **tx).await.map_err(db_error)?;
+    Ok(())
+}
+
+#[tracing::instrument(name = "datalog.apply", skip_all)]
+pub(super) async fn apply_program(
+    ctx: &ResolverContext<'_>,
+    program: &str,
+    circle: &str,
+    private: bool,
+    source_key: &str,
+) -> Result<Value> {
+    if source_key.trim().is_empty()
+        || source_key.starts_with("legacy:")
+        || source_key.len() > 512
+        || program.len() > 256 * 1024
+    {
+        return Err(Error::new("Invalid source key or program size"));
+    }
+    let actor = ctx.data::<Actor>()?;
+    let owner = private.then_some(actor.id.as_str());
+    let mut guard = ctx.data::<SharedTx>()?.lock().await;
+    let tx = guard.as_mut().expect("active graph operation");
+    let authorized: bool = sqlx::query_scalar("select graph.writable(array[$1],$1)")
+        .bind(circle)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db_error)?;
+    if !authorized {
+        return Err(Error::new("Circle write access required"));
+    }
+    sqlx::query("select pg_advisory_xact_lock(hashtext('datalog.write'),hashtext($1))")
+        .bind(circle)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_error)?;
+    let old = catalog(tx)
+        .await
+        .map_err(|_| Error::new("Invalid catalog"))?;
+    let statements = dl::parse_check(program, &old).map_err(|e| Error::new(e.show(program)))?;
+    if statements.is_empty() || statements.len() > 4096 {
+        return Err(Error::new("Expected 1 to 4096 Datalog statements"));
+    }
+    let mut vocab = dl::declared(&statements, &old);
+    let mut dependencies = HashSet::new();
+    let mut clauses = BTreeMap::<String, Vec<String>>::new();
+    let mut facts = vec![];
+    for statement in &statements {
+        match statement {
+            Stmt::Decl(d)
+                if !(private
+                    || d.input
+                    || d.public
+                    || d.readers.is_some()
+                    || d.writers.is_some()) =>
+            {
+                dependencies.extend(
+                    d.places
+                        .iter()
+                        .filter_map(|p| p.ty.as_deref())
+                        .filter(|t| !dl::TYPES.contains(t)),
+                );
+            }
+            Stmt::Clause(c) if c.body.is_empty() => facts.push((&c.head, false)),
+            Stmt::Clause(c) if !private => {
+                dependencies.extend(
+                    dl::deep(&c.body)
+                        .into_iter()
+                        .map(|(l, _)| l)
+                        .filter(|l| !dl::is_op(l))
+                        .map(|l| l.pred.as_str()),
+                );
+                clauses
+                    .entry(c.head.pred.clone())
+                    .or_default()
+                    .push(dl::print_clause(c));
+            }
+            Stmt::RetractFact(lit) => facts.push((lit, true)),
+            _ => {
+                return Err(Error::new(
+                    "Use scoped declarations, rules and facts. Private programs only accept facts.",
+                ));
+            }
+        }
+    }
+    let new_schema = vocab.0.len() > old.0.len() || !clauses.is_empty();
+    if private && new_schema {
+        return Err(Error::new("Declare predicates before adding private facts"));
+    }
+    if new_schema {
+        // A visible rule or type must never mention a name hidden from one of its readers.
+        let dependencies: Vec<&str> = dependencies.into_iter().collect();
+        let unsafe_dependency: bool = sqlx::query_scalar(
+            "select exists(select from datalog.predicate where name=any($1)
+             and not graph.label_covers(array[$2],circle_labels))",
+        )
+        .bind(dependencies)
+        .bind(circle)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db_error)?;
+        if unsafe_dependency {
+            return Err(Error::new("Hidden dependency in declaration"));
+        }
+    }
+    declare(tx, circle, &old, &mut vocab).await?;
+    let mut keys = HashSet::new();
+    let mut changes = vec![];
+    for (lit, retract) in facts {
+        let pred = vocab
+            .get(&lit.pred)
+            .ok_or_else(|| Error::new("Unknown predicate"))?;
+        if !pred.clauses.is_empty() || clauses.contains_key(&pred.name) {
+            return Err(Error::new("Derived predicates cannot be asserted"));
+        }
+        let args = tuple(lit)?;
+        let mut key = args.clone();
+        if pred.one {
+            key.as_array_mut().expect("tuple").pop();
+        }
+        if !keys.insert((pred.id, key)) {
+            return Err(Error::new("Only one change per fact key in a program"));
+        }
+        changes.push(json!({"predicate":pred.id,"args":args,"one":pred.one,"retract":retract}));
+    }
+    if clauses
+        .keys()
+        .any(|name| old.get(name).is_some_and(|p| p.clauses.is_empty()))
+    {
+        return Err(Error::new(
+            "An existing base predicate cannot become a rule",
+        ));
+    }
+    rules(tx, &vocab, clauses, circle).await?;
+    write_facts(tx, changes, circle, owner, source_key).await?;
+    if new_schema {
+        let catalog = catalog(tx)
+            .await
+            .map_err(|_| Error::new("Invalid stored declarations"))?;
+        schema::build(catalog).map_err(|_| Error::new("Invalid generated GraphQL schema"))?;
+    }
+    Ok(json!({"sourceKey":source_key,"statements":statements.len()}))
+}

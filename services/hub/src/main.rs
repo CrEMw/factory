@@ -9,6 +9,7 @@ mod circles_pg_tests;
 #[allow(dead_code)]
 mod ccpm;
 mod config;
+mod datalog;
 mod delivery_graph;
 mod directory_identity;
 mod documents;
@@ -793,6 +794,10 @@ fn build_app(db: PgPool, callers: callers::Callers, legacy: Router<PgPool>) -> R
                 .layer(DefaultBodyLimit::max(ontology::EDIT_BODY_LIMIT)),
         )
         .route(graph_events::PATH, get(graph_events::get))
+        .route(
+            datalog::PATH,
+            post(datalog::execute).layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
+        )
         .route(property_graph::PATH, get(property_graph::get))
         .route(graph_records::NODES_PATH, post(graph_records::create_node))
         .route(graph_records::NODE_PATH, patch(graph_records::patch_node))

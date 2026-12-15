@@ -89,6 +89,7 @@ deploy/overlay/templates/hub/seed.yaml
 deploy/overlay/values.yaml
 docs/chart.md
 docs/configuration.md
+docs/datalog.md
 docs/document-sync-api.md
 docs/identity-providers.md
 docs/migrations.md
@@ -101,6 +102,7 @@ examples/seed/people.toml
 examples/seed/repositories.toml
 examples/seed/scopes.toml
 examples/seed/tickets/0001-example.jsonl
+examples/transcripts.dl
 examples/values/README.md
 examples/values/cloudflare-access.yaml
 examples/values/minimal.yaml
@@ -244,6 +246,9 @@ services/.gitignore
 services/Cargo.lock
 services/Cargo.toml
 services/Dockerfile
+services/dl/Cargo.toml
+services/dl/src/lib.rs
+services/dl/src/sql.rs
 services/hub/Cargo.toml
 services/hub/baseline/1000_baseline.sql
 services/hub/baseline/1001_actor_meta.sql
@@ -286,6 +291,7 @@ services/hub/baseline/1037_policy_virtual_team_registration.sql
 services/hub/baseline/1038_scoped_domain_api.sql
 services/hub/baseline/1039_circle_policy_seed.sql
 services/hub/baseline/1040_memo_visible_circles.sql
+services/hub/baseline/1041_datalog_native.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/pg-schema.sql
@@ -318,6 +324,15 @@ services/hub/src/ccpm/wsjf.rs
 services/hub/src/circle_policy_seed_pg_tests.rs
 services/hub/src/circles_pg_tests.rs
 services/hub/src/config.rs
+services/hub/src/datalog.rs
+services/hub/src/datalog/events.rs
+services/hub/src/datalog/meeting_pg_tests.rs
+services/hub/src/datalog/meeting_source.sql
+services/hub/src/datalog/pg_tests.rs
+services/hub/src/datalog/program.rs
+services/hub/src/datalog/rehearsal_pg_tests.rs
+services/hub/src/datalog/schema.rs
+services/hub/src/datalog/ticket_source.sql
 services/hub/src/delivery_graph.rs
 services/hub/src/directory_identity.rs
 services/hub/src/documents.rs
