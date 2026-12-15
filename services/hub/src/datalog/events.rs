@@ -59,8 +59,37 @@ pub(super) fn change_type() -> Object {
         })
 }
 
+async fn next_change(
+    db: &PgPool,
+    actor: &Actor,
+    ids: Option<&[i64]>,
+    last: i64,
+) -> async_graphql::Result<(i64, String, String, String)> {
+    loop {
+        let mut tx = tx::begin_graph_snapshot(db, actor)
+            .await
+            .map_err(|_| Error::new("Subscription access unavailable"))?;
+        let next = sqlx::query_as(
+            "select e.id,p.name,e.kind,e.op from datalog.event e
+             join datalog.predicate p on p.id=e.predicate
+             where e.id > $1 and ($2::bigint[] is null or e.predicate=any($2))
+             order by e.id limit 1",
+        )
+        .bind(last)
+        .bind(ids)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        tx.commit().await.map_err(db_error)?;
+        if let Some(change) = next {
+            return Ok(change);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
 pub(super) fn subscription() -> Subscription {
-    Subscription::new("Subscription").field(SubscriptionField::new("changes",TypeRef::named_nn("Change"),|ctx| {
+    let changes = SubscriptionField::new("changes", TypeRef::named_nn("Change"), |ctx| {
         SubscriptionFieldFuture::new(async move {
             let feed = ctx.data::<Feed>()?;
             let cursor = DatalogCursor::new(&feed.start.0, &feed.actor)?;
@@ -76,26 +105,15 @@ pub(super) fn subscription() -> Subscription {
                 }
                 None => None,
             };
-            let state = (feed.db.clone(),feed.actor.clone(),cursor,ids,last);
-            Ok(futures_util::stream::try_unfold(state, |(db,actor,cursor,ids,last)| async move {
-                loop {
-                    let mut tx = tx::begin_graph_snapshot(&db,&actor).await
-                        .map_err(|_| Error::new("Subscription access unavailable"))?;
-                    let next: Option<(i64,String,String,String)> = sqlx::query_as(
-                        "select e.id,p.name,e.kind,e.op from datalog.event e
-                         join datalog.predicate p on p.id=e.predicate
-                         where e.id > $1 and ($2::bigint[] is null or e.predicate=any($2))
-                         order by e.id limit 1")
-                        .bind(last).bind(&ids).fetch_optional(&mut *tx).await.map_err(db_error)?;
-                    tx.commit().await.map_err(db_error)?;
-                    if let Some((id,predicate,kind,op)) = next {
-                        let change = json!({"predicate":predicate,"kind":kind,"op":op,"cursor":cursor.encode(id)?});
-                        return Ok(Some((FieldValue::owned_any(change),(db,actor,cursor,ids,id))));
-                    }
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                }
+            let state = (feed.db.clone(), feed.actor.clone(), cursor, ids, last);
+            Ok(futures_util::stream::try_unfold(state, |(db, actor, cursor, ids, last)| async move {
+                let (id, predicate, kind, op) = next_change(&db, &actor, ids.as_deref(), last).await?;
+                let change = json!({"predicate": predicate, "kind": kind, "op": op, "cursor": cursor.encode(id)?});
+                Ok(Some((FieldValue::owned_any(change), (db, actor, cursor, ids, id))))
             }))
         })
-    }).argument(InputValue::new("predicate",TypeRef::named(TypeRef::STRING)))
-      .argument(InputValue::new("after",TypeRef::named(TypeRef::STRING))))
+    })
+    .argument(InputValue::new("predicate", TypeRef::named(TypeRef::STRING)))
+    .argument(InputValue::new("after", TypeRef::named(TypeRef::STRING)));
+    Subscription::new("Subscription").field(changes)
 }

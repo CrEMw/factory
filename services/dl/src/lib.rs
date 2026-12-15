@@ -1924,7 +1924,13 @@ fn check_decl(d: &Decl, old: &Vocab, v: &Vocab) -> Result<(), Errs> {
             );
         }
         let ty = p.ty.as_deref().unwrap_or("any");
-        if !TYPES.contains(&ty) && (v.thing(ty).is_none() || ty == d.name) {
+        // A rule's inferred unary type can resolve to another kind. Only an explicit
+        // scalar key is stable enough for both SQL storage and GraphQL references.
+        if !TYPES.contains(&ty)
+            && (v.thing(ty).is_none()
+                || ty == d.name
+                || v.get(ty).is_some_and(|kind| kind.places[0].ty.is_none()))
+        {
             bad(
                 *pos,
                 format!(

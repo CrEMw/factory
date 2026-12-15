@@ -1137,6 +1137,10 @@ mod tests {
 
     #[test]
     fn declared_rule_types_cover_constants_bindings_and_computed_results() {
+        let alias = "decl person(id:string). active(P) :- person(P).";
+        let link = "decl link(key:active,v:string). link(1,\"x\").";
+        assert!(parse_check(&format!("{alias} {link}"), &Vocab::default()).is_err());
+        assert!(parse_check(link, &vocab(alias)).is_err());
         let v = vocab(&format!("{BASE} decl score(who: person, points: number)."));
         for rule in [
             "score(P, P) :- person(P).",

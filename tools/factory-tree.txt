@@ -102,7 +102,6 @@ examples/seed/people.toml
 examples/seed/repositories.toml
 examples/seed/scopes.toml
 examples/seed/tickets/0001-example.jsonl
-examples/transcripts.dl
 examples/values/README.md
 examples/values/cloudflare-access.yaml
 examples/values/minimal.yaml
@@ -294,6 +293,7 @@ services/hub/baseline/1040_memo_visible_circles.sql
 services/hub/baseline/1041_datalog_native.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
+services/hub/examples/transcripts.dl
 services/hub/pg-schema.sql
 services/hub/src/adopt.rs
 services/hub/src/callers.rs

@@ -232,7 +232,7 @@ else
     # The tools/ tests read hub-web code.
     has '^(services|hub-web|tools|\.tools)/' && parts="$parts node-tests"
     # A real Postgres: migrations, the link seed, code that talks to the graph database, and the Better Auth config with its version.
-    has '^(services/dl/|services/hub/src/datalog[./]|examples/transcripts\.dl$|services/hub/migrations/|services/hub/baseline/|services/hub/(Cargo\.toml|build\.rs)$|services/hub/seed/|services/hub/src/(adopt|migrations|main|pg_tests|pg_tests_chain|graph_view|graph|people|query|documents|callers|plan|plan_seed|logins|mailbox|tx)\.rs$|hub-web/src/lib/server/(auth-config|auth-pg\.test|tailnet-auth)\.ts$|hub-web/(auth\.cli\.ts|package\.json)$|tools/test-graph-pg\.sh$)' && parts="$parts graph-pg"
+    has '^(services/dl/|services/hub/src/datalog[./]|services/hub/examples/transcripts\.dl$|services/hub/migrations/|services/hub/baseline/|services/hub/(Cargo\.toml|build\.rs)$|services/hub/seed/|services/hub/src/(adopt|migrations|main|pg_tests|pg_tests_chain|graph_view|graph|people|query|documents|callers|plan|plan_seed|logins|mailbox|tx)\.rs$|hub-web/src/lib/server/(auth-config|auth-pg\.test|tailnet-auth)\.ts$|hub-web/(auth\.cli\.ts|package\.json)$|tools/test-graph-pg\.sh$)' && parts="$parts graph-pg"
     has '^(apphost|deploy|tools|\.tools)/|^aspire\.config\.json$|/Dockerfile$' && parts="$parts apphost chart helm-lint"
     has '^(services/hub/(migrations|baseline)/|tools/(canonical-bodies\.sh|test-pg-schema\.sh|pg-schema\.sql|test-graph-pg\.sh)$)' && parts="$parts pg-schema"
     # A change to tools/no-cyrillic.sh itself too: otherwise a weakened script would pass unchecked.

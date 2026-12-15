@@ -45,9 +45,10 @@ async fn scoped_capture_backfill_rehearsal() -> anyhow::Result<()> {
     .execute(&owner)
     .await?;
 
-    let mut tx = db.begin().await?;
+    let mut tx = owner.begin().await?;
     sqlx::raw_sql(
         r#"set transaction isolation level repeatable read;
+           set local role hub;
            set local search_path=pg_catalog,datalog,pg_temp;
            set local hub.actor='user:alice';
            set local hub.actor_kind='human';
@@ -118,6 +119,22 @@ async fn scoped_capture_backfill_rehearsal() -> anyhow::Result<()> {
         .await?;
         assert_eq!(recovered, (parts, cues, links, parts + cues));
     }
+    // Archive just the parent. The original owner must lose even the historical invalidations.
+    sqlx::raw_sql(
+        "reset role;
+         set local hub.actor='fixture';
+         set local hub.actor_kind='seed';
+         update graph.node set retired_at=now(), retire_reason='fixture' where kind='meeting';
+         set local role hub;
+         set local hub.actor='user:alice';
+         set local hub.actor_kind='human';",
+    )
+    .execute(&mut *tx)
+    .await?;
+    let archived: bool = sqlx::query_scalar(
+        "select not exists(table datalog.fact) and not exists(select from datalog.event where kind='fact')"
+    ).fetch_one(&mut *tx).await?;
+    assert!(archived);
     tx.rollback().await?;
     let empty: bool = sqlx::query_scalar(
         "select not exists(table datalog.fact) and not exists(table datalog.event)

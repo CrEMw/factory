@@ -156,7 +156,12 @@ BEGIN
     CASE split_part(source, ':', 2)
         WHEN 'capture' THEN RETURN EXISTS (
             SELECT FROM graph.node n JOIN graph.meeting_capture c ON (c.account,c.node_id)=(n.account,n.id)
+            JOIN graph.meeting_occurrence o ON (o.account,o.series,o.occurrence)=(c.account,c.series,c.occurrence)
+            JOIN graph.meeting_series r ON (r.account,r.series)=(c.account,c.series)
+            JOIN graph.node s ON (s.account,s.id)=(r.account,r.node_id)
+            JOIN graph.node m ON (m.account,m.id)=(o.account,o.node_id)
             WHERE n.scope_id=ref AND n.kind='transcript' AND n.retired_at IS NULL
+              AND s.retired_at IS NULL AND m.retired_at IS NULL
               AND c.private_owner IS NOT DISTINCT FROM owner_principal);
         WHEN 'ticket' THEN RETURN EXISTS (
             SELECT FROM graph.node n WHERE n.scope_id=ref AND n.kind='ticket' AND n.retired_at IS NULL);

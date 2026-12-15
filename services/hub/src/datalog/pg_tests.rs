@@ -69,7 +69,7 @@ async fn native_programs_use_the_readers_facts_even_for_rules_and_events() {
             ('home','user:alice',true,true,true,true), ('home','user:bob',false,false,true,false),
             ('home','user:carol',true,false,true,true);"
     ).execute(&owner).await.unwrap();
-    let declarations = include_str!("../../../../examples/transcripts.dl");
+    let declarations = include_str!("../../examples/transcripts.dl");
     for _ in 0..2 {
         let result = apply(&hub, "alice", declarations, false).await;
         assert!(result["errors"].is_null(), "{result}");
@@ -95,6 +95,18 @@ async fn native_programs_use_the_readers_facts_even_for_rules_and_events() {
     )
     .await;
     assert!(mismatch["errors"].is_array());
+    // Both aliases share a transaction. The first valid assertion must not survive the second error.
+    let atomic=send(&hub,"alice","mutation",json!({
+        "query":r#"mutation {
+            a:applyDatalog(circle:"home",sourceKey:"a",program:"home_segment(\"m\",\"early\",\"p\",0).")
+            b:applyDatalog(circle:"home",sourceKey:"legacy:ticket:bad",program:"home_segment(\"m\",\"late\",\"p\",1).")
+        }"#
+    })).await;
+    assert!(
+        atomic["data"].is_null()
+            && atomic["errors"][0]["message"] == "Invalid source key or program size",
+        "{atomic}"
+    );
     let ask = json!({"query":"{ changeCursor homeHasTranscript { meeting transcript } homeTotal { meeting transcript segments } }"});
     let before = send(&hub, "bob", "query", ask.clone()).await;
     assert_eq!(before["data"]["homeTotal"], json!([]), "{before}");

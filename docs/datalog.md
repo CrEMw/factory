@@ -16,7 +16,7 @@ budget. Hub checks the operation kind, caller, actor and permissions, then runs 
 with `async-graphql`. Omit the directive to use the current graph during migration.
 
 For a circle `home` with ontology namespace `home`, pass the contents of
-[transcripts.dl](../examples/transcripts.dl) in the variable `program`. An agent must also
+[transcripts.dl](../services/hub/examples/transcripts.dl) in the variable `program`. An agent must also
 supply `claim.why` to the MCP `mutate` tool.
 
 ```graphql
