@@ -1,6 +1,7 @@
 import type { McpServer } from '@modelcontextprotocol/server';
 import type { ExecutionResult } from 'graphql';
 import * as z from 'zod/v4';
+import { graphqlReadOnly } from '#lib/server/graphql-schema';
 import type { Claim } from '#lib/server/hub';
 import { createGraphqlContext } from '#lib/server/graphql-hub';
 import {
@@ -90,9 +91,9 @@ export function registerGraphqlTools(server: McpServer, userId?: string, clientI
     inputSchema: documentInput
   }, (input, ctx) => run(input, 'query', ctx.mcpReq.signal));
 
-  server.registerTool('mutate', {
-    description: 'Run a GraphQL mutation as the signed-in user. Send a claim explaining the reason for the write. ' +
-      'For Datalog use mutation @datalog with applyDatalog and a stable sourceKey for retries.',
+  if (!graphqlReadOnly()) server.registerTool('mutate', {
+    description: 'Legacy graph only. Send a claim explaining the reason for the write. ' +
+      'Use write_datalog for native facts and rules.',
     inputSchema: documentInput.extend({ claim })
   }, ({ claim: provenance, ...input }, ctx) => run(input, 'mutation', ctx.mcpReq.signal, provenance));
 

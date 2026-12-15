@@ -41,13 +41,19 @@ against that row at startup.
 
 ### GraphQL and MCP
 
-Use the same `/mcp` connection with `query`, `mutate`, and `subscribe`. All three accept a GraphQL operation as `query`,
+Use `query` and `subscribe` on `/mcp`. During migration, `mutate` remains available for the original graph.
+These tools accept a GraphQL operation as `query`,
 plus optional `variables` and `operationName`. Agent mutations require `claim.why`, which the Hub records with the write.
 The authenticated web endpoint also accepts same-origin JSON POST requests at `/api/graphql` and serves subscriptions as SSE.
 
 Use [native Datalog](datalog.md) directly with `read_datalog` for temporary rules and one final query,
 and `write_datalog` to persist a program. Both take Datalog text in `program`. GraphQL clients can select
-the native schema with `@datalog`. The original graph schema remains the default during migration.
+the native schema with `@datalog` for queries and subscriptions. Only `write_datalog` persists native data.
+
+After migrating all original graph writers, set `HUB_GRAPHQL_READ_ONLY=true` on `hub-web` and reconnect MCP
+clients. This removes `mutate` and disables GraphQL mutations over both HTTP and MCP. Leave it unset while
+clients such as `tools/handoff-dispatch.mjs` still use `updateNode` or operators need `graphCommand`.
+The switch does not migrate data, change grants or disable REST endpoints.
 
 Use standard `__schema` and `__type` to inspect types generated from the installed ontology. The `ontology` field gives
 the graph labels, directed shapes, confirmation rules, generic write capabilities and property descriptors. Use `node`,

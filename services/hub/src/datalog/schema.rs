@@ -15,7 +15,7 @@ use async_graphql::{
 use dl::{Pred, Vocab};
 use serde_json::Value as Json;
 
-use super::{Actor, DEFAULT_LIMIT, MAX_LIMIT, SharedTx, program};
+use super::{DEFAULT_LIMIT, MAX_LIMIT, SharedTx, program};
 
 fn pascal(name: &str) -> String {
     let mut result = String::new();
@@ -345,42 +345,6 @@ fn ask_datalog(shape: Arc<Shape>) -> Field {
     )
 }
 
-fn mutation() -> Object {
-    let field = Field::new("applyDatalog", TypeRef::named_nn("JSON"), |ctx| {
-        FieldFuture::new(async move {
-            let program = ctx.args.try_get("program")?.string()?;
-            let circle = ctx.args.try_get("circle")?.string()?;
-            let private = ctx.args.try_get("private")?.boolean()?;
-            let source_key = ctx.args.try_get("sourceKey")?.string()?;
-            let mut guard = ctx.data::<SharedTx>()?.lock().await;
-            let result = program::apply_program(
-                guard.as_mut().expect("active graph operation"),
-                ctx.data::<Actor>()?,
-                program,
-                circle,
-                private,
-                source_key,
-            )
-            .await?;
-            Ok(Some(Value::from_json(result)?))
-        })
-    })
-    .argument(InputValue::new(
-        "program",
-        TypeRef::named_nn(TypeRef::STRING),
-    ))
-    .argument(InputValue::new(
-        "circle",
-        TypeRef::named_nn(TypeRef::STRING),
-    ))
-    .argument(InputValue::new("private", TypeRef::named_nn(TypeRef::BOOLEAN)).default_value(false))
-    .argument(InputValue::new(
-        "sourceKey",
-        TypeRef::named_nn(TypeRef::STRING),
-    ));
-    Object::new("Mutation").field(field)
-}
-
 #[tracing::instrument(name = "datalog.graphql.schema", skip_all, fields(predicates = vocab.0.len()))]
 pub(super) fn build(vocab: Vocab) -> Result<Schema, SchemaError> {
     let mut roots = HashSet::from([
@@ -424,13 +388,12 @@ pub(super) fn build(vocab: Vocab) -> Result<Schema, SchemaError> {
         types: vocab.types(),
         vocab,
     });
-    let mut builder = Schema::build("Query", Some("Mutation"), Some("Subscription"))
+    let mut builder = Schema::build("Query", None, Some("Subscription"))
         .limit_depth(16)
         .limit_complexity(512)
         .register(Scalar::new("JSON"))
         .register(predicate_type())
         .register(super::events::change_type())
-        .register(mutation())
         .register(super::subscription());
     let mut query = Object::new("Query")
         .field(predicates(&shape))

@@ -4,7 +4,7 @@ import {
 } from 'graphql';
 import { createYoga, type Plugin } from 'graphql-yoga';
 import { createGraphqlContext, DATALOG_ENDPOINT, loadOntology, type GraphqlContext } from '#lib/server/graphql-hub';
-import { createGraphqlSchema } from '#lib/server/graphql-schema';
+import { createGraphqlSchema, graphqlReadOnly } from '#lib/server/graphql-schema';
 
 export const MAX_GRAPHQL_QUERY_LENGTH = 32_000;
 export const MAX_GRAPHQL_BODY_BYTES = 2 * 1024 * 1024;
@@ -119,6 +119,9 @@ export async function executeGraphql(
     checkSelectionBudget(document, operation.selectionSet);
 
     const routes = operation.directives?.filter((directive) => directive.name.value === 'datalog');
+    if (operation.operation === 'mutation' && (routes?.length || graphqlReadOnly())) {
+      throw new GraphQLError('GraphQL is read-only here. Use write_datalog for native writes.');
+    }
     if (routes?.length) {
       const [route] = routes;
       if (routes.length !== 1 || route.arguments?.length || !route.loc) {

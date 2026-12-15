@@ -353,3 +353,33 @@ test('GraphQL SSE sends selected fields as the signed-in actor and aborts its so
     warn.mock.restore();
   }
 });
+
+test('read-only HTTP schema omits all mutations, including control mode, and rejects selected writes', async () => {
+  const previous = process.env.HUB_GRAPHQL_READ_ONLY;
+  let count = 0;
+  const fetchMock = mock.method(globalThis, 'fetch', async () => Response.json({
+    ...ontology, control_only: ++count > 1, circle_policy_revision: 4
+  }));
+  const warn = mock.method(console, 'warn', () => {});
+  process.env.HUB_HTTP = 'http://hub.test';
+  delete process.env.HUB_CALLER_SECRET_FILE;
+  try {
+    const read = async (q: string) => (await handleGraphqlHttp(post(q), { origin, userId: 'reader' })).json();
+    assert.match((await read('mutation @datalog { __typename }')).errors[0].message, /write_datalog/);
+    process.env.HUB_GRAPHQL_READ_ONLY = 'true';
+    assert.match((await read('mutation { __typename }')).errors[0].message, /write_datalog/);
+    assert.equal(fetchMock.mock.callCount(), 0);
+    for (const control of [false, true]) {
+      const result = await read('{ __schema { mutationType { name } subscriptionType { name } } ontology { commands { name } } }');
+      assert.deepEqual(result.data, {
+        __schema: { mutationType: null, subscriptionType: control ? null : { name: 'Subscription' } },
+        ontology: { commands: [] }
+      });
+    }
+  } finally {
+    if (previous === undefined) delete process.env.HUB_GRAPHQL_READ_ONLY;
+    else process.env.HUB_GRAPHQL_READ_ONLY = previous;
+    fetchMock.mock.restore();
+    warn.mock.restore();
+  }
+});

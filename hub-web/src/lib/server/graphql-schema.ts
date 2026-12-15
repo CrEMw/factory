@@ -212,9 +212,14 @@ const OntologyType = new GraphQLObjectType({ name: 'Ontology', fields: {
   views: { type: list(DomainOperationType) },
   commands: { type: list(DomainOperationType) }
 } });
+export function graphqlReadOnly() {
+  return process.env.HUB_GRAPHQL_READ_ONLY === 'true';
+}
+
 export function createGraphqlSchema(ontology: Ontology): GraphQLSchema {
   const scoped = ontology?.scoped === true;
-  const editScopes = ontology?.edit_scopes ?? [];
+  const readOnly = graphqlReadOnly();
+  const editScopes = readOnly ? [] : ontology?.edit_scopes ?? [];
   const controlOnly = ontology?.control_only === true;
   const circlePolicyRevision = ontology?.circle_policy_revision ?? undefined;
   const { view, command } = domainFields(
@@ -229,9 +234,9 @@ export function createGraphqlSchema(ontology: Ontology): GraphQLSchema {
     } });
     return new GraphQLSchema({
       query: new GraphQLObjectType({ name: 'Query', fields: {
-        ontology: { type: new GraphQLNonNull(control), resolve: () => ({ circlePolicyRevision, commands: command.metadata }) }
+        ontology: { type: new GraphQLNonNull(control), resolve: () => ({ circlePolicyRevision, commands: readOnly ? [] : command.metadata }) }
       } }),
-      ...(command.config && { mutation: new GraphQLObjectType({ name: 'Mutation', fields: { graphCommand: command.config } }) })
+      ...(!readOnly && command.config && { mutation: new GraphQLObjectType({ name: 'Mutation', fields: { graphCommand: command.config } }) })
     });
   }
   const nodeTypes = new Map<string, GraphQLObjectType>();
@@ -275,7 +280,7 @@ export function createGraphqlSchema(ontology: Ontology): GraphQLSchema {
     const { configs, metadata, writeFields } = propertyFields(definition, nodeFields, scoped);
     nodeTypes.set(definition.label, new GraphQLObjectType({ name: graphqlType, interfaces: [Node],
       fields: { ...nodeFields, ...configs } }));
-    nodeKinds.push({ ...definition, graphqlType, fields: metadata, writeFields });
+    nodeKinds.push({ ...definition, ...(readOnly && { writable: false, parent_writable: false }), graphqlType, fields: metadata, writeFields });
   }
 
   const edgeFields = (source: GraphQLObjectType | GraphQLInterfaceType = Node, target = source,
@@ -309,9 +314,9 @@ export function createGraphqlSchema(ontology: Ontology): GraphQLSchema {
     const { configs, metadata, writeFields } = propertyFields(definition, base, scoped);
     edgeTypes.set(key, new GraphQLObjectType({ name: graphqlType, interfaces: [Edge], fields: { ...base, ...configs } }));
     uniqueEdge.set(label, uniqueEdge.has(label) ? null : graphqlType);
-    edgeKinds.push({ ...definition, needsConfirm: definition.needs_confirm, graphqlType, fields: metadata, writeFields });
+    edgeKinds.push({ ...definition, ...(readOnly && { linkable: false }), needsConfirm: definition.needs_confirm, graphqlType, fields: metadata, writeFields });
   }
-  const mutations = {
+  const mutations = readOnly ? undefined : {
     ...recordMutations(Node, Edge, scoped, editScopes.length > 0, editScopes.some(({ circle }) => circle === null),
       nodeKinds.filter(kind => kind.writable || kind.parent_writable),
       edgeKinds, async (context, id) => (await readGraphNode(context.request, id))?.label),
@@ -330,7 +335,7 @@ export function createGraphqlSchema(ontology: Ontology): GraphQLSchema {
       ontology: { type: new GraphQLNonNull(OntologyType),
         resolve: () => ({ nodeKinds, edgeTypes: edgeKinds, scoped, circles: ontology?.circles ?? [],
           editScopes, revision: editScopes.find(({ circle }) => circle === null)?.revision, circlePolicyRevision,
-          views: view.metadata, commands: command.metadata }) },
+          views: view.metadata, commands: readOnly ? [] : command.metadata }) },
       changeCursor: {
         type: new GraphQLNonNull(GraphQLString),
         description: 'Current cursor for a new changes subscription.',
@@ -352,7 +357,7 @@ export function createGraphqlSchema(ontology: Ontology): GraphQLSchema {
           ...filters, node: node == null ? undefined : decodeNodeLookupId(node, scoped)
         }) }
     } }),
-    mutation: new GraphQLObjectType<unknown, GraphqlContext>({ name: 'Mutation', fields: mutations }),
+    mutation: mutations && new GraphQLObjectType<unknown, GraphqlContext>({ name: 'Mutation', fields: mutations }),
     subscription: new GraphQLObjectType<unknown, GraphqlContext>({ name: 'Subscription', fields: {
       changes: { type: new GraphQLNonNull(ChangeType), args: { after: { type: GraphQLString } },
         subscribe: (_, { after }, context) => context.changes(after ?? undefined), resolve: (change) => change }

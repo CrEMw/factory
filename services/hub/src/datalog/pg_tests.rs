@@ -27,11 +27,18 @@ async fn send(hub: &Router, user: &str, operation: &str, request: Value) -> Valu
     result
 }
 
-async fn apply(hub: &Router, user: &str, program: &str, private: bool) -> Value {
-    send(hub,user,"mutation",json!({
-        "query": "mutation($program:String!, $private:Boolean!) { applyDatalog(program:$program,circle:\"home\",sourceKey:\"import\",private:$private) }",
-        "variables":{"program":program,"private":private}
-    })).await
+async fn apply(hub: &Router, user: &str, program: &str, private: bool) -> (StatusCode, Value) {
+    call(
+        hub,
+        user,
+        "agent",
+        "POST",
+        super::WRITE_PATH,
+        json!({
+            "program":program,"circle":"home","sourceKey":"import","private":private
+        }),
+    )
+    .await
 }
 
 async fn first_change(hub: &Router, user: &str, cursor: &Value) -> Value {
@@ -202,7 +209,7 @@ async fn native_programs_use_the_readers_facts_even_for_rules_and_events() {
     let declarations = include_str!("../../examples/transcripts.dl");
     for _ in 0..2 {
         let result = apply(&hub, "alice", declarations, false).await;
-        assert!(result["errors"].is_null(), "{result}");
+        assert_eq!(result.0, StatusCode::OK, "{:?}", result.1);
     }
     for (user, program) in [
         ("carol", "decl home_rogue(x: string)."),
@@ -215,7 +222,7 @@ async fn native_programs_use_the_readers_facts_even_for_rules_and_events() {
         ),
     ] {
         let result = apply(&hub, user, program, false).await;
-        assert!(result["errors"].is_array(), "{result}");
+        assert!(result.0.is_client_error(), "{:?}", result.1);
     }
     let mismatch = send(
         &hub,
@@ -225,18 +232,46 @@ async fn native_programs_use_the_readers_facts_even_for_rules_and_events() {
     )
     .await;
     assert!(mismatch["errors"].is_array());
-    // Both aliases share a transaction. The first valid assertion must not survive the second error.
-    let atomic=send(&hub,"alice","mutation",json!({
-        "query":r#"mutation {
-            a:applyDatalog(circle:"home",sourceKey:"a",program:"home_segment(\"m\",\"early\",\"p\",0).")
-            b:applyDatalog(circle:"home",sourceKey:"legacy:ticket:bad",program:"home_segment(\"m\",\"late\",\"p\",1).")
-        }"#
-    })).await;
-    assert!(
-        atomic["data"].is_null()
-            && atomic["errors"][0]["message"] == "Invalid source key or program size",
-        "{atomic}"
+    let schema = send(
+        &hub,
+        "alice",
+        "query",
+        json!({"query":"{ __schema { mutationType { name } } }"}),
+    )
+    .await;
+    assert_eq!(schema, json!({"data":{"__schema":{"mutationType":null}}}));
+    let rejected = send(
+        &hub,
+        "alice",
+        "mutation",
+        json!({"query":"mutation { applyDatalog }"}),
+    )
+    .await;
+    assert_eq!(
+        rejected["errors"][0]["message"],
+        "Use write_datalog for writes"
     );
+    // A failed assertion must also roll back a declaration in the same program.
+    let bad = apply(
+        &hub,
+        "alice",
+        r#"decl home_abort(x:string). home_abort("x"). home_abort("x")."#,
+        false,
+    )
+    .await;
+    assert_eq!(bad.0, StatusCode::BAD_REQUEST);
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "select exists(select from datalog.predicate where name='home_abort')"
+        )
+        .fetch_one(&owner)
+        .await
+        .unwrap()
+    );
+    let reserved = call(&hub,"alice","agent","POST",super::WRITE_PATH,json!({
+        "program":r#"home_segment("m","early","p",0)."#,"circle":"home","sourceKey":"legacy:ticket:bad"
+    })).await;
+    assert_eq!(reserved.0, StatusCode::BAD_REQUEST);
     let ask = json!({"query":"{ changeCursor homeHasTranscript { meeting transcript } homeTotal { meeting transcript segments } }"});
     let before = send(&hub, "bob", "query", ask.clone()).await;
     assert_eq!(before["data"]["homeTotal"], json!([]), "{before}");
@@ -254,7 +289,7 @@ async fn native_programs_use_the_readers_facts_even_for_rules_and_events() {
             (shared.as_str(), false),
         ] {
             let result = apply(&hub, "alice", program, private).await;
-            assert!(result["errors"].is_null(), "{result}");
+            assert_eq!(result.0, StatusCode::OK, "{:?}", result.1);
         }
     }
     let peer = send(&hub, "bob", "query", ask.clone()).await;
@@ -330,7 +365,7 @@ async fn native_programs_use_the_readers_facts_even_for_rules_and_events() {
         r#"home_name(1,"new")."#,
     ] {
         let out = apply(&hub, "alice", program, false).await;
-        assert!(out["errors"].is_null(), "{out}");
+        assert_eq!(out.0, StatusCode::OK, "{:?}", out.1);
     }
     let bad = apply(
         &hub,
@@ -339,7 +374,7 @@ async fn native_programs_use_the_readers_facts_even_for_rules_and_events() {
         false,
     )
     .await;
-    assert!(bad["errors"].is_array());
+    assert_eq!(bad.0, StatusCode::BAD_REQUEST);
     let nested = send(
         &hub,
         "bob",
@@ -354,7 +389,7 @@ async fn native_programs_use_the_readers_facts_even_for_rules_and_events() {
     );
     for _ in 0..2 {
         let out = apply(&hub, "alice", r#"retract home_name(1,"new")."#, false).await;
-        assert!(out["errors"].is_null(), "{out}");
+        assert_eq!(out.0, StatusCode::OK, "{:?}", out.1);
     }
     let count:i64=sqlx::query_scalar("select count(*) from datalog.event where kind='fact' and predicate=(select id from datalog.predicate where name='home_name')").fetch_one(&owner).await.unwrap();
     assert_eq!(count, 4);
