@@ -179,6 +179,34 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
         assert_eq!(status, 200, "{result}");
         assert_eq!(result["rows"].as_array().unwrap().len(), 1);
     }
+    // A verified delivery edge is still immutable when the operator classifies it.
+    sqlx::raw_sql(r#"begin;
+        set local hub.actor='seed:delivery'; set local hub.actor_kind='seed';
+        insert into graph.node(kind,key) values ('pull_request','sample-pr'),('repository','sample-repo');
+        insert into graph.edge(src,src_kind,rel,dst,dst_kind,state)
+           select a.id,a.kind,'in_repository',b.id,b.kind,'confirmed'
+           from graph.node a,graph.node b where a.key='sample-pr' and b.key='sample-repo';
+        select set_config('fixture.delivery',jsonb_build_object(
+            'classifyNodes',(select jsonb_agg(jsonb_build_object('recordId',scope_id,'circleLabels',array['team'],'writerCircle','team'))
+                 from graph.node where key in ('sample-pr','sample-repo')),
+            'classifyEdges',(select jsonb_agg(jsonb_build_object('recordId',scope_id,'circleLabels',array['home','team'],'writerCircle','team'))
+                 from graph.edge where rel='in_repository'))::text,true);
+        set local role hub;
+        set local hub.actor='user:operator'; set local hub.actor_kind='agent';
+        set local hub.actor_meta='{"claim":{"why":"classify delivery fixture"}}';
+        select graph.apply_circle_policy(0,'fixture-delivery',current_setting('fixture.delivery')::jsonb);
+        reset role;
+        do $$ begin
+            if not exists(select from graph.edge where rel='in_repository' and writer_circle='team') then
+                raise exception 'missing classified edge';
+            end if;
+            begin
+                update graph.edge set name='forged' where rel='in_repository';
+                raise exception 'delivery evidence changed';
+            exception when sqlstate 'GRDEL' then null;
+            end;
+        end $$;
+        rollback;"#).execute(&owner).await?;
     db.close().await;
     owner.close().await;
     sqlx::query(&format!("drop database {database}"))

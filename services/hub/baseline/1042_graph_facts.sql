@@ -85,3 +85,29 @@ ALTER POLICY read ON datalog.event USING (
         (SELECT predicate,args,circle_labels,coalesce(private_owner,''),source_key FROM datalog.graph_rows)
     ELSE datalog.source_visible(source_key,private_owner) END
 );
+
+-- A policy operator can classify an imported link once. Only the delivery
+-- importer can change its source evidence or lifecycle.
+CREATE OR REPLACE FUNCTION graph.delivery_edge_guard() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'pg_temp'
+    AS $$
+BEGIN
+    IF (NEW.src_kind, NEW.rel, NEW.dst_kind) = ('repository', 'in_project', 'project') THEN
+        RETURN NEW;
+    END IF;
+    IF TG_OP = 'UPDATE' AND OLD.circle_labels IS NULL AND OLD.writer_circle IS NULL
+        AND NEW.circle_labels IS NOT NULL AND NEW.writer_circle IS NOT NULL
+        AND (to_jsonb(NEW) - ARRAY['circle_labels','writer_circle']) =
+            (to_jsonb(OLD) - ARRAY['circle_labels','writer_circle'])
+        AND graph.policy_classification_allowed('edge',NEW.account,NEW.id,NEW.circle_labels,NEW.writer_circle)
+    THEN
+        RETURN NEW;
+    END IF;
+    IF current_setting('hub.actor_kind', true) IS DISTINCT FROM 'seed'
+        OR current_setting('hub.actor', true) IS DISTINCT FROM 'seed:delivery' THEN
+        RAISE EXCEPTION 'delivery_seed_required' USING ERRCODE = 'GRDEL';
+    END IF;
+    RETURN NEW;
+END;
+$$;
