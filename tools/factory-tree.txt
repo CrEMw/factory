@@ -291,6 +291,7 @@ services/hub/baseline/1038_scoped_domain_api.sql
 services/hub/baseline/1039_circle_policy_seed.sql
 services/hub/baseline/1040_memo_visible_circles.sql
 services/hub/baseline/1041_datalog_native.sql
+services/hub/baseline/1042_graph_facts.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/examples/transcripts.dl
@@ -326,6 +327,7 @@ services/hub/src/circles_pg_tests.rs
 services/hub/src/config.rs
 services/hub/src/datalog.rs
 services/hub/src/datalog/events.rs
+services/hub/src/datalog/graph.dl
 services/hub/src/datalog/meeting_pg_tests.rs
 services/hub/src/datalog/meeting_source.sql
 services/hub/src/datalog/pg_tests.rs

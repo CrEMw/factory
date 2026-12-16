@@ -6,6 +6,11 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+### Added
+
+- Opt in to classified graph snapshots via the Datalog seed. Migration 1042 adds source checks
+  for facts and journal entries, with recursive dependencies and per-meeting Teams totals.
+
 ## [0.22.0] - 2026-12-15
 
 ### Changed

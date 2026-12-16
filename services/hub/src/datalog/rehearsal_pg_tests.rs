@@ -1,4 +1,4 @@
-//! Rollback-only rehearsal on a disposable migrated database. All reads and copies run as hub.
+//! Compare actor-visible facts and exercise the committed owner seed in a disposable database.
 
 use serde_json::Value;
 
@@ -24,7 +24,7 @@ async fn parity(tx: &mut Tx, expected: i64) -> anyhow::Result<()> {
 #[tokio::test]
 #[ignore = "needs the Aspire Hub PostgreSQL test database"]
 async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
-    let (admin, database, owner, db, _hub) =
+    let (admin, database, owner, db, hub) =
         crate::scoped_domain_pg_tests::fixture("rehearsal").await;
     sqlx::raw_sql(
         "begin;
@@ -114,10 +114,90 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
     .fetch_one(&owner)
     .await?;
     assert!(empty);
+    let mut tx = owner.begin().await?;
+    sqlx::raw_sql(
+        "set transaction isolation level repeatable read;
+         set local search_path=pg_catalog,datalog,pg_temp;
+         set local hub.actor='fixture'; set local hub.actor_kind='seed';
+         set constraints all immediate;",
+    )
+    .execute(&mut *tx)
+    .await?;
+    assert_eq!(refresh(&mut tx).await?, 11); // three tickets and two confirmed edges
+    assert_eq!(refresh(&mut tx).await?, 0);
+    for (actor, paths) in [("user:alice", 3), ("user:bob", 1)] {
+        sqlx::raw_sql("set local role hub; set local hub.actor_kind='human';")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("select set_config('hub.actor',$1,true)")
+            .bind(actor)
+            .execute(&mut *tx)
+            .await?;
+        let vocab = program::catalog(&mut tx).await?;
+        super::schema::build(vocab.clone()).unwrap();
+        let result = program::ask(&mut tx, &vocab, "?- hub_precedes(X,Y).", 100)
+            .await
+            .unwrap();
+        assert_eq!(result["rows"].as_array().unwrap().len(), paths);
+        assert!(dl::parse_check(r#"hub_kind("fake","ticket")."#, &vocab).is_err());
+    }
+    sqlx::raw_sql(
+        "reset role; set local hub.actor='fixture'; set local hub.actor_kind='seed';
+         update public.tickets set status='doing' where code='b';
+         set local role hub; set local hub.actor='user:alice'; set local hub.actor_kind='human';",
+    )
+    .execute(&mut *tx)
+    .await?;
+    let vocab = program::catalog(&mut tx).await?;
+    let stale = program::ask(&mut tx, &vocab, "?- hub_status(X,Y).", 100)
+        .await
+        .unwrap();
+    assert_eq!(stale["rows"].as_array().unwrap().len(), 2);
+    sqlx::raw_sql("reset role; set local hub.actor='fixture'; set local hub.actor_kind='seed';")
+        .execute(&mut *tx)
+        .await?;
+    assert_eq!(refresh(&mut tx).await?, 2);
+    assert_eq!(refresh(&mut tx).await?, 0);
+    tx.rollback().await?;
+    // Exercise the real seed hook and committed journal through the authenticated reader.
+    let seeds = crate::seed::Seeds {
+        datalog: Some(r#"{"graph":"classified"}"#.into()),
+        ..Default::default()
+    };
+    sqlx::query("update graph.circle_member set agent_read=true where principal='user:alice'")
+        .execute(&owner)
+        .await?;
+    let mut previous = None;
+    for _ in 0..2 {
+        crate::seed::apply_domain(&owner, &seeds).await?;
+        let cursor: (i64, i64) = sqlx::query_as("select count(*),max(id) from datalog.event")
+            .fetch_one(&owner)
+            .await?;
+        assert_eq!(previous.get_or_insert(cursor), &cursor);
+        let (status,result)=crate::scoped_domain_pg_tests::call(&hub,"alice","agent","POST",super::READ_PATH,
+           serde_json::json!({"program":"root(X) :- hub_status(X,_), not hub_precedes(_,X). ?- root(X)."})).await;
+        assert_eq!(status, 200, "{result}");
+        assert_eq!(result["rows"].as_array().unwrap().len(), 1);
+    }
     db.close().await;
     owner.close().await;
     sqlx::query(&format!("drop database {database}"))
         .execute(&admin)
         .await?;
     Ok(())
+}
+
+pub(super) async fn refresh(tx: &mut Tx) -> anyhow::Result<u64> {
+    let changed = program::refresh_graph(tx).await?;
+    let identical: bool = sqlx::query_scalar(
+        "with loaded as (
+      select predicate,args,circle_labels,writer_circle,private_owner,source_key from datalog.fact
+      where starts_with(source_key,'legacy:graph:'))
+      select not exists ((table datalog.graph_rows except all table loaded) union all
+                         (table loaded except all table datalog.graph_rows))",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    assert!(identical);
+    Ok(changed)
 }

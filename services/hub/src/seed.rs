@@ -1,5 +1,5 @@
 //! Hub seeds from a directory (step 2.6 of the factory plan): `people.toml`, `components.toml`, `scopes.toml`,
-//! `repositories.toml`, `tracker.toml`, `delivery.json`, `ontology.json`, `circle-policy.json`, `tickets/*.jsonl`
+//! `repositories.toml`, `tracker.toml`, `delivery.json`, `ontology.json`, `circle-policy.json`, `datalog.json`, `tickets/*.jsonl`
 //! and `links/*.jsonl` (by file name) are read at startup from `HUB_SEED_DIR` instead of being embedded in the binary.
 //! That way an installation carries its data next to the image, not inside it.
 //!
@@ -22,6 +22,7 @@ const TICKET_READINESS: &str = "ticket-readiness.json";
 const PROJECT_SCHEDULE: &str = "project-schedule.json";
 const PROJECT_FLOW: &str = "project-flow.json";
 const ONTOLOGY: &str = "ontology.json";
+const DATALOG: &str = "datalog.json";
 const CIRCLE_POLICY: &str = "circle-policy.json";
 
 /// Seed file texts; `None`: the file is not in the directory.
@@ -35,6 +36,7 @@ pub struct Seeds {
     pub tracker: Option<String>,
     pub delivery: Option<String>,
     /// `ontology.json`: installation property definitions, applied by `hub migrate` (`sync_ontology`).
+    pub datalog: Option<String>,
     pub ontology: Option<String>,
     pub ticket_readiness: Option<String>,
     pub project_schedule: Option<String>,
@@ -92,6 +94,7 @@ impl Seeds {
             repositories: file("repositories.toml")?,
             tracker: file("tracker.toml")?,
             delivery: file("delivery.json")?,
+            datalog: file(DATALOG)?,
             ontology: file(ONTOLOGY)?,
             ticket_readiness: file(TICKET_READINESS)?,
             project_schedule: file(PROJECT_SCHEDULE)?,
@@ -110,6 +113,7 @@ impl Seeds {
             ("repositories.toml", &self.repositories),
             ("tracker.toml", &self.tracker),
             ("delivery.json", &self.delivery),
+            (DATALOG, &self.datalog),
             (ONTOLOGY, &self.ontology),
             (TICKET_READINESS, &self.ticket_readiness),
             (PROJECT_SCHEDULE, &self.project_schedule),
@@ -235,6 +239,24 @@ pub(crate) async fn apply_domain(db: &PgPool, seeds: &Seeds) -> anyhow::Result<(
     .await
     .context("classify seeded edges")?;
     tx.commit().await.context("commit seed classification")?;
+    if let Some(text) = &seeds.datalog {
+        let config: serde_json::Value = serde_json::from_str(text).context("parse datalog.json")?;
+        anyhow::ensure!(
+            config == serde_json::json!({"graph":"classified"}),
+            "expected classified graph in datalog.json"
+        );
+        let mut tx = db.begin().await?;
+        sqlx::raw_sql(
+            "set transaction isolation level repeatable read;
+            set local hub.actor='seed:datalog'; set local hub.actor_kind='seed';
+            lock table datalog.predicate in share row exclusive mode nowait;",
+        )
+        .execute(&mut *tx)
+        .await?;
+        let changes = crate::datalog::refresh_graph(&mut tx).await?;
+        tx.commit().await?;
+        tracing::info!(changes, "refreshed classified graph facts");
+    }
     Ok(())
 }
 
