@@ -72,12 +72,13 @@ struct Definition {
     one: bool,
     inverse: Option<String>,
     mine: bool,
+    managed: bool,
     clauses: Vec<String>,
 }
 
 pub(super) async fn catalog(tx: &mut Tx) -> anyhow::Result<Vocab> {
     let rows = sqlx::query_as::<_, Definition>(
-        "select p.id, p.name, p.places, p.one, p.inverse, datalog.can_declare(p.writer_circle) as mine,
+        "select p.id, p.name, p.places, p.one, p.inverse, p.managed, datalog.can_declare(p.writer_circle) as mine,
            array(select c.text from datalog.clause c where c.predicate = p.id order by position) as clauses
          from datalog.predicate p order by p.name"
     ).fetch_all(&mut **tx).instrument(telemetry::db_span("read Datalog catalog")).await?;
@@ -114,8 +115,8 @@ pub(super) async fn catalog(tx: &mut Tx) -> anyhow::Result<Vocab> {
             places,
             one: row.one,
             inverse: row.inverse,
-            mine: row.mine,
-            writes: true,
+            mine: row.mine && !row.managed,
+            writes: !row.managed,
             clauses,
             ..Default::default()
         });
@@ -378,4 +379,67 @@ pub(super) async fn apply_program(
         schema::build(catalog).map_err(|_| Error::new("Invalid generated GraphQL schema"))?;
     }
     Ok(json!({"sourceKey":source_key,"statements":statements.len()}))
+}
+
+// Owner-only seed. The source schema and all rules use the ordinary Datalog compiler.
+#[tracing::instrument(name = "datalog.refresh_graph", skip_all)]
+pub(crate) async fn refresh_graph(tx: &mut Tx) -> anyhow::Result<u64> {
+    let circle: String = sqlx::query_scalar("select id from graph.circle where home")
+        .fetch_one(&mut **tx)
+        .await?;
+    let source = include_str!("graph.dl");
+    let statements =
+        dl::parse_check(source, &Vocab::default()).map_err(|e| anyhow::anyhow!(e.show(source)))?;
+    let old = catalog(tx).await?;
+    let mut vocab = dl::declared(&statements, &old);
+    let mut clauses = BTreeMap::<String, Vec<String>>::new();
+    let mut names = vec![];
+    for stmt in &statements {
+        match stmt {
+            Stmt::Decl(d) => {
+                anyhow::ensure!(
+                    !old.get(&d.name).is_some_and(|p| p.writes),
+                    "graph predicate already in use: {}",
+                    d.name
+                );
+                names.push(d.name.as_str());
+            }
+            Stmt::Clause(c) if !c.body.is_empty() => clauses
+                .entry(c.head.pred.clone())
+                .or_default()
+                .push(dl::print_clause(c)),
+            _ => anyhow::bail!("only graph declarations and rules are supported"),
+        }
+    }
+    declare(tx, &circle, &old, &mut vocab)
+        .await
+        .map_err(|e| anyhow::anyhow!(e))?;
+    rules(tx, &vocab, clauses, &circle)
+        .await
+        .map_err(|e| anyhow::anyhow!(e))?;
+    sqlx::query("update datalog.predicate set managed=true where name=any($1) and not managed")
+        .bind(&names)
+        .execute(&mut **tx)
+        .await?;
+    let valid: bool = sqlx::query_scalar(
+        "select not exists(select from datalog.predicate where managed and writer_circle<>$1)
+         and not exists(select name from datalog.graph_input except select name from datalog.predicate where managed)")
+       .bind(&circle).fetch_one(&mut **tx).await?;
+    anyhow::ensure!(valid, "graph catalog does not match the installation");
+    schema::build(catalog(tx).await?)
+        .map_err(|_| anyhow::anyhow!("invalid generated graph schema"))?;
+
+    // Delete replacements before inserting functional values. Both see one repeatable snapshot.
+    let removed = sqlx::query(
+        "delete from datalog.fact f where starts_with(f.source_key,'legacy:graph:')
+          and not exists(select from datalog.graph_rows r where r.predicate=f.predicate and r.source_key=f.source_key
+          and r.args=f.args and r.circle_labels=f.circle_labels and r.writer_circle=f.writer_circle
+          and r.private_owner is not distinct from f.private_owner)")
+        .execute(&mut **tx).await?.rows_affected();
+    let inserted = sqlx::query(
+        "insert into datalog.fact(predicate,args,circle_labels,writer_circle,private_owner,source_key)
+        table datalog.graph_rows except select predicate,args,circle_labels,writer_circle,private_owner,source_key
+        from datalog.fact where starts_with(source_key,'legacy:graph:')")
+        .execute(&mut **tx).await?.rows_affected();
+    Ok(removed + inserted)
 }

@@ -114,14 +114,45 @@ up to 20 seconds for one event.
 
 ## Existing installations
 
-Deployment creates an empty native catalog. Existing domain writers, history, aliases and
-vectors stay in place. There is no automatic copy or dual write. The PostgreSQL tests run
-rollback-only rehearsals on disposable installations. The source projections live in
-[ticket_source.sql](../services/hub/src/datalog/ticket_source.sql) and
-[meeting_source.sql](../services/hub/src/datalog/meeting_source.sql). The reserved
-`legacy:` source keys recheck the original row's permissions on fact and event reads.
-They cannot be asserted via MCP. Original transcript text, evidence and embeddings stay behind
-their source ACL.
+The native catalog starts empty. With baseline migration 1042, put the following
+in `datalog.json` in the installation seed directory to reconcile classified graph records
+on each `hub migrate`. Leave the file out to skip this step.
+
+```json
+{"graph":"classified"}
+```
+
+The owner imports one repeatable snapshot after the domain seeds. The
+[declarations and rules](../services/hub/src/datalog/graph.dl) use the regular compiler.
+The [source mapping](../services/hub/baseline/1042_graph_facts.sql) preserves scoped Crockford
+IDs and source keys. It reads active nodes, confirmed open edges with both endpoints,
+ticket status, captures, timed segments and ticket evidence. Records without labels or writer
+circles stay in the original store, invisible until explicitly classified. Neither membership
+nor classification is granted by the import.
+
+Use `read_datalog` to find transitive dependencies or count Teams segments across parts.
+
+```prolog
+?- hub_precedes(X,Y), hub_status(X,S).
+```
+
+```prolog
+?- hub_teams_total(Meeting,Count).
+```
+
+Count only visible rows. Absence of a visible dependency is not proof of readiness.
+An evidence tuple joins to a segment by part and zero-based index. Original text,
+vectors, properties, aliases and historical revisions stay with the source. GraphQL
+publishes the same declarations under `@datalog`. Source facts and rules are immutable
+to MCP writers. Use separately named native rules to extend them.
+
+Each refresh removes obsolete tuples before inserting differences. An identical replay
+emits no new events. The database checks the current source tuple under reader RLS
+for facts and event payloads, including private captures and both edge endpoints.
+Revocation and source changes can hide old tuples immediately. New values appear on
+the next refresh. A withdrawn or invisible tuple cannot deliver a delete notification
+through this filter. Requery after a refresh or policy change. This is snapshot import,
+not continuous change capture. Removing the seed stops refreshes and retains imported facts.
 
 Before switching an existing domain, reconcile both directions on an authorized snapshot and
 its subsequent changes. Check IDs, aliases, evidence, vectors, subscriptions and the results

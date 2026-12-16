@@ -6,6 +6,7 @@ mod meeting_pg_tests;
 #[cfg(test)]
 mod pg_tests;
 mod program;
+pub(crate) use program::refresh_graph;
 #[cfg(test)]
 mod rehearsal_pg_tests;
 mod schema;

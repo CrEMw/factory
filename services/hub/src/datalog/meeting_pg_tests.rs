@@ -143,6 +143,63 @@ async fn scoped_capture_backfill_rehearsal() -> anyhow::Result<()> {
     .fetch_one(&owner)
     .await?;
     assert!(empty);
+    let mut tx = owner.begin().await?;
+    sqlx::raw_sql(
+        "set transaction isolation level repeatable read;
+          set local search_path=pg_catalog,datalog,pg_temp;
+          set local hub.actor='fixture'; set local hub.actor_kind='seed';
+          set constraints all immediate;",
+    )
+    .execute(&mut *tx)
+    .await?;
+    assert!(super::rehearsal_pg_tests::refresh(&mut tx).await? > 0);
+    assert_eq!(super::rehearsal_pg_tests::refresh(&mut tx).await?, 0);
+    sqlx::raw_sql("set local role hub; set local hub.actor_kind='human';")
+        .execute(&mut *tx)
+        .await?;
+    for (actor, parts, links) in [
+        ("user:alice", 3, 2),
+        ("user:bob", 2, 1),
+        ("user:carol", 0, 0),
+    ] {
+        sqlx::query("select set_config('hub.actor',$1,true)")
+            .bind(actor)
+            .execute(&mut *tx)
+            .await?;
+        let vocab = program::catalog(&mut tx).await?;
+        let total = program::ask(&mut tx, &vocab, "?- hub_teams_total(M,N).", 10)
+            .await
+            .unwrap();
+        if parts == 0 {
+            assert_eq!(total["rows"], serde_json::json!([]));
+        } else {
+            assert_eq!(total["rows"].as_array().unwrap().len(), 1);
+            assert_eq!(total["rows"][0][1], 255);
+        }
+        let evidence = program::ask(
+            &mut tx,
+            &vocab,
+            "?- hub_evidence(T,P,I,R), hub_segment(P,I,S,E).",
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(evidence["rows"].as_array().unwrap().len(), links);
+        let events:i64=sqlx::query_scalar("select count(*) from datalog.event e join datalog.predicate p on e.predicate=p.id where p.name='hub_capture' and e.kind='fact'").fetch_one(&mut *tx).await?;
+        assert_eq!(events, parts);
+    }
+    sqlx::raw_sql(
+        "reset role;set local hub.actor='fixture';set local hub.actor_kind='seed';
+        update graph.meeting_series set readers=array['alice'] where series='planning';
+        set local role hub;set local hub.actor='user:bob';set local hub.actor_kind='human';",
+    )
+    .execute(&mut *tx)
+    .await?;
+    let hidden: bool = sqlx::query_scalar(
+         "select not exists(select from datalog.event where source_key like 'legacy:graph:capture:%')
+          and not exists(select from datalog.fact where source_key like 'legacy:graph:capture:%')").fetch_one(&mut *tx).await?;
+    assert!(hidden);
+    tx.rollback().await?;
     db.close().await;
     owner.close().await;
     sqlx::query(&format!("drop database {database}"))
