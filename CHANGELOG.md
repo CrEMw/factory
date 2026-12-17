@@ -6,6 +6,8 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.23.1] - 2026-12-17
+
 ### Fixed
 
 - Speed up edge reads under row security. Reading a few thousand edges took about 1.5 seconds. The edge policy
