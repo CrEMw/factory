@@ -6,6 +6,8 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-17
+
 ### Added
 
 - Create a circle with `write_datalog` and manage direct member, agent and co-owner grants.
