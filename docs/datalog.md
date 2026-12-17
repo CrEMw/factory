@@ -160,3 +160,23 @@ seen by each audience after revocation. Switch one writer at a time only after p
 replay subsequent native changes back into the previous writer. Until then keep existing
 clients on the original contract. Rolling back the image preserves the native tables but
 an older server cannot serve new native data.
+
+## Circle ownership
+
+Read `{ ontology { circlePolicyRevision } }` with MCP query. Send one ground fact per
+`write_datalog` call with a non-private target `circle`, a reason in `claim.why` and a unique
+`sourceKey` (1–128 characters, starting with a letter or digit, then letters, digits or `._:-`).
+For example, for circle `design` in an installation whose home is `home`:
+
+- `hub_circle_create(19,"home").` creates a fresh unanchored circle under home. The verified
+  creator owns it and may write, delegate agent access and declare predicates in its
+  namespace (see ontology editScopes). No existing records are reclassified.
+- `hub_circle_member(20,"bob",true,true,false,true,false).` replaces Bob's direct grant.
+  Flags are canWrite, agentRead, agentWrite, canSchema, isOwner, in that order. Use the Hub
+  login ID. The recipient must already have the corresponding read access to ancestors.
+- `hub_circle_revoke(21,"bob").` removes the direct grant. Other memberships still apply.
+
+Use the returned revision for the next change. Replay the same key and fact on an uncertain
+outcome. On conflict read the current revision and review the change before submitting again.
+Only a direct owner can change grants. MCP also requires agent read and write on the target.
+Home, personal circles, roster bindings, topology and recovery remain installation controls.

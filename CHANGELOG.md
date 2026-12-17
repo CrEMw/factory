@@ -8,6 +8,8 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ### Added
 
+- Create a circle with `write_datalog` and manage direct member, agent and co-owner grants.
+  Migration 1043 assigns a namespace to owned team circles without changing existing grants.
 - Opt in to classified graph snapshots via the Datalog seed. Migration 1042 adds source checks
   for facts and journal entries, with recursive dependencies and per-meeting Teams totals.
 

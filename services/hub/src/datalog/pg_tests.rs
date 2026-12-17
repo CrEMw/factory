@@ -417,3 +417,122 @@ async fn native_programs_use_the_readers_facts_even_for_rules_and_events() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+#[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
+async fn circle_owner_controls_only_their_team() {
+    let (admin, database, owner, db, hub) = fixture("owners").await;
+    sqlx::raw_sql(
+        "insert into graph.circle (id,home) values ('home',true);
+        insert into graph.circle_member(circle,principal,agent_read) values
+        ('home','user:alice',true),('home','user:bob',true);",
+    )
+    .execute(&owner)
+    .await
+    .unwrap();
+    let write = |user: &'static str, circle: &str, key: &str, program: &str| {
+        call(
+            &hub,
+            user,
+            "agent",
+            "POST",
+            super::WRITE_PATH,
+            json!({"program":program,"circle":circle,"sourceKey":key}),
+        )
+    };
+    let create = r#"hub_circle_create(0,"home")."#;
+    for _ in 0..2 {
+        let result = write("alice", "team", "create", create).await;
+        assert_eq!(
+            result,
+            (
+                StatusCode::OK,
+                json!({"revision":1,"sourceKey":"create","statements":1})
+            )
+        );
+    }
+    let grant = r#"hub_circle_member(1,"bob",true,true,false,true,true)."#;
+    for (user, circle, fact) in [
+        ("bob", "team", grant),
+        (
+            "alice",
+            "team",
+            r#"hub_circle_member(1,"mallory",true,true,true,true,true)."#,
+        ),
+        ("alice", "home", grant),
+        ("bob", "team", r#"hub_circle_create(1,"home")."#),
+        ("alice", "team", r#"hub_circle_revoke(1,"alice")."#),
+        ("alice", "new", r#"hub_circle_create(1,"team")."#),
+    ] {
+        let result = write(user, circle, "deny", fact).await;
+        assert_eq!(result.0, StatusCode::FORBIDDEN, "{fact}: {result:?}");
+    }
+    let ns: String =
+        sqlx::query_scalar("select namespace from graph.circle_ontology where circle='team'")
+            .fetch_one(&owner)
+            .await
+            .unwrap();
+    let result = write(
+        "alice",
+        "team",
+        "schema",
+        &format!("decl {ns}_note(x: string)."),
+    )
+    .await;
+    assert_eq!(result.0, StatusCode::OK, "{result:?}");
+    let result = write("alice", "team", "grant", grant).await;
+    assert_eq!(
+        result,
+        (
+            StatusCode::OK,
+            json!({"revision":2,"sourceKey":"grant","statements":1})
+        )
+    );
+    assert_eq!(
+        write("alice", "team", "stale", grant).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        write("bob", "team", "remove", r#"hub_circle_revoke(2,"alice")."#)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        write("alice", "team", "remove", r#"hub_circle_revoke(2,"bob")."#)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let owner_grant = r#"hub_circle_member(3,"bob",true,true,true,true,true)."#;
+    assert_eq!(
+        write("alice", "team", "promote", owner_grant).await.0,
+        StatusCode::OK
+    );
+    let transfer = r#"hub_circle_revoke(4,"alice")."#;
+    assert_eq!(
+        write("bob", "team", "handoff", transfer).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        write(
+            "alice",
+            "team",
+            "takeback",
+            r#"hub_circle_revoke(5,"bob")."#
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, catalog) = call(&hub, "bob", "agent", "GET", "/api/ontology", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(catalog["member_policy_revision"], 5);
+    assert!(catalog["circle_policy_revision"].is_null());
+    db.close().await;
+    owner.close().await;
+    sqlx::query(&format!("drop database {database} with (force)"))
+        .execute(&admin)
+        .await
+        .unwrap();
+}

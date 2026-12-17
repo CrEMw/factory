@@ -18,12 +18,14 @@ pub(crate) const PATH: &str = "/api/ontology";
 pub(crate) const CIRCLE_POLICY_PATH: &str = "/api/ontology/circle-policy";
 pub(crate) const EDIT_BODY_LIMIT: usize = 64 * 1024;
 
-async fn circle_policy_revision(tx: &mut Transaction<'_, Postgres>) -> anyhow::Result<Option<i32>> {
+async fn circle_policy_revisions(
+    tx: &mut Transaction<'_, Postgres>,
+) -> anyhow::Result<(Option<i32>, Option<i32>)> {
     #[cfg(test)]
     if crate::pg_tests::replaying_history(tx).await? {
-        return Ok(None);
+        return Ok((None, None));
     }
-    sqlx::query_scalar("select graph.circle_policy_revision()")
+    sqlx::query_as("select graph.circle_policy_revision(), graph.member_policy_revision()")
         .fetch_one(&mut **tx)
         .instrument(telemetry::db_span("read circle policy revision"))
         .await
@@ -41,7 +43,7 @@ pub(crate) async fn get(
         StatusCode::FORBIDDEN,
         "a verified sign-in is required",
     ))?;
-    let revision = circle_policy_revision(&mut tx).await?;
+    let (revision, member_revision) = circle_policy_revisions(&mut tx).await?;
     if let Err(error) = tx::require_graph_scope(&mut tx).await {
         let Some(revision) =
             revision.filter(|_| matches!(&error, AppError::Client(StatusCode::FORBIDDEN, _)))
@@ -59,6 +61,7 @@ pub(crate) async fn get(
         select jsonb_build_object(
             'scoped', graph.scoped(),
             'circle_policy_revision', $1::integer,
+            'member_policy_revision', $2::integer,
             'circles', graph.visible_circles(),
             'edit_scopes', graph.ontology_edit_scopes(),
             'node_kinds', (
@@ -116,6 +119,7 @@ pub(crate) async fn get(
         },
     ))
     .bind(revision)
+    .bind(member_revision)
     .fetch_one(&mut *tx)
     .instrument(telemetry::db_span("select ontology catalog"))
     .await
