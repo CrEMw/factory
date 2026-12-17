@@ -13,6 +13,12 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 - Opt in to classified graph snapshots via the Datalog seed. Migration 1042 adds source checks
   for facts and journal entries, with recursive dependencies and per-meeting Teams totals.
 
+### Fixed
+
+- Speed up the component list, which took about 8 seconds with a few thousand edges. Row policies checked
+  the node kinds of every edge with a scan of all node kinds. Migration 1044 reads each node kind by its key,
+  and the same rows stay visible. The list now counts the tickets once per component.
+
 ## [0.22.0] - 2026-12-15
 
 ### Changed

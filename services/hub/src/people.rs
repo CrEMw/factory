@@ -510,20 +510,21 @@ pub async fn list_components(
     actor: tx::Actor,
 ) -> Result<Json<Vec<Component>>, AppError> {
     let mut tx = tx::begin_graph(&db, &actor).await?;
+    // Count tickets in a lateral subquery: the project lookup then runs once per component, not once per ticket.
     let rows = sqlx::query_as(
         "select gc.slug, gc.title, gc.description, pr.key as project, n.retired_at is not null as retired, \
-                count(t.seq) as tickets, count(t.seq) filter (where t.status in ('open', 'doing')) as active \
+                c.tickets, c.active \
          from graph.component gc \
          join graph.node n on n.id = gc.node_id \
          left join lateral (select p.key from graph.edge ce join graph.node p on p.id = ce.dst \
           where ce.src = gc.node_id and ce.rel = 'component_of' and ce.state = 'confirmed' \
            and ce.valid_to is null limit 1) pr on true \
-         left join graph.edge e on e.dst = gc.node_id and e.rel = 'in_component' \
-          and e.state = 'confirmed' and e.valid_to is null \
-         left join graph.ticket gt on gt.node_id = e.src \
-         left join tickets t on t.seq = gt.ticket_seq \
+         cross join lateral (select count(t.seq) as tickets, \
+           count(t.seq) filter (where t.status in ('open', 'doing')) as active \
+          from graph.edge e join graph.ticket gt on gt.node_id = e.src join tickets t on t.seq = gt.ticket_seq \
+          where e.dst = gc.node_id and e.rel = 'in_component' and e.state = 'confirmed' and e.valid_to is null) c \
          where gc.account = (select public.instance_account()) \
-         group by gc.node_id, n.retired_at, pr.key order by pr.key nulls last, gc.slug",
+         order by pr.key nulls last, gc.slug",
     )
     .fetch_all(&mut *tx)
     .instrument(telemetry::db_span("select components"))

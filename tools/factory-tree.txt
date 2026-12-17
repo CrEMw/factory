@@ -293,6 +293,7 @@ services/hub/baseline/1040_memo_visible_circles.sql
 services/hub/baseline/1041_datalog_native.sql
 services/hub/baseline/1042_graph_facts.sql
 services/hub/baseline/1043_circle_ownership.sql
+services/hub/baseline/1044_node_kind_visible.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/examples/transcripts.dl
@@ -388,6 +389,7 @@ services/hub/tests/jira_sprint_source_access.sql
 services/hub/tests/mandatory_circle_authorization.sql
 services/hub/tests/memo_visible_circles.sql
 services/hub/tests/node_anchored_circles.sql
+services/hub/tests/node_kind_visible.sql
 services/hub/tests/policy_virtual_team_registration.sql
 services/rust-toolchain.toml
 tools/Dockerfile
