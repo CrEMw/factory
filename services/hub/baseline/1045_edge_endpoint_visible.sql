@@ -11,7 +11,7 @@
 --   the edge kind, so node_read reduces to graph.fact_visible() for kinds without a special case: the account and the
 --   node kind are already checked above. Kinds with a special case still call graph.node_readable().
 -- services/hub/tests/edge_endpoint_visible.sql compares the result with the caller-side check under the row policies
--- and fails when a node or rel_shape read policy changes, so this function changes with them.
+-- and fails when a node, node_kind or rel_shape read policy changes (name or body), so this function changes with them.
 CREATE OR REPLACE FUNCTION graph.edge_readable(
     p_account text, p_relation text, p_src_kind text, p_dst_kind text, p_src bigint, p_dst bigint, p_labels text[]
 ) RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO 'pg_catalog', 'pg_temp' AS $$

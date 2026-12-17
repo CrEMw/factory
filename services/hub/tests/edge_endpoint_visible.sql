@@ -14,6 +14,16 @@ BEGIN
             'node.work_node_read:RESTRICTIVE rel_shape.rel_shape_scope:PERMISSIVE' THEN
         RAISE EXCEPTION 'the node or rel_shape read policies changed: update graph.edge_readable() and this test';
     END IF;
+    -- The bodies count too: graph.edge_readable() and graph.node_kind_visible() copy these conditions, so a tightened
+    -- node, node_kind or rel_shape read policy must fail here until both functions follow it.
+    IF (SELECT md5(string_agg(tablename || '.' || policyname || ':' || permissive || ':' || coalesce(qual, ''), ' '
+            ORDER BY tablename, policyname))
+        FROM pg_policies WHERE schemaname = 'graph' AND tablename IN ('node', 'node_kind', 'rel_shape')
+            AND cmd IN ('SELECT', 'ALL'))
+        IS DISTINCT FROM 'd16e528044af9cade569ff88ff58bb36' THEN
+        RAISE EXCEPTION 'the body of a node, node_kind or rel_shape read policy changed: update graph.edge_readable(), '
+            'graph.node_kind_visible() and this test';
+    END IF;
 END $$;
 
 INSERT INTO graph.circle (id, home) VALUES ('main', true), ('alpha', false), ('beta', false);
