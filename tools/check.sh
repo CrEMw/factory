@@ -180,6 +180,23 @@ part_factory_tree() {
 
 part_helm_lint() {
   helm lint deploy/chart -f tools/values.fake-digests.yaml --set "$probe_values"
+  # Exercise both Azure credential paths and the identity-only rollout before WAL archiving.
+  wi="backup.azure.credentials=workloadIdentity,backup.azure.clientId=11111111-1111-1111-1111-111111111111"
+  for mode in identity archive key; do
+    case "$mode" in
+      identity) flags="$wi" ;;
+      archive) flags="$wi,backup.enabled=true" ;;
+      key) flags="backup.enabled=true" ;;
+    esac
+    helm template probe deploy/chart -f tools/values.fake-digests.yaml --set "$probe_values,$flags" > "$tmp/$mode.yaml"
+  done
+  grep -q 'azure.workload.identity/client-id:' "$tmp/identity.yaml" || return 1
+  ! grep -Eq 'kind: (ObjectStore|ScheduledBackup)' "$tmp/identity.yaml" || return 1
+  grep -q 'azure.workload.identity/use: "true"' "$tmp/archive.yaml" || return 1
+  grep -q 'useDefaultAzureCredentials: true' "$tmp/archive.yaml" || return 1
+  ! grep -Eq 'hub-db-backup-storage|AZURE_STORAGE_KEY' "$tmp/archive.yaml" || return 1
+  grep -q 'AZURE_STORAGE_KEY' "$tmp/key.yaml" || return 1
+  ! grep -q 'azure.workload.identity' "$tmp/key.yaml" || return 1
   # shellcheck disable=SC2086
   [ -z "$install_values" ] || helm lint deploy/chart -f tools/values.fake-digests.yaml $install_values
 }

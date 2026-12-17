@@ -85,8 +85,7 @@ if (publish) {
       },
     });
     // Database backups: plugin-barman-cloud (installed in the cluster, cnpg-system) writes base backups and WAL to
-    // Azure Blob (account in values backup.azure.account, path in backup.destinationPath). The platform Terraform puts
-    // the account key into the secret store, the ExternalSecret below brings it in (spec.data in deploy/overlay).
+    // Azure Blob. The overlay selects workload identity or the storage key from the ExternalSecret below.
     // https://cloudnative-pg.io/plugin-barman-cloud/docs/usage/
     await resource.addManifest('external-secrets.io/v1', 'ExternalSecret', 'hub-db-backup-storage', {
       configure: async (m) => {
@@ -113,10 +112,6 @@ if (publish) {
         await m.withField('spec.retentionPolicy', '{{ .Values.backup.retention }}');
         // Keep the path byte for byte: a different path is a new archive for barman, and the WAL chain breaks.
         await m.withField('spec.configuration.destinationPath', '{{ .Values.backup.destinationPath }}');
-        await m.withField('spec.configuration.azureCredentials.storageAccount.name', 'hub-db-backup-storage');
-        await m.withField('spec.configuration.azureCredentials.storageAccount.key', 'AZURE_STORAGE_ACCOUNT');
-        await m.withField('spec.configuration.azureCredentials.storageKey.name', 'hub-db-backup-storage');
-        await m.withField('spec.configuration.azureCredentials.storageKey.key', 'AZURE_STORAGE_KEY');
         await m.withField('spec.configuration.wal.compression', 'gzip');
         await m.withField('spec.configuration.data.compression', 'gzip');
         await m.withField('spec.instanceSidecarConfiguration.resources.requests.cpu', '20m');
