@@ -1066,3 +1066,14 @@ assigned to a different site, board, project mapping or circle requires an expli
 The test AppHost is `apphost/jira-sprint-sync-tests/apphost.cs`. Start it with
 Aspire 17 or newer. It supplies isolated PostgreSQL and starts the same
 synthetic HTTP and graph tests used in CI.
+
+## Azure Blob backups
+
+For keyless Barman Cloud backups set `backup.azure.credentials: workloadIdentity` and
+`backup.azure.clientId` to the federated identity's client ID. Grant that identity access only
+to the archive container and federate the installation namespace's `hub-db` service account.
+First deploy with `backup.enabled: false`. Check the database pod's projected Azure token
+and service account annotation before enabling backups. Then set `backup.destinationPath`
+to the dedicated container URL and `backup.enabled: true`. Keep the archive path stable.
+Verify the immediate base backup and WAL archiving, then restore to a separate cluster.
+Existing installations default to `storageKey` and keep their ExternalSecret.

@@ -15,17 +15,11 @@ spec:
   retentionPolicy: "{{ .Values.backup.retention }}"
   configuration:
     destinationPath: "{{ .Values.backup.destinationPath }}"
-    azureCredentials:
-      storageAccount:
-        name: "hub-db-backup-storage"
-        key: "AZURE_STORAGE_ACCOUNT"
-      storageKey:
-        name: "hub-db-backup-storage"
-        key: "AZURE_STORAGE_KEY"
     wal:
       compression: "gzip"
     data:
       compression: "gzip"
+    azureCredentials: {{- include "hub.azure-credentials" . | nindent 6 }}
   instanceSidecarConfiguration:
     resources:
       requests:

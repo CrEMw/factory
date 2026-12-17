@@ -54,6 +54,9 @@ backup:
   # barman-cloud backups to Azure Blob: ObjectStore, ScheduledBackup and the WAL archiver only when enabled.
   enabled: false
   azure:
+    # Set workloadIdentity and clientId before enabling the archive, so the token is present at startup.
+    credentials: storageKey
+    clientId: ""
     account: ""
   # Byte for byte: a different path is a new archive for barman, and the WAL chain breaks.
   destinationPath: ""

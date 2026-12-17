@@ -105,3 +105,32 @@ when backup.enabled; else an empty list, not null (a null plugins fails schema v
 []
 {{- end }}
 {{- end }}
+
+{{- define "hub.azure-credentials" -}}
+{{- if eq .Values.backup.azure.credentials "workloadIdentity" -}}
+useDefaultAzureCredentials: true
+{{- else -}}
+storageAccount:
+  name: hub-db-backup-storage
+  key: AZURE_STORAGE_ACCOUNT
+storageKey:
+  name: hub-db-backup-storage
+  key: AZURE_STORAGE_KEY
+{{- end }}
+{{- end }}
+
+{{/* Append these Cluster spec fields after plugins, including when WAL archiving is still disabled. */}}
+{{- define "hub.db-identity" -}}
+{{- $azure := .Values.backup.azure -}}
+{{- if eq $azure.credentials "workloadIdentity" }}
+  serviceAccountTemplate:
+    metadata:
+      annotations:
+        azure.workload.identity/client-id: {{ required "backup.azure.clientId is required for workloadIdentity" $azure.clientId | quote }}
+  inheritedMetadata:
+    labels:
+      azure.workload.identity/use: "true"
+{{- else if ne $azure.credentials "storageKey" -}}
+{{- fail "backup.azure.credentials must be storageKey or workloadIdentity" }}
+{{- end }}
+{{- end }}
