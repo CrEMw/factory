@@ -99,12 +99,12 @@ test('circle policy bootstrap generates a control-only schema and normalizes rec
   }` });
   assert.equal(change.errors, undefined);
   assert.deepEqual(JSON.parse(JSON.stringify(change.data)), { graphCommand: { applyCirclePolicy: { revision: 1 } } });
-  const ordinary = createGraphqlSchema({ ...ontology, scoped: true, circle_policy_revision: null });
+  const ordinary = createGraphqlSchema({ ...ontology, scoped: true, circle_policy_revision: null, member_policy_revision: 7 });
   const commands = ordinary.getType('Graph_CommandInput') as GraphQLInputObjectType;
   assert.ok(commands.getFields().createTicket, 'planning commands stay in a circle schema');
   assert.equal(commands.getFields().applyCirclePolicy, undefined, 'only an authorized operator gets the circle policy command');
   const allowed = await graphql({ schema: ordinary, source: '{ ontology { circlePolicyRevision } }' });
-  assert.deepEqual(JSON.parse(JSON.stringify(allowed.data)), { ontology: { circlePolicyRevision: null } });
+  assert.deepEqual(JSON.parse(JSON.stringify(allowed.data)), { ontology: { circlePolicyRevision: 7 } });
 });
 
 test('ontology editors can submit a declarative change through the GraphQL mutation', async () => {
@@ -837,4 +837,23 @@ test('scoped queries, mutations and subscriptions publish lowercase node IDs and
     source: `{ wrongWidth: node(id: "${'Z'.repeat(28)}") { id }
       badPadding: node(id: "UTIWQHIEPJHWNB7K7ZU5ITNWKJ") { id } }` });
   assert.deepEqual(bad.errors?.map(({ message }) => message), ['Invalid node ID', 'Invalid node ID']);
+});
+
+test('read-only GraphQL still identifies the writable Datalog namespace without operator commands', async () => {
+  const previous = process.env.HUB_GRAPHQL_READ_ONLY;
+  process.env.HUB_GRAPHQL_READ_ONLY = 'true';
+  try {
+    const team = { circle: 'team', namespace: 'team', revision: 1 };
+    const schema = createGraphqlSchema({ ...ontology, scoped: true, member_policy_revision: 5,
+      edit_scopes: [team, { circle: null, namespace: null, revision: 7 }] });
+    assert.equal(schema.getMutationType(), undefined);
+    const result = await graphql({ schema, source:
+      '{ ontology { circlePolicyRevision editScopes { circle namespace revision } commands { name } } }' });
+    assert.deepEqual(JSON.parse(JSON.stringify(result.data)), { ontology: {
+      circlePolicyRevision: 5, editScopes: [team], commands: []
+    } });
+  } finally {
+    if (previous === undefined) delete process.env.HUB_GRAPHQL_READ_ONLY;
+    else process.env.HUB_GRAPHQL_READ_ONLY = previous;
+  }
 });

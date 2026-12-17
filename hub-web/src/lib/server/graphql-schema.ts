@@ -24,6 +24,7 @@ export interface Ontology {
   circles?: string[];
   edit_scopes?: OntologyEditScope[];
   circle_policy_revision?: number | null;
+  member_policy_revision?: number | null;
   control_only?: boolean;
 }
 
@@ -207,7 +208,7 @@ const OntologyType = new GraphQLObjectType({ name: 'Ontology', fields: {
   scoped: { type: new GraphQLNonNull(GraphQLBoolean) },
   circles: { type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(GraphQLString))) },
   revision: { type: GraphQLInt, description: 'Current installation-wide revision when editable.' },
-  circlePolicyRevision: { type: GraphQLInt, description: 'Current circle policy revision for an authorized operator.' },
+  circlePolicyRevision: { type: GraphQLInt, description: 'Current revision for circle policy writes.' },
   editScopes: { type: list(OntologyEditScopeType) },
   views: { type: list(DomainOperationType) },
   commands: { type: list(DomainOperationType) }
@@ -219,7 +220,8 @@ export function graphqlReadOnly() {
 export function createGraphqlSchema(ontology: Ontology): GraphQLSchema {
   const scoped = ontology?.scoped === true;
   const readOnly = graphqlReadOnly();
-  const editScopes = readOnly ? [] : ontology?.edit_scopes ?? [];
+  // Datalog declarations still need their authorized namespaces after GraphQL writes are disabled.
+  const editScopes = (ontology?.edit_scopes ?? []).filter(scope => !readOnly || scope.circle !== null);
   const controlOnly = ontology?.control_only === true;
   const circlePolicyRevision = ontology?.circle_policy_revision ?? undefined;
   const { view, command } = domainFields(
@@ -334,7 +336,7 @@ export function createGraphqlSchema(ontology: Ontology): GraphQLSchema {
       ...(view.config && { graphView: view.config }),
       ontology: { type: new GraphQLNonNull(OntologyType),
         resolve: () => ({ nodeKinds, edgeTypes: edgeKinds, scoped, circles: ontology?.circles ?? [],
-          editScopes, revision: editScopes.find(({ circle }) => circle === null)?.revision, circlePolicyRevision,
+          editScopes, revision: editScopes.find(({ circle }) => circle === null)?.revision, circlePolicyRevision: circlePolicyRevision ?? ontology?.member_policy_revision,
           views: view.metadata, commands: readOnly ? [] : command.metadata }) },
       changeCursor: {
         type: new GraphQLNonNull(GraphQLString),

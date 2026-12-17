@@ -28,7 +28,7 @@ const writeInput = z.strictObject({
   claim: claim.strict().extend({ why: claim.shape.why.regex(/\S/) })
 });
 const readResult = z.object({ columns: z.array(z.string()), rows: z.array(z.array(z.unknown())), truncated: z.boolean() });
-const writeResult = z.object({ sourceKey: z.string(), statements: z.number().int() });
+const writeResult = z.object({ sourceKey: z.string(), statements: z.number().int(), revision: z.number().int().optional() });
 const rejection = z.object({ error: z.string() });
 
 function registerDatalogTools(server: McpServer, userId?: string, clientId?: string) {
@@ -58,7 +58,8 @@ function registerDatalogTools(server: McpServer, userId?: string, clientId?: str
   }, (input, ctx) => run('read', input, ctx.mcpReq.signal));
   server.registerTool('write_datalog', {
     description: 'Persist a Datalog program in a circle. Supply claim.why and reuse the sourceKey on retries. ' +
-      'Private programs may only change facts for the signed-in user.',
+      'Private programs may only change facts for the signed-in user. For circle policy send one fact with ontology.circlePolicyRevision: ' +
+      'hub_circle_create(rev,home), hub_circle_member(rev,userId,canWrite,agentRead,agentWrite,canSchema,isOwner) or hub_circle_revoke(rev,userId).',
     annotations: { readOnlyHint: false },
     inputSchema: writeInput
   }, ({ claim: provenance, ...input }, ctx) => run('write', input, ctx.mcpReq.signal, provenance));

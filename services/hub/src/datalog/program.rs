@@ -124,6 +124,32 @@ pub(super) async fn catalog(tx: &mut Tx) -> anyhow::Result<Vocab> {
     Ok(vocab)
 }
 
+fn circle_policy(actor: &Actor, circle: &str, pred: &str, args: &[Value]) -> Result<(i32, Value)> {
+    let invalid = || Error::new("Invalid circle policy fact");
+    let revision = args
+        .first()
+        .and_then(Value::as_u64)
+        .and_then(|n| i32::try_from(n).ok())
+        .ok_or_else(invalid)?;
+    let policy = match (pred, args) {
+        ("hub_circle_create", [_, Value::String(parent)]) => json!({
+            "circles":[{"id":circle,"home":false}],
+            "parents":[{"child":circle,"parent":parent}],
+            "memberships":[{"circle":circle,"userId":crate::logins::login_user(actor).ok_or_else(invalid)?,
+                "canWrite":true,"agentRead":true,"agentWrite":true,"canSchema":true,"isOwner":true}]
+        }),
+        ("hub_circle_member", [_, user, write, read_agent, write_agent, schema, owner]) => json!({
+            "memberships":[{"circle":circle,"userId":user,"canWrite":write,"agentRead":read_agent,
+                "agentWrite":write_agent,"canSchema":schema,"isOwner":owner}]
+        }),
+        ("hub_circle_revoke", [_, user]) => {
+            json!({"revokeMemberships":[{"circle":circle,"userId":user}]})
+        }
+        _ => return Err(invalid()),
+    };
+    Ok((revision, policy))
+}
+
 fn tuple(lit: &dl::Lit) -> Result<Value> {
     lit.args
         .iter()
@@ -256,6 +282,36 @@ pub(super) async fn apply_program(
     {
         return Err(Error::new("Invalid source key or program size"));
     }
+    let statements = dl::parse(program).map_err(|e| Error::new(e.show(program)))?;
+    if statements.is_empty() || statements.len() > 4096 {
+        return Err(Error::new("Expected 1 to 4096 Datalog statements"));
+    }
+    if let [Stmt::Clause(c)] = statements.as_slice()
+        && c.body.is_empty()
+        && matches!(
+            c.head.pred.as_str(),
+            "hub_circle_create" | "hub_circle_member" | "hub_circle_revoke"
+        )
+    {
+        if private {
+            return Err(Error::new("Circle policy cannot be private"));
+        }
+        let Value::Array(args) = tuple(&c.head)? else {
+            return Err(Error::new("Invalid circle policy tuple"));
+        };
+        let (revision, policy) = circle_policy(actor, circle, &c.head.pred, &args)?;
+        return sqlx::query_scalar(
+            "select graph.apply_circle_policy($1,$2,$3,$4) ||
+            jsonb_build_object('sourceKey',$2::text,'statements',1)",
+        )
+        .bind(revision)
+        .bind(source_key)
+        .bind(policy)
+        .bind(circle)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db_error);
+    }
     let owner = private.then_some(actor.id.as_str());
     let authorized: bool = sqlx::query_scalar("select graph.writable(array[$1],$1)")
         .bind(circle)
@@ -276,11 +332,9 @@ pub(super) async fn apply_program(
     let old = catalog(tx)
         .await
         .map_err(|_| Error::new("Invalid catalog"))?;
-    let statements = dl::parse_check(program, &old).map_err(|e| Error::new(e.show(program)))?;
-    if statements.is_empty() || statements.len() > 4096 {
-        return Err(Error::new("Expected 1 to 4096 Datalog statements"));
-    }
+
     let mut vocab = dl::declared(&statements, &old);
+    dl::check(&statements, &old, &vocab).map_err(|e| Error::new(e.show(program)))?;
     let mut dependencies = HashSet::new();
     let mut clauses = BTreeMap::<String, Vec<String>>::new();
     let mut facts = vec![];

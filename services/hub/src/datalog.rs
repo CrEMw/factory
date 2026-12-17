@@ -247,6 +247,7 @@ fn db_error(error: sqlx::Error) -> Error {
                 "Datalog operation not authorized".into(),
             );
         }
+        Some("GRCFL") => return Error(StatusCode::CONFLICT, "Circle policy conflict".into()),
         Some("23505") => {
             return Error(StatusCode::CONFLICT, "Conflicting Datalog assertion".into());
         }
