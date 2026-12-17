@@ -6,6 +6,12 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+### Fixed
+
+- Speed up edge reads under row security. Reading a few thousand edges took about 1.5 seconds. The edge policy
+  ran the full node policies twice for every edge. Migration 1045 checks both endpoints in one statement,
+  and the same edges stay visible. The circle check also computes the scope labels once.
+
 ## [0.23.0] - 2026-12-17
 
 ### Added
