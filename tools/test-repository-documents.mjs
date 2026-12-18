@@ -29,9 +29,9 @@ const snapshot = (repo, revision, documents, ancestors = [revision, baseline]) =
 // The frozen set: tickets of the old system (legacy_id) and acme/apps documents with their links, as imported.
 const FROZEN_AT = '2030-01-01T00:00:00Z';
 const frozenTickets = [
-  { id: 'a1b2c3d4e5f60789', seq: 1, code: 'z9', summary: 'Sync', status: 'open', body_md: '' },
-  { id: 'b1b2c3d4e5f60789', seq: 2, code: 'z8', summary: 'Format', status: 'done', body_md: '' },
-  { id: 'c1b2c3d4e5f60789', seq: 3, code: 'z7', summary: 'Old', status: 'done', body_md: '' }
+  { id: 'a1b2c3d4e5f60789', code: 'z9', summary: 'Sync', status: 'open', body_md: '' },
+  { id: 'b1b2c3d4e5f60789', code: 'z8', summary: 'Format', status: 'done', body_md: '' },
+  { id: 'c1b2c3d4e5f60789', code: 'z7', summary: 'Old', status: 'done', body_md: '' }
 ];
 const frozenDoc = (p, body, retired = false) => ({ path: p, role: p.split('/')[2] === 'specs' ? 'spec' : 'plan',
   title: body.match(/^# (.+)$/m)[1], body_md: body, body_sha256: hash(body), source_revision: baseline,
@@ -70,9 +70,9 @@ await test('repository snapshots preserve the frozen documents and isolate repos
   await db.query(`SELECT set_config('hub.actor', 'seed:legacy-apps', false), set_config('hub.actor_kind', 'seed', false)`);
   const [tickets, documents, edges] = [frozenTickets, frozenDocuments, frozenEdges];
   // Project explicitly (no default since 0025).
-  await db.query(`INSERT INTO tickets(seq,project,code,summary,status,body,legacy_id)
-    OVERRIDING SYSTEM VALUE SELECT seq,'apps',code,summary,status,body_md,id FROM jsonb_to_recordset($1)
-    AS x(seq bigint,code text,summary text,status text,body_md text,id text)`, [JSON.stringify(tickets)]);
+  await db.query(`INSERT INTO tickets(project,code,summary,status,body,legacy_id)
+    SELECT 'apps',code,summary,status,body_md,id FROM jsonb_to_recordset($1)
+    AS x(code text,summary text,status text,body_md text,id text)`, [JSON.stringify(tickets)]);
   await db.query(`INSERT INTO documents(repo,path,role,title,body,sha256,source_revision,created_at,synced_at,retired_at)
     SELECT 'acme/apps',path,role,title,body_md,body_sha256,source_revision,created_at,synced_at,retired_at
     FROM jsonb_to_recordset($1) AS x(path text,role text,title text,body_md text,body_sha256 text,
