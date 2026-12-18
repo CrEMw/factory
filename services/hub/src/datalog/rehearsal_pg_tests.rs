@@ -302,9 +302,9 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
            select a.id,a.kind,'in_repository',b.id,b.kind,'confirmed'
            from graph.node a,graph.node b where a.key='sample-pr' and b.key='sample-repo';
         select set_config('fixture.delivery',jsonb_build_object(
-            'classifyNodes',(select jsonb_agg(jsonb_build_object('recordId',scope_id,'circleLabels',array['team'],'writerCircle','team'))
+            'classifyNodes',(select jsonb_agg(jsonb_build_object('recordId',id::text,'circleLabels',array['team'],'writerCircle','team'))
                  from graph.node where key in ('sample-pr','sample-repo')),
-            'classifyEdges',(select jsonb_agg(jsonb_build_object('recordId',scope_id,'circleLabels',array['home','team'],'writerCircle','team'))
+            'classifyEdges',(select jsonb_agg(jsonb_build_object('recordId',id::text,'circleLabels',array['home','team'],'writerCircle','team'))
                  from graph.edge where rel='in_repository'))::text,true);
         set local role hub;
         set local hub.actor='user:operator'; set local hub.actor_kind='agent';

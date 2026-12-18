@@ -456,7 +456,7 @@ pub(crate) async fn patch_node(
         .is_some_and(|properties| properties.contains_key("transition"))
         && sqlx::query_scalar(
             "select exists(select from graph.node where kind='handoff' and retired_at is null \
-             and $1 in (id::text,scope_id::text))",
+             and id::text=$1)",
         )
         .bind(&id)
         .fetch_one(&mut *tx)
@@ -476,7 +476,7 @@ pub(crate) async fn patch_node(
         "update graph.node n set name = coalesce($2, n.name), \
          properties = n.properties || coalesce($3, '{}'::jsonb) \
          where n.account = public.instance_account() and n.retired_at is null \
-         and $1 in (n.id::text,n.scope_id::text) \
+         and n.id::text=$1 \
          and graph.writable(n.circle_labels, n.writer_circle) \
          and exists (select 1 from graph.node_write_policy p join graph.node_kind k using (account, kind) \
              where (p.account, p.kind) = (n.account, n.kind) and graph.visible(k.circle_labels)) \

@@ -277,24 +277,9 @@ async fn another_circle_does_not_change_the_visible_graph() {
         && record["properties"]["private_rank"] == 2));
 
     let hidden = format!("/api/property-graph?id={private_id}");
-    let missing = "/api/property-graph?id=00000000-0000-4000-8000-000000000001";
+    let missing = "/api/property-graph?id=999999999";
     assert_eq!(
         read(&hub, "alice", &hidden).await,
-        read(&hub, "alice", missing).await
-    );
-    let old_id: String =
-        sqlx::query_scalar("select scope_id::text from graph.node where id = $1::bigint")
-            .bind(private_id)
-            .fetch_one(&owner)
-            .await
-            .unwrap();
-    let historical = format!("/api/property-graph?id={old_id}");
-    assert_eq!(
-        read(&hub, "bob", &historical).await,
-        read(&hub, "bob", &hidden).await
-    );
-    assert_eq!(
-        read(&hub, "alice", &historical).await,
         read(&hub, "alice", missing).await
     );
     let outside = request(&hub, "outside", "GET", "/api/property-graph", Value::Null).await;

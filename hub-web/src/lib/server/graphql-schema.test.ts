@@ -59,7 +59,6 @@ function fixture(): GraphqlContext {
 
 test('circle policy bootstrap generates a control-only schema and normalizes record IDs', async () => {
   const context = fixture();
-  const scopedEdgeId = 'c2120fa8-ddc3-401a-b247-6ba9756c00fe';
   context.request = async (method, path, body) => {
     assert.equal(method, 'POST');
     assert.equal(path, '/api/ontology/circle-policy');
@@ -71,7 +70,7 @@ test('circle policy bootstrap generates a control-only schema and normalizes rec
       ],
       classifyNodes: [{ recordId: '5998', circleLabels: ['home'], writerCircle: 'home' }],
       classifyEdges: [{ recordId: '10', circleLabels: ['home'], writerCircle: 'home' },
-        { recordId: scopedEdgeId, circleLabels: ['home'], writerCircle: 'home' }]
+        { recordId: '11', circleLabels: ['home'], writerCircle: 'home' }]
     } });
     return { revision: 1 };
   };
@@ -94,7 +93,7 @@ test('circle policy bootstrap generates a control-only schema and normalizes rec
       ],
       classifyNodes: [{ recordId: "5ve", circleLabels: ["home"], writerCircle: "home" }],
       classifyEdges: [{ recordId: "A", circleLabels: ["home"], writerCircle: "home" },
-        { recordId: "${encodeNodeId(scopedEdgeId)}", circleLabels: ["home"], writerCircle: "home" }]
+        { recordId: "B", circleLabels: ["home"], writerCircle: "home" }]
     } } }) { applyCirclePolicy { revision } }
   }` });
   assert.equal(change.errors, undefined);
@@ -235,51 +234,28 @@ test('graph references use the shared scoped read and keep ticket reference code
   assert.deepEqual(JSON.parse(JSON.stringify(result.data)), { nodeByReference: { id: '010' } });
 });
 
-test('lowercase node IDs keep uppercase, decimal and fixed-width Base32 aliases unambiguous', () => {
-  for (const [decimal, compact, fixed] of [
-    ['10', 'a', 'AAAAAAAAAAAAU'],
-    ['32', '010', 'AAAAAAAAAAACA'],
-    ['64', '020', 'AAAAAAAAAAAEA'],
-    ['4346', '47t', 'AAAAAAAAAAIPU'],
-    ['5998', '5ve', 'AAAAAAAAAALW4'],
-    ['2677753171990096202', '2aaaaaaaaaaaa', 'EUUUUUUUUUUUU'],
-    ['9223372036854775807', '7zzzzzzzzzzzz', 'P777777777776']
+test('a node ID has one short spelling, read in either case', () => {
+  for (const [decimal, compact] of [
+    ['1', '1'],
+    ['10', 'a'],
+    ['32', '010'],
+    ['64', '020'],
+    ['5998', '5ve'],
+    ['2677753171990096202', '2aaaaaaaaaaaa'],
+    ['9223372036854775807', '7zzzzzzzzzzzz']
   ]) {
     assert.equal(encodeNodeId(decimal), compact);
-    for (const id of [decimal, compact, compact.toUpperCase(), fixed]) assert.equal(decodeNodeId(id), decimal);
+    for (const id of [compact, compact.toUpperCase()]) assert.equal(decodeNodeId(id), decimal);
   }
-  for (const id of ['0', '01', '0010', '05VE', '5VE=', '8AAAAAAAAAAAA', 'P777777777777']) {
-    assert.throws(() => decodeNodeId(id), /Invalid node ID/);
+  // Zero, decimal numbers, padding, separators, lookalikes, overflow, RFC 4648, UUIDs and their old short form.
+  for (const id of ['0', '', '10', '5998', '05VE', '5-ve', 'o1o', 'I', '8000000000000', 'AAAAAAAAAALW4', 'P777777777776',
+    'a4d1681d-047a-4f66-87ea-fe69d44db652', '54t5m1t13t9xk8ftqyd7a4vdjj', 5]) {
+    assert.throws(() => decodeNodeId(id), /Invalid node ID/, String(id));
   }
-  assert.equal(decodeNodeId('5-ve'), '5998');
-  assert.equal(decodeNodeId('o-lO'), '32');
-  assert.equal(decodeNodeId('I'), '1');
-  for (const id of ['i-o', '1-0', `i-${'a'.repeat(12)}`]) {
-    assert.throws(() => decodeNodeId(id), /Invalid node ID/);
-  }
+  assert.throws(() => encodeNodeId('a4d1681d-047a-4f66-87ea-fe69d44db652'), /invalid node ID/);
 });
 
-test('a UUID with an old RFC spelling gets a distinct canonical Crockford ID', () => {
-  const ambiguous = `2${'A'.repeat(25)}`;
-  const crockfordUuid = '4a5294a5-294a-5294-a529-4a5294a5294a';
-  const oldUuid = 'd0000000-0000-0000-0000-000000000000';
-  assert.equal(encodeNodeId(crockfordUuid), `0${ambiguous.toLowerCase()}`);
-  assert.equal(decodeNodeId(`0${ambiguous}`), crockfordUuid);
-  assert.equal(decodeNodeId(`0${ambiguous.toLowerCase()}`), crockfordUuid);
-  assert.equal(decodeNodeId(`o-${ambiguous.toLowerCase()}`), crockfordUuid);
-  assert.equal(decodeNodeId(ambiguous), oldUuid);
-  for (const id of [ambiguous.toLowerCase(), `l-${'a'.repeat(25)}`]) {
-    assert.throws(() => decodeNodeId(id), /Invalid node ID/);
-  }
-  assert.equal(decodeNodeId(oldUuid.toUpperCase()), oldUuid);
-  const maxUuid = 'ffffffff-ffff-ffff-ffff-ffffffffffff';
-  const maxEncoded = `7${'z'.repeat(25)}`;
-  assert.equal(encodeNodeId(maxUuid), maxEncoded);
-  assert.equal(decodeNodeId(maxEncoded), maxUuid);
-  assert.throws(() => decodeNodeId(`8${'Z'.repeat(25)}`), /Invalid node ID/);
-});
-
-test('scoped GraphQL reads accept every spelling of a number', async () => {
+test('scoped GraphQL reads send the number', async () => {
   const paths: string[] = [];
   const contextValue: GraphqlContext = {
     ...fixture(),
@@ -292,7 +268,7 @@ test('scoped GraphQL reads accept every spelling of a number', async () => {
     }
   };
   const result = await graphql({ schema: createGraphqlSchema({ ...ontology, scoped: true }), contextValue,
-    source: '{ node(id: "5ve") { id } edges(node: "AAAAAAAAAALW4") { total } }' });
+    source: '{ node(id: "5ve") { id } edges(node: "5VE") { total } }' });
   assert.equal(result.errors, undefined);
   assert.deepEqual(JSON.parse(JSON.stringify(result.data)), {
     node: { id: '5ve' }, edges: { total: 0 }
@@ -303,11 +279,11 @@ test('scoped GraphQL reads accept every spelling of a number', async () => {
 
 test('fragments, variables and directives select graph data through its scoped endpoints', async () => {
   const result = await graphql({ schema: createGraphqlSchema(ontology), contextValue: fixture(),
-    variableValues: { id: 'AAAAAAAAAAAAC', summary: true }, source: `
+    variableValues: { id: '1', summary: true }, source: `
       query Graph($id: ID!, $summary: Boolean!) {
         nodes(label: "ticket", limit: 2, offset: 1) { total items { id ...TicketFields @include(if: $summary) } }
         node(id: $id) { id }
-        hidden: node(id: "AAAAAAAAAAAZG") { id }
+        hidden: node(id: "zz") { id }
         edges(label: "discussed_in", node: $id) { items {
           id from to ... on DiscussedInTicketToMeetingEdge { segmentIndex source { id summary } target { id startsAt } }
         } }
@@ -450,7 +426,7 @@ test('graph records and generated commands share the authenticated mutation cont
     createNode(input: { label: "review_record", name: "Report", properties: { review_score: 2 } }) {
       id label ... on ReviewRecord { reviewScore }
     }
-    updateNode(id: "P777777777776", input: { properties: { review_score: 3 } }) { id name ... on ReviewRecord { reviewScore } }
+    updateNode(id: "7ZZZZZZZZZZZZ", input: { properties: { review_score: 3 } }) { id name ... on ReviewRecord { reviewScore } }
     connectNodes(input: { from: "5VE", to: "010", label: "discussed_in" }) { id from to properties }
     create: graphCommand(input: { createTicket: { input: { project: "example", summary: "Task", properties: { customKey: true } } } }) { createTicket { code } }
     update: graphCommand(input: { updateTicket: { code: "Example-1", input: { properties: { customKey: false } } } }) { updateTicket { code } }
@@ -764,10 +740,10 @@ test('only scoped node creation accepts circle labels and a writer circle', asyn
   assert.equal(requests.length, 1);
 });
 
-test('a scoped writer disconnects an edge by its scoped ID', async () => {
+test('a scoped writer disconnects an edge by its ID', async () => {
   const schema = createGraphqlSchema({ ...ontology, scoped: true,
     edge_types: ontology.edge_types.map(e => ({ ...e, linkable: true })) });
-  const edgeId = 'c2120fa8-ddc3-401a-b247-6ba9756c00fe';
+  const edgeId = '5998';
   const requests: unknown[][] = [];
   const context: GraphqlContext = { ...fixture(), async request(method, path, body) {
     requests.push([method, path, body]);
@@ -781,14 +757,12 @@ test('a scoped writer disconnects an edge by its scoped ID', async () => {
   assert.deepEqual(requests, [['PATCH', `/api/property-graph/edges/${edgeId}`, { reason: 'removed' }]]);
 });
 
-test('scoped queries, mutations and subscriptions publish numbers and accept old UUID inputs', async () => {
+test('scoped queries, mutations and subscriptions publish numbers and refuse old inputs', async () => {
   const schema = createGraphqlSchema({ ...ontology, scoped: true,
     edge_types: ontology.edge_types.map(e => ({ ...e, linkable: true })) });
-  const id = 'a4d1681d-047a-4f66-87ea-fe69d44db652';
-  const oldPublicId = '54t5m1t13t9xk8ftqyd7a4vdjj';
+  const id = '5998';
   const publicId = '5ve';
   const edgeId = '5VE';
-  const oldId = 'UTIWQHIEPJHWNB7K7ZU5ITNWKI';
   const target = '1';
   const edge = { id: '5998', from: '5998', to: target, label: 'discussed_in', name: 'Discussed in', properties: {} };
   const context: GraphqlContext = { userId: 'alice', async request(method, path, body) {
@@ -808,21 +782,21 @@ test('scoped queries, mutations and subscriptions publish numbers and accept old
   }, async *changes() { yield { nodeId: '5998', cursor: '11', kind: 'updated' }; } };
   const result = await graphql({ schema, contextValue: context,
     source: 'mutation Update($id: ID!) { updateNode(id: $id, input: { name: "Updated ticket" }) { id } }',
-    variableValues: { id: oldPublicId.toUpperCase() }
+    variableValues: { id: edgeId }
   });
   assert.equal(result.errors, undefined);
   assert.deepEqual(JSON.parse(JSON.stringify(result.data)), { updateNode: { id: publicId } });
   const node = await graphql({ schema, contextValue: context, source: 'query Read($id: ID!) { node(id: $id) { id } }',
-    variableValues: { id: oldId } });
+    variableValues: { id: publicId } });
   assert.equal(node.errors, undefined);
   assert.deepEqual(JSON.parse(JSON.stringify(node.data)), { node: { id: publicId } });
   const links = await graphql({ schema, contextValue: context,
     source: 'query Edges($id: ID!) { edges(node: $id) { items { id from to } } }',
-    variableValues: { id: oldPublicId } });
+    variableValues: { id: publicId } });
   assert.equal(links.errors, undefined);
   assert.deepEqual(JSON.parse(JSON.stringify(links.data)), { edges: { items: [{ id: edgeId, from: publicId, to: '1' }] } });
   const joined = await graphql({ schema, contextValue: context, source: `mutation {
-    connectNodes(input: { from: "${oldPublicId}", to: "1", label: "discussed_in" }) { id from to label name properties }
+    connectNodes(input: { from: "${publicId}", to: "1", label: "discussed_in" }) { id from to label name properties }
   }` });
   assert.equal(joined.errors, undefined);
   assert.deepEqual(JSON.parse(JSON.stringify(joined.data?.connectNodes)), { ...edge, id: edgeId, from: publicId, to: '1' });
@@ -832,8 +806,8 @@ test('scoped queries, mutations and subscriptions publish numbers and accept old
     assert.deepEqual(JSON.parse(JSON.stringify(event)), { data: { changes: { nodeId: publicId } } });
   }
   const bad = await graphql({ schema, contextValue: context,
-    source: `{ wrongWidth: node(id: "${'Z'.repeat(28)}") { id }
-      badPadding: node(id: "UTIWQHIEPJHWNB7K7ZU5ITNWKJ") { id } }` });
+    source: `{ uuid: node(id: "a4d1681d-047a-4f66-87ea-fe69d44db652") { id }
+      decimal: node(id: "5998") { id } }` });
   assert.deepEqual(bad.errors?.map(({ message }) => message), ['Invalid node ID', 'Invalid node ID']);
 });
 

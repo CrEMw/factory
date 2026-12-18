@@ -116,7 +116,6 @@ pub(crate) struct NewEdgeById {
 #[derive(sqlx::FromRow)]
 struct LinkEndpoint {
     id: i64,
-    alias: String,
     kind: String,
     key: String,
     meeting_parent: Option<i64>,
@@ -536,11 +535,11 @@ pub(crate) async fn write_edge_by_id(
         "null::bigint"
     };
     let nodes: Vec<LinkEndpoint> = sqlx::query_as(&format!(
-        "select n.id,n.scope_id::text as alias,n.kind,graph.node_label(n.id) as key,{meeting_parent} as meeting_parent \
+        "select n.id,n.kind,graph.node_label(n.id) as key,{meeting_parent} as meeting_parent \
          from graph.node n join graph.node_kind k using (account,kind) \
          left join graph.meeting_occurrence o on (o.account,o.node_id) = (n.account,n.id) \
          where n.account = public.instance_account() and n.retired_at is null \
-         and (n.id::text in ($1,$2) or n.scope_id::text in ($1,$2)) \
+         and n.id::text in ($1,$2) \
          and graph.visible(n.circle_labels) and graph.visible(k.circle_labels) \
          and n.kind not in ('meeting_series','transcript') \
          and ($3 or o.node_id is null)",
@@ -554,7 +553,7 @@ pub(crate) async fn write_edge_by_id(
     let endpoint = |id: &str| {
         nodes
             .iter()
-            .find(|node| node.id.to_string() == id || node.alias == id)
+            .find(|node| node.id.to_string() == id)
             .ok_or(AppError::Client(StatusCode::NOT_FOUND, "no such node"))
     };
     let src = endpoint(&new.from)?;
@@ -769,7 +768,7 @@ pub(crate) async fn close_edge_by_id(
         "select e.id, graph.writable(e.circle_labels,e.writer_circle) and ({linkable}) and ({occurrence_policy})
          from graph.edge e join graph.rel_shape r using(account,rel,src_kind,dst_kind)
          where e.account=public.instance_account()
-           and $1 in (e.id::text,e.scope_id::text)"
+           and e.id::text=$1"
     ))
     .bind(&id)
     .fetch_optional(&mut *tx)

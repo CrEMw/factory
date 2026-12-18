@@ -1,10 +1,10 @@
--- Read through the source RLS. A capture's UUID and a zero-based index resolve
+-- Read through the source RLS. A capture's number and a zero-based index resolve
 -- its original evidence, text and vectors without copying those payloads.
 with captures as materialized (
     select m.id as meeting, t.id as part,
            c.series, c.occurrence, c.external_id, c.source, c.segments,
            graph.canonical_edge_labels(s.circle_labels || m.circle_labels || t.circle_labels || t.writer_circle) as labels,
-           t.writer_circle, c.private_owner, 'legacy:capture:' || t.scope_id as source_key
+           t.writer_circle, c.private_owner, 'legacy:capture:' || t.id as source_key
     from graph.meeting_capture c
     join graph.meeting_occurrence o using (account,series,occurrence)
     join graph.meeting_series r using (account,series)

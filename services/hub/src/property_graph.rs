@@ -71,7 +71,7 @@ const PROJECTED: &str = "
         select coalesce(canonical.public_id, source.public_id)
         from visible source left join node_aliases a on a.source_id = source.id
         left join visible canonical on canonical.id = a.canonical_id
-        where $5 in (source.id::text, source.scope_id::text)
+        where source.id::text = $5
     ), $5::text) as id
 )";
 
@@ -170,14 +170,6 @@ select (select count(*) from filtered), coalesce(jsonb_agg(jsonb_build_object(
 pub(crate) fn valid_id(id: &str) -> bool {
     id.parse::<i64>()
         .is_ok_and(|value| value > 0 && value.to_string() == id)
-        || (id.len() == 36
-            && id.bytes().enumerate().all(|(index, byte)| {
-                if matches!(index, 8 | 13 | 18 | 23) {
-                    byte == b'-'
-                } else {
-                    byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()
-                }
-            }))
 }
 
 pub(crate) async fn get(

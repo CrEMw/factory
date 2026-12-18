@@ -8,15 +8,15 @@ use crate::{
     scoped_domain_pg_tests::{call, fixture_at},
 };
 
-// Everything that points at a node, by the stable scope_id, and everything the move must leave untouched.
+// Everything that points at a node, by a name the move keeps, and everything the move must leave untouched.
 const REFERENCES: &str = "select jsonb_build_object(
-    'nodes',(select jsonb_agg(jsonb_build_array(n.scope_id,n.kind,p.scope_id,w.scope_id,to_jsonb(n)-'{id,key,meeting_parent_id,work_ticket}'::text[]) order by n.scope_id)
-        from graph.node n left join graph.node p on p.id=n.meeting_parent_id left join graph.node w on w.id=n.work_ticket),
-    'edges',(select jsonb_agg(jsonb_build_array(a.scope_id,b.scope_id,to_jsonb(e)-'{src,dst}'::text[]) order by e.id)
-        from graph.edge e left join graph.node a on a.id=e.src left join graph.node b on b.id=e.dst),
-    'events',(select jsonb_agg(jsonb_build_array(a.scope_id,b.scope_id,to_jsonb(e)-'{node_id,other_node_id}'::text[]) order by e.id)
-        from graph.event e left join graph.node a on a.id=e.node_id left join graph.node b on b.id=e.other_node_id),
-    'others',(select jsonb_agg(jsonb_build_array(x.source,n.scope_id,x.item) order by x.source,x.item::text) from (
+    'nodes',(select jsonb_agg(jsonb_build_array(n.name,x.kind,p.name,w.name,to_jsonb(x)-'{id,scope_id,key,meeting_parent_id,work_ticket}'::text[]) order by n.name)
+        from graph.node x join public.named n using(id) left join public.named p on p.id=x.meeting_parent_id left join public.named w on w.id=x.work_ticket),
+    'edges',(select jsonb_agg(jsonb_build_array(a.name,b.name,to_jsonb(e)-'{scope_id,src,dst}'::text[]) order by e.id)
+        from graph.edge e left join public.named a on a.id=e.src left join public.named b on b.id=e.dst),
+    'events',(select jsonb_agg(jsonb_build_array(a.name,b.name,to_jsonb(e)-'{node_id,other_node_id}'::text[]) order by e.id)
+        from graph.event e left join public.named a on a.id=e.node_id left join public.named b on b.id=e.other_node_id),
+    'others',(select jsonb_agg(jsonb_build_array(x.source,n.name,x.item) order by x.source,x.item::text) from (
         select 'ticket' source,node_id id,to_jsonb(t)-'node_id' item from graph.ticket t
         union all select 'person',node_id,to_jsonb(t)-'node_id' from graph.person t
         union all select 'series',node_id,to_jsonb(t)-'node_id' from graph.meeting_series t
@@ -26,10 +26,10 @@ const REFERENCES: &str = "select jsonb_build_object(
         union all select 'outbox',node_id,to_jsonb(t)-'node_id' from graph.handoff_outbox t
         union all select 'handoff',node_id,to_jsonb(t)-'node_id' from graph.handoff_event t
         union all select 'audit',meeting_id,to_jsonb(t)-'meeting_id' from graph.meeting_write_grant_audit t
-    ) x left join graph.node n on n.id=x.id),
+    ) x left join public.named n on n.id=x.id),
     'journal',(select count(*) from datalog.event),
     'constraints',(select jsonb_agg(jsonb_build_array(conrelid::regclass,conname,pg_get_constraintdef(oid),convalidated) order by conrelid::regclass::text,conname)
-        from pg_constraint where connamespace='graph'::regnamespace),
+        from pg_constraint where connamespace='graph'::regnamespace and pg_get_constraintdef(oid) !~ 'scope_id'),
     'triggers',(select jsonb_agg(jsonb_build_array(tgrelid::regclass,tgname,pg_get_triggerdef(oid),tgenabled) order by tgrelid::regclass::text,tgname)
         from pg_trigger where not tgisinternal))";
 
@@ -94,7 +94,14 @@ async fn one_counter_numbers_every_object() -> anyhow::Result<()> {
          insert into datalog.clause select p.id,0,format('acme_first(X) :- hub_status(X,_), X = "%s".',
                 (select datalog.public_id(scope_id) from graph.node where kind='ticket' and key='1'))
             from datalog.predicate p where p.name='acme_first';
+         insert into graph.node(kind,key,circle_labels,writer_circle) values ('virtual_team','crew',array['home'],'home');
+         insert into graph.circle select graph.circle_node_ref(scope_id),false from graph.node where key='crew';
+         insert into graph.circle_parent select graph.circle_node_ref(scope_id),'home' from graph.node where key='crew';
+         insert into graph.circle_member(circle,principal) select graph.circle_node_ref(t.scope_id),'person:'||datalog.public_id(p.scope_id)
+            from graph.node t,graph.node p where t.key='crew' and p.kind='person';
          select datalog.reconcile_graph();
+         create view public.named as select id,concat_ws(':',kind,coalesce(properties->>'source_ref',properties->>'request_key',
+            case when kind<>'meeting_action' then key end)) as name from graph.node;
          commit;"#,
     )
     .execute(&owner)
@@ -146,6 +153,13 @@ async fn one_counter_numbers_every_object() -> anyhow::Result<()> {
     for (part, value) in before.as_object().unwrap() {
         assert_eq!(&after[part], value, "{part}");
     }
+    let roster: bool = sqlx::query_scalar(
+        "select m.principal='person:'||graph.short_id(n.id) from graph.circle_member m,graph.node n
+         where starts_with(m.circle,'node-') and n.kind='person'",
+    )
+    .fetch_one(&owner)
+    .await?;
+    assert!(roster);
     let (wrong, stale, changed): (i64, i64, i64) = sqlx::query_as(&format!(
         "select ({collisions}) + (select count(*) from graph.ticket where node_id<>ticket_seq),
             (select count(*) from graph.node where kind='meeting_action' and key<>'meeting:'||meeting_parent_id||':action'),
@@ -221,51 +235,40 @@ async fn one_counter_numbers_every_object() -> anyhow::Result<()> {
     );
     tx.commit().await?;
 
-    // Both spellings open, change and refuse the same object.
-    let (hidden, hidden_edge): (String, String) = sqlx::query_as(
-        "select n.scope_id::text,e.scope_id::text from graph.node n join graph.edge e on e.src=n.id and e.rel='blocks' where n.id=3",
-    )
-    .fetch_one(&owner)
-    .await?;
-    let edge: i64 = sqlx::query_scalar("select id from graph.edge where scope_id::text=$1")
-        .bind(&hidden_edge)
+    // A hidden object is refused like a missing one, and a UUID is not an ID.
+    for (who, total) in [("alice", 1), ("bob", 0)] {
+        let (status, page) = call(
+            &hub,
+            who,
+            "human",
+            "GET",
+            "/api/property-graph?id=3",
+            Value::Null,
+        )
+        .await;
+        assert_eq!(
+            (status.as_u16(), &page["total"]),
+            (200, &json!(total)),
+            "{who} {page}"
+        );
+    }
+    let edge: i64 = sqlx::query_scalar("select id from graph.edge where rel='blocks' and src=3")
         .fetch_one(&owner)
         .await?;
-    for (who, total) in [("alice", 1), ("bob", 0)] {
-        for id in ["3", hidden.as_str()] {
-            let path = format!("/api/property-graph?id={id}");
-            let (status, page) = call(&hub, who, "human", "GET", &path, Value::Null).await;
-            assert_eq!(
-                (status.as_u16(), &page["total"]),
-                (200, &json!(total)),
-                "{who} {page}"
-            );
-            if total == 1 {
-                assert_eq!(page["items"][0]["id"], "3");
-            }
-        }
-    }
-    for (method, number, old, body) in [
-        (
-            "PATCH",
-            format!("nodes/{}", 3),
-            format!("nodes/{hidden}"),
-            json!({"name":"Changed"}),
-        ),
-        (
-            "PATCH",
-            format!("edges/{edge}"),
-            format!("edges/{hidden_edge}"),
-            json!({"reason":"removed"}),
-        ),
+    for (kind, id, body) in [
+        ("nodes", 3, json!({"name":"Changed"})),
+        ("edges", edge, json!({"reason":"removed"})),
     ] {
-        let path = |id: &str| format!("/api/property-graph/{id}");
-        let refused = call(&hub, "bob", "human", method, &path(&number), body.clone()).await;
-        assert!(refused.0.is_client_error(), "{refused:?}");
-        assert_eq!(
-            refused,
-            call(&hub, "bob", "human", method, &path(&old), body).await
-        );
+        let patch = |id: String, body| {
+            let path = format!("/api/property-graph/{kind}/{id}");
+            let hub = &hub;
+            async move { call(hub, "bob", "human", "PATCH", &path, body).await }
+        };
+        let refused = patch(id.to_string(), body.clone()).await;
+        assert_eq!(refused.0.as_u16(), 404, "{refused:?}");
+        assert_eq!(refused, patch("999999".into(), body.clone()).await);
+        let uuid = patch("a5533300-0000-4000-8000-000000000003".into(), body).await;
+        assert_eq!(uuid.0.as_u16(), 400, "{uuid:?}");
     }
 
     db.close().await;

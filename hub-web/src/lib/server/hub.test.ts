@@ -152,8 +152,8 @@ test('document and ticket forms submit exact edge IDs and return 400 for invalid
   const document = (id: string) => event(id) as Parameters<typeof documentActions.confirm>[0];
   const ticket = (id: string, reason?: string) => event(id, reason) as Parameters<typeof ticketActions.confirm>[0];
   assert.deepEqual(await documentActions.confirm(document('7ZZZZZZZZZZZZ')), { linked: true });
-  assert.deepEqual(await documentActions.reject(document('P777777777776')), { linked: true });
-  assert.deepEqual(await ticketActions.confirm(ticket(exact)), { linked: true });
+  assert.deepEqual(await documentActions.reject(document('7zzzzzzzzzzzz')), { linked: true });
+  assert.deepEqual(await ticketActions.confirm(ticket('7ZZZZZZZZZZZZ')), { linked: true });
   assert.deepEqual(await ticketActions.close(ticket('010', 'removed')), { linked: true });
   const invalid = await documentActions.confirm(document('01K1TA4VCV5351A3SHSFX'));
   assert.equal(invalid?.status, 400);

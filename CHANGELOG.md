@@ -11,7 +11,10 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 - Number tickets and all other graph objects from one counter. A ticket and its node now have the same number.
   Migration 1051 moves the ticket nodes and the nodes that held a ticket number, and keeps every link, event and right.
   Saved decimal or short IDs of moved nodes can now name another object. New ticket numbers have gaps.
-- Publish the number as the public ID of nodes and edges, with and without circles. Older UUID IDs still work as input.
+- **Breaking:** the number is the only ID of a node or an edge. GraphQL shows it in short Base32 and accepts no other
+  spelling: decimal, RFC 4648 and UUID inputs are refused. Migration 1051 drops the UUIDs. An older Hub cannot run on
+  the migrated database and the image cannot be rolled back. Back up the database first, stop the old Hub, migrate,
+  then start the new one. Existing node-anchored circles keep their names, and roster entries move to the number.
 - Identify graph objects in Datalog by number, as in `hub_status(152,S)`. The migration rewrites existing facts and
   rules, and stops if a text place mixes object references with other text.
 

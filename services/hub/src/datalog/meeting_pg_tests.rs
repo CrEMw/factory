@@ -110,7 +110,7 @@ async fn scoped_capture_backfill_rehearsal() -> anyhow::Result<()> {
                     count(*) filter (where c.segments->(f.args->>1)::int ? 'embedding'), count(l.ticket_seq),
                     (select count(*) from datalog.event where kind='fact')
              from segments f
-             join graph.node n on f.source_key='legacy:capture:'||n.scope_id
+             join graph.node n on f.source_key='legacy:capture:'||n.id
              join graph.meeting_capture c on c.node_id=n.id and c.private_owner is not distinct from f.private_owner
              left join graph.meeting_ticket l on (l.account,l.series,l.occurrence,l.capture_id,l.segment_index)=
                  (c.account,c.series,c.occurrence,c.external_id,(f.args->>1)::int)",

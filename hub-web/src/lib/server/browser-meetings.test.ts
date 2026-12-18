@@ -74,7 +74,7 @@ test('browser meeting detail preserves pagination and encodes transcript and par
     capture_id: 'A', segment_index: 0, speaker: null, text: 'Synthetic cue',
     properties: [{ key: 'fixture', value: { canonicalKey: true } }]
   });
-  for (const id of ['5ve', '5VE', '5998', 'AAAAAAAAAALW4']) assert.equal(canonicalCaptureId(meeting, id), '5ve');
+  for (const id of ['5ve', '5VE']) assert.equal(canonicalCaptureId(meeting, id), '5ve');
   assert.equal(canonicalCaptureId(meeting, '5VF'), '5vf');
   assert.equal(canonicalCaptureId(meeting, 'A'), 'A', 'source capture IDs remain exact');
   assert.deepEqual(seen, [

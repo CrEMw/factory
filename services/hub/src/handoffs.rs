@@ -372,7 +372,7 @@ pub(crate) async fn dispatch(
         .await?;
     let ids: Vec<String> = sqlx::query_scalar(
         "select n.id::text from datalog.dispatch_rows r join graph.node n
-         on r.source_key='legacy:graph:dispatch:'||n.scope_id
+         on r.source_key='legacy:graph:dispatch:'||n.id
          where r.args->>0=$1 and r.private_owner=$2 and r.writer_circle=$3
            and r.args->>2=$4 and graph.writable(n.circle_labels,n.writer_circle)
            and graph.fact_visible(r.circle_labels)
@@ -453,7 +453,7 @@ async fn advance_in(
     let (h, work_ticket, labels, writer, current): (i64,i64,Option<Vec<String>>,Option<String>,String) = sqlx::query_as(&format!(
         "select n.id,n.work_ticket,n.circle_labels,n.writer_circle,o.state from graph.node n join graph.handoff_outbox o on o.node_id=n.id \
          where n.account=public.instance_account() and n.work_owner=$1 and n.retired_at is null \
-           and $2 in (n.id::text,n.scope_id::text) \
+           and n.id::text=$2 \
            and graph.writable(n.circle_labels,n.writer_circle) {}",if native.is_none() {"for update of o"} else {""}))
         .bind(&actor.id).bind(id).fetch_optional(&mut **tx).await.map_err(db_error)?
         .ok_or(AppError::Client(StatusCode::NOT_FOUND, "writable handoff not found"))?;

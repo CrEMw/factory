@@ -158,7 +158,7 @@ on each `hub migrate`. Leave the file out to skip this step.
 The owner imports one repeatable snapshot after the domain seeds. The
 [declarations and rules](../services/hub/src/datalog/graph.dl) use the regular compiler.
 The [source mapping](../services/hub/baseline/1051_shared_object_numbers.sql) publishes object
-numbers and preserves source keys. It reads active nodes, confirmed open edges with both endpoints,
+numbers and uses them in source keys. It reads active nodes, confirmed open edges with both endpoints,
 ticket status, captures, timed segments and ticket evidence. Records without labels or writer
 circles stay in the original store, invisible until explicitly classified. Neither membership
 nor classification is granted by the import.

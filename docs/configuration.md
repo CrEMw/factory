@@ -56,27 +56,23 @@ below that use the old graph API apply only to earlier releases.
 
 Datalog graph predicates identify nodes and edges by number, as in `hub_status(152,S)`. GraphQL shows
 the same number in short Base32. Local assertions can use business keys as literal strings. Datalog
-does not resolve the Base32 or UUID spellings.
+does not resolve the Base32 spelling.
 
-### Legacy graph references
+### Graph references
 
-Earlier versions of GraphQL and MCP published node IDs in lowercase positional Crockford Base32 (`0123456789abcdefghjkmnpqrstvwxyz`).
-For example, the integer key `5998` is published as `5ve`. The same format applies to edge endpoints,
-node IDs in mutation results and `GraphChange.nodeId`. Edge IDs use uppercase Crockford Base32.
-Treat these IDs as opaque strings. Reuse them in `node`, `edges`, `updateNode`, `connectNodes` and
-`disconnectEdge`. Resolve an established graph reference with `nodeByReference(label:, code:)`.
+GraphQL shows the number of a node in lowercase Crockford Base32 (`0123456789abcdefghjkmnpqrstvwxyz`). For example,
+the number `5998` is published as `5ve`. The same format applies to edge endpoints, node IDs in mutation results and
+`GraphChange.nodeId`. Edge IDs use uppercase. An all-digit spelling with two or more digits has a leading `0`, so `010`
+is the number 32. Treat these IDs as opaque strings. Reuse them in `node`, `edges`, `updateNode`, `connectNodes` and
+`disconnectEdge`. Resolve an established graph reference with `nodeByReference(label:, code:)`. Derived read-only
+edges have stable IDs that start with `0` and contain 21 characters.
 
 Tickets and all other nodes share one counter, so a ticket and its node have the same number and no other node has it.
-Previously issued uppercase Crockford IDs, RFC 4648 IDs, decimal integer keys and raw UUIDs still work as inputs. An all-digit Crockford
-integer with two or more digits has a leading `0`, so `010` identifies decimal 32 and `10` still identifies
-decimal 10. A scoped ID whose Crockford spelling would also be a valid old UUID encoding has the same leading
-`0` discriminator. Crockford input also accepts lowercase, groups separated by hyphens and the lookalikes
-`O` for `0` and `I` or `L` for `1` when the spelling is unambiguous. Derived read-only edges have stable IDs
-that start with `0` and contain 21 characters.
 
-Installations with circles used to publish a UUID for each record. Reads and writes still accept that UUID in
-every spelling, under the same access checks, and results return the number. Migration 1051 renumbered ticket nodes
-and any node whose number belonged to a ticket. A decimal or short ID saved before it can now name another object.
+This is the only accepted spelling, in either case. Since migration 1051 decimal numbers, RFC 4648 IDs, UUIDs and the
+IDs made from them are refused as invalid, and records have no UUID any more. The migration also renumbered ticket
+nodes and any node whose number belonged to a ticket, so a short ID saved before it can name another object. An older
+Hub cannot run on the migrated database. To go back, restore a backup taken before the migration.
 
 #### Extending the ontology
 
@@ -308,8 +304,8 @@ circle, as the human does. It requires `canWrite: true` in the same entry. Witho
 requests stay equal to their retries.
 
 A personal scope is anchored to the existing `person` node. A team scope is anchored to a `virtual_team` node.
-Use `node-` followed by the GraphQL ID of that node, or by its older UUID spelling, in the existing circle `id` and scope
-references. The policy validates the anchor against the active graph node in the current installation. The personal
+Use `node-` followed by the GraphQL ID of that node in the existing circle `id` and scope references. A circle that
+already exists keeps its name. The policy validates the anchor against the active graph node in the current installation. The personal
 scope is available to the verified login bound to its person. MCP also requires an explicit `agentRead` grant for
 that login. Personal scopes are leaves. Team access uses explicit memberships, with no automatic grant on account
 creation. Original source and ownership checks still apply to every protected fact.

@@ -122,7 +122,7 @@ BEGIN
                 idx,format_type(atttypid,atttypmod),pid)
             FROM (SELECT *,row_number() OVER (ORDER BY attnum)-1 AS idx FROM pg_attribute
                   WHERE attrelid=r.oid AND attnum>0 AND NOT attisdropped) a
-            WHERE (r.src,attname) IN (('graph.node','id'),('graph.node','scope_id'),
+            WHERE (r.src,attname) IN (('graph.node','id'),
                 ('graph.node_kind','kind'),('graph.rel_shape','rel'),('graph.ticket','ticket_seq'),
                 ('graph.ticket','node_id'),('graph.meeting_capture','node_id'),('public.tickets','seq'))
         LOOP
@@ -242,7 +242,7 @@ visible_ticket AS MATERIALIZED (TABLE graph.ticket),
 visible_tickets AS MATERIALIZED (TABLE public.tickets),
 visible_edge AS MATERIALIZED (TABLE graph.edge),
 nodes AS MATERIALIZED (
-    SELECT n.id, n.account, n.kind, n.writer_circle, n.scope_id, n.id AS ref,
+    SELECT n.id, n.account, n.kind, n.writer_circle, n.id AS ref,
            graph.canonical_edge_labels(n.circle_labels || n.writer_circle) AS labels,
            coalesce(n.work_owner,c.private_owner) AS owner
     FROM graph.node n LEFT JOIN visible_meeting_capture c ON (n.account,n.id)=(c.account,c.node_id)
@@ -252,7 +252,7 @@ nodes AS MATERIALIZED (
 ), captures AS MATERIALIZED (
     SELECT m.ref AS meeting,t.ref AS part,c.series,c.occurrence,c.external_id,c.source,c.segments,
            graph.canonical_edge_labels(s.labels || m.labels || t.labels) AS labels,
-           t.writer_circle,t.owner,'legacy:graph:capture:' || t.scope_id AS src
+           t.writer_circle,t.owner,'legacy:graph:capture:' || t.id AS src
     FROM visible_meeting_capture c
     JOIN visible_meeting_occurrence o USING (account,series,occurrence)
     JOIN visible_meeting_series r USING (account,series)
@@ -260,7 +260,7 @@ nodes AS MATERIALIZED (
     WHERE c.account=public.instance_account()
 )
 SELECT f.name,f.args,n.labels,n.writer_circle,n.owner AS private_owner,
-       'legacy:graph:node:' || n.scope_id AS source_key
+       'legacy:graph:node:' || n.id AS source_key
 FROM nodes n CROSS JOIN LATERAL (VALUES
     ('hub_node',jsonb_build_array(n.ref)),
     ('hub_kind',jsonb_build_array(n.ref,n.kind))
@@ -268,14 +268,14 @@ FROM nodes n CROSS JOIN LATERAL (VALUES
 UNION ALL
 SELECT 'hub_edge',jsonb_build_array(e.id,a.ref,e.rel,b.ref),
        graph.canonical_edge_labels(e.circle_labels || e.writer_circle || a.labels || b.labels),
-       e.writer_circle,coalesce(a.owner,b.owner),'legacy:graph:edge:' || e.scope_id
+       e.writer_circle,coalesce(a.owner,b.owner),'legacy:graph:edge:' || e.id
 FROM visible_edge e JOIN nodes a ON a.id=e.src JOIN nodes b ON b.id=e.dst
 WHERE e.account=public.instance_account() AND e.state='confirmed' AND e.valid_to IS NULL
   AND cardinality(e.circle_labels)>0 AND e.writer_circle IS NOT NULL
   AND (a.owner IS NULL OR b.owner IS NULL OR a.owner=b.owner)
 UNION ALL
 SELECT 'hub_status',jsonb_build_array(n.ref,t.status),n.labels,n.writer_circle,n.owner,
-       'legacy:graph:ticket:' || n.scope_id
+       'legacy:graph:ticket:' || n.id
 FROM nodes n JOIN visible_ticket g ON g.node_id=n.id JOIN visible_tickets t ON t.seq=g.ticket_seq
 UNION ALL
 SELECT 'hub_capture',jsonb_build_array(meeting,part,source,external_id),labels,writer_circle,owner,src
@@ -484,7 +484,7 @@ BEGIN
     PERFORM pg_advisory_xact_lock(hashtext('datalog.dispatch'),0);
     SELECT * INTO STRICT n FROM graph.node WHERE id=h;
     SELECT * INTO STRICT o FROM graph.handoff_outbox WHERE node_id=h;
-    src := 'legacy:graph:dispatch:'||n.scope_id;
+    src := 'legacy:graph:dispatch:'||n.id;
     IF NOT coalesce(n.work_owner=graph.work_principal() AND n.writer_circle=target
        AND graph.work_ticket_readable(n.account,n.work_ticket)
        AND graph.writable(n.circle_labels,n.writer_circle)
@@ -657,7 +657,7 @@ BEGIN
     END IF;
     PERFORM datalog.store_plan(TG_TABLE_NAME,keys,datalog.encode_plan(NEW));
     IF TG_OP='INSERT' AND TG_TABLE_NAME IN ('ticket_estimate','ticket_wsjf') THEN
-        SELECT 'legacy:graph:plan:'||n.scope_id INTO STRICT src
+        SELECT 'legacy:graph:plan:'||n.id INTO STRICT src
         FROM graph.ticket t JOIN graph.node n ON n.id=t.node_id
         WHERE (t.account,t.ticket_seq)=(NEW.account,NEW.ticket_seq);
         SELECT id INTO STRICT pid FROM datalog.predicate

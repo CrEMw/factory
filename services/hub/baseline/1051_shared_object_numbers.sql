@@ -1,6 +1,6 @@
 -- One counter numbers tickets and every other graph object. A ticket node takes the ticket number, a node that held
--- a ticket number moves above every used number, and the rest keep theirs. Object numbers in Datalog replace the
--- Crockford spelling of scope_id, which stays only as an input alias.
+-- a ticket number moves above every used number, and the rest keep theirs. The number is the only ID of an object:
+-- scope_id and every spelling made from it go away. An older hub cannot run on this schema.
 LOCK TABLE public.tickets, graph.node, graph.edge, datalog.fact, datalog.event IN ACCESS EXCLUSIVE MODE;
 
 CREATE TEMP TABLE moved (old bigint PRIMARY KEY, new bigint NOT NULL UNIQUE) ON COMMIT DROP;
@@ -13,11 +13,11 @@ FROM graph.node n JOIN public.tickets t ON t.seq = n.id
 WHERE NOT EXISTS (SELECT FROM graph.ticket g WHERE g.node_id = n.id);
 ANALYZE moved;
 
--- Old public spellings of every node and edge, for the facts below.
-CREATE TEMP TABLE refs (ref text PRIMARY KEY, id bigint NOT NULL) ON COMMIT DROP;
+-- Old spellings of every node and edge, to rewrite stored references below.
+CREATE TEMP TABLE refs (ref text PRIMARY KEY, scope_id text NOT NULL UNIQUE, id bigint NOT NULL) ON COMMIT DROP;
 INSERT INTO refs
-SELECT datalog.public_id(n.scope_id), coalesce(m.new, n.id) FROM graph.node n LEFT JOIN moved m ON m.old = n.id
-UNION ALL SELECT datalog.public_id(e.scope_id), e.id FROM graph.edge e;
+SELECT datalog.public_id(n.scope_id), n.scope_id, coalesce(m.new, n.id) FROM graph.node n LEFT JOIN moved m ON m.old = n.id
+UNION ALL SELECT datalog.public_id(e.scope_id), e.scope_id, e.id FROM graph.edge e;
 ANALYZE refs;
 
 DO $$
@@ -107,176 +107,78 @@ BEGIN
 END;
 $function$;
 
--- The number in the short lowercase form GraphQL shows, or a scope_id spelling. Any other spelling names no node,
--- so one node cannot own two circles.
-CREATE FUNCTION graph.circle_node_id(p_circle text) RETURNS bigint
-    LANGUAGE plpgsql STABLE STRICT SET search_path TO 'pg_catalog', 'pg_temp' AS $$
+-- The short lowercase form GraphQL shows. It names node-anchored circles and roster entries.
+CREATE FUNCTION graph.short_id(p_id bigint) RETURNS text
+    LANGUAGE plpgsql IMMUTABLE STRICT SET search_path TO 'pg_catalog', 'pg_temp' AS $$
 DECLARE
-    alphabet constant text := '0123456789abcdefghjkmnpqrstvwxyz';
-    digits text := substr(p_circle, 6);
-    number bigint := 0;
-    found_id bigint;
+    encoded text := '';
 BEGIN
-    SELECT n.id INTO found_id FROM graph.node n
-    WHERE n.account = public.instance_account() AND n.scope_id = graph.circle_node_uuid(p_circle);
-    IF FOUND OR p_circle !~ '^node-(0[1-9][0-9]{1,10}|[1-9]|(?=[0-9]*[a-z])[1-9a-hjkmnp-tv-z][0-9a-hjkmnp-tv-z]{0,11})$' THEN
-        RETURN found_id;
-    END IF;
-    FOR i IN 1..length(digits) LOOP
-        number := number * 32 + strpos(alphabet, substr(digits, i, 1)) - 1;
+    LOOP
+        encoded := substr('0123456789abcdefghjkmnpqrstvwxyz', (p_id & 31)::integer + 1, 1) || encoded;
+        p_id := p_id >> 5;
+        EXIT WHEN p_id = 0;
     END LOOP;
-    SELECT n.id INTO found_id FROM graph.node n WHERE n.account = public.instance_account() AND n.id = number;
-    RETURN found_id;
+    RETURN CASE WHEN encoded ~ '^[0-9]{2,}$' THEN '0' ELSE '' END || encoded;
 END
 $$;
-REVOKE ALL ON FUNCTION graph.circle_node_id(text) FROM PUBLIC, hub, hub_web;
+REVOKE ALL ON FUNCTION graph.short_id(bigint) FROM PUBLIC, hub, hub_web;
 
-CREATE OR REPLACE FUNCTION graph.bind_circle_node()
- RETURNS trigger
- LANGUAGE plpgsql
- SECURITY DEFINER
- SET search_path TO 'pg_catalog', 'pg_temp'
-AS $function$
+-- The functions keep their bodies except for the ID they compare.
+DO $$
 DECLARE
-    bound record;
+    edits constant text[][] := ARRAY[
+        ['graph.check_fact_scope()', 'scope_id', 'id'],
+        ['graph.circle_member_principals(text)', 'substr(graph.circle_node_ref(n.scope_id), 6)', 'graph.short_id(n.id)'],
+        ['graph.check_team_circle_roster()', E'\n    person_scope uuid := graph.circle_node_uuid(''node-'' || substr(NEW.principal, 8));', ''],
+        ['graph.check_team_circle_roster()', 'n.scope_id = person_scope', '''person:'' || graph.short_id(n.id) = NEW.principal'],
+        ['graph.bind_circle_node()', 'n.scope_id = graph.circle_node_uuid(NEW.id)', '''node-'' || graph.short_id(n.id) = NEW.id'],
+        ['graph.circle_policy_member_principal(text,text)', 'graph.circle_node_uuid(''node-'' || substr(p_id, 8)) IS NULL',
+            'p_id !~ ''^person-[0-9a-hjkmnp-tv-z]{1,27}$'''],
+        -- A revocation that names no person would otherwise look successful.
+        ['graph.circle_policy_member_principal(text,text)', '    RETURN roster_principal;',
+            E'    IF NOT EXISTS (SELECT FROM graph.node n WHERE n.kind = ''person'' AND ''person-'' || graph.short_id(n.id) = p_id) THEN\n'
+            '        RAISE EXCEPTION ''a roster entry requires a person node'' USING ERRCODE = ''GRCIR'';\n    END IF;\n    RETURN roster_principal;'],
+        ['graph.register_virtual_team(text,text,text)', 'team_id uuid', 'team_id bigint'],
+        ['graph.register_virtual_team(text,text,text)', 'n.scope_id', 'n.id'],
+        ['graph.canonical_circle_policy_base(jsonb)', E'(item->>''recordId'' !~ ''^[1-9][0-9]{0,18}$''\n'
+            '                    AND item->>''recordId'' !~ ''^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$'')',
+            'item->>''recordId'' !~ ''^[1-9][0-9]{0,18}$'''],
+        ['graph.apply_policy_classification(text,text,jsonb)', E'        IF strpos(requested_id, ''-'') > 0 THEN\n'
+            '            EXECUTE format(''SELECT id, circle_labels, writer_circle FROM graph.%I WHERE account=$1 AND scope_id=$2 FOR UPDATE'', p_kind)\n'
+            '                INTO v_fact_id, old_labels, old_writer USING p_account, requested_id::uuid;\n        ELSE\n', ''],
+        ['graph.apply_policy_classification(text,text,jsonb)', E'            END;\n        END IF;\n\n        IF v_fact_id',
+            E'            END;\n\n        IF v_fact_id'],
+        ['datalog.source_visible(text,text)', '[a-f0-9-]{36}', '[1-9][0-9]{0,18}'],
+        ['datalog.source_visible(text,text)', '''uuid''', '''bigint'''],
+        ['datalog.source_visible(text,text)', 'ref uuid', 'ref bigint'],
+        ['datalog.source_visible(text,text)', '::uuid', '::bigint'],
+        ['datalog.source_visible(text,text)', 'scope_id=ref', 'id=ref']];
+    edit text[];
+    name text;
+    body text;
 BEGIN
-    IF TG_WHEN = 'BEFORE' THEN
-        -- Reject attempts to reinterpret a preexisting legacy circle, even on a no-op insert.
-        IF EXISTS (SELECT FROM graph.circle WHERE id = NEW.id)
-            AND NOT EXISTS (SELECT FROM graph.circle_node_anchor WHERE circle = NEW.id) THEN
-            RAISE EXCEPTION 'circle ID is already in use by a legacy circle' USING ERRCODE = 'GRCFL';
-        END IF;
-        RETURN NEW;
-    END IF;
-
-    IF NEW.home THEN
-        RAISE EXCEPTION 'an anchored circle cannot be the installation home' USING ERRCODE = 'GRCIR';
-    END IF;
-    SELECT n.account, n.id, n.kind INTO bound
-    FROM graph.node n
-    WHERE n.account = public.instance_account()
-      AND n.id = graph.circle_node_id(NEW.id)
-      AND n.retired_at IS NULL
-      AND (n.kind = 'virtual_team' OR (n.kind = 'person' AND EXISTS (
-          SELECT FROM graph.person p WHERE (p.account, p.node_id) = (n.account, n.id) AND NOT p.is_agent
-      )))
-    FOR SHARE OF n;
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'circle requires an active person or virtual team node' USING ERRCODE = 'GRCIR';
-    END IF;
-    INSERT INTO graph.circle_node_anchor (circle, account, node_id, node_kind)
-    VALUES (NEW.id, bound.account, bound.id, bound.kind);
-    RETURN NEW;
+    FOR name IN SELECT DISTINCT edits[i][1] FROM generate_subscripts(edits, 1) i LOOP
+        body := pg_get_functiondef(name::regprocedure);
+        FOREACH edit SLICE 1 IN ARRAY edits LOOP
+            CONTINUE WHEN edit[1] <> name;
+            IF strpos(body, edit[2]) = 0 THEN
+                RAISE EXCEPTION 'function % has an unexpected body', name;
+            END IF;
+            body := replace(body, edit[2], edit[3]);
+        END LOOP;
+        EXECUTE body;
+    END LOOP;
 END
-$function$;
+$$;
 
-CREATE OR REPLACE FUNCTION graph.circle_policy_member_principal(p_circle text, p_id text)
- RETURNS text
- LANGUAGE plpgsql
- STABLE STRICT
- SET search_path TO 'pg_catalog', 'pg_temp'
-AS $function$
-DECLARE
-    direct_principal text := 'user:' || p_id;
-    -- A roster keeps one stored spelling, whichever spelling the request used.
-    roster_principal text := coalesce((SELECT 'person:' || substr(graph.circle_node_ref(n.scope_id), 6) FROM graph.node n
-        WHERE n.id = graph.circle_node_id('node-' || substr(p_id, 8))), 'person:' || substr(p_id, 8));
-BEGIN
-    IF NOT starts_with(p_id, 'person-') OR (graph.circle_node_uuid('node-' || substr(p_id, 8)) IS NULL
-        AND graph.circle_node_id('node-' || substr(p_id, 8)) IS NULL) THEN
-        RETURN direct_principal;
-    END IF;
-    IF NOT EXISTS (SELECT FROM graph.circle_node_anchor a WHERE a.circle = p_circle
-                   AND a.account = public.instance_account() AND a.node_kind = 'virtual_team') THEN
-        -- Preserve ordinary direct grants made before this namespace was reserved for team rosters.
-        IF EXISTS (SELECT FROM auth."user" WHERE id = p_id) OR EXISTS (
-            SELECT FROM graph.circle_member m WHERE (m.circle, m.principal) = (p_circle, direct_principal)
-        ) THEN
-            RETURN direct_principal;
-        END IF;
-        RAISE EXCEPTION 'a roster entry requires an anchored virtual team' USING ERRCODE = 'GRCIR';
-    END IF;
-    IF EXISTS (SELECT FROM auth."user" WHERE id = p_id) AND NOT EXISTS (
-        SELECT FROM graph.circle_member m WHERE (m.circle, m.principal) = (p_circle, roster_principal)
-    ) THEN
-        RAISE EXCEPTION 'roster ID conflicts with a Hub identity' USING ERRCODE = 'GRCFL';
-    END IF;
-    RETURN roster_principal;
-END
-$function$;
+-- A roster entry names its person by number. Circle names are stored names and stay.
+UPDATE graph.circle_member m SET principal = 'person:' || graph.short_id(r.id)
+FROM refs r WHERE m.principal = 'person:' || r.ref;
 
-CREATE OR REPLACE FUNCTION graph.register_virtual_team(p_key text, p_name text, p_circle text)
- RETURNS TABLE(created boolean, id text, name text, label text, properties jsonb)
- LANGUAGE plpgsql
- SECURITY DEFINER
- SET search_path TO 'pg_catalog', 'pg_temp'
-AS $function$
-DECLARE
-    actor text := current_setting('hub.actor', true);
-    actor_kind text := current_setting('hub.actor_kind', true);
-    meta jsonb := nullif(current_setting('hub.actor_meta', true), '')::jsonb;
-    instance text := public.instance_account();
-    team_key text := 'record:' || p_circle || ':' || lower(p_key COLLATE "C");
-    team_name text := btrim(p_name);
-    team_id bigint;
-    request_tx xid8;
-BEGIN
-    IF actor IS NULL OR actor !~ '^user:[A-Za-z0-9_-]{1,128}$'
-        OR actor_kind IS NULL OR actor_kind NOT IN ('human', 'agent')
-        OR (actor_kind = 'agent' AND (jsonb_typeof(meta->'claim'->'why') IS DISTINCT FROM 'string'
-                                    OR meta->'claim'->>'why' !~ '[^[:space:]]')) THEN
-        RAISE EXCEPTION 'virtual team registration is not authorized' USING ERRCODE = 'GRDEN';
-    END IF;
-    PERFORM FROM graph.circle_policy_admin a JOIN auth."user" u ON u.id = a.user_id
-    WHERE a.user_id = substr(actor, 6) AND u."emailVerified" FOR SHARE OF a, u;
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'virtual team registration is not authorized' USING ERRCODE = 'GRDEN';
-    END IF;
-    IF p_key IS NULL OR p_key !~ '^[A-Za-z0-9._:+-]{1,128}$' OR p_key IN ('.', '..')
-        OR p_name IS NULL OR octet_length(team_name) NOT BETWEEN 1 AND 512 OR p_name ~ '[[:cntrl:]]'
-        OR p_circle IS NULL OR p_circle !~ '^[a-z][a-z0-9_-]{0,62}$' THEN
-        RAISE EXCEPTION 'invalid virtual team registration' USING ERRCODE = '22023';
-    END IF;
-
-    -- Keep policy membership and the write in the same authorization window.
-    PERFORM FROM graph.circle_policy_state WHERE singleton FOR SHARE;
-    IF NOT coalesce(p_circle = ANY(graph.visible_circles()), false) OR NOT EXISTS (
-        SELECT FROM graph.node_kind k
-        WHERE (k.account, k.kind) = (instance, 'virtual_team') AND graph.visible(k.circle_labels)
-    ) THEN
-        RAISE EXCEPTION 'virtual team registration is not authorized' USING ERRCODE = 'GRDEN';
-    END IF;
-
-    request_tx := pg_current_xact_id();
-    INSERT INTO graph.virtual_team_registration VALUES (request_tx, instance, actor, p_circle, team_key);
-    INSERT INTO graph.node AS n (account, kind, key, name, circle_labels, writer_circle)
-    VALUES (instance, 'virtual_team', team_key, team_name, ARRAY[p_circle], p_circle)
-    ON CONFLICT ON CONSTRAINT node_account_kind_key_key DO NOTHING RETURNING n.id INTO team_id;
-    created := FOUND;
-    DELETE FROM graph.virtual_team_registration WHERE tx = request_tx;
-
-    IF NOT created THEN
-        SELECT n.id INTO team_id FROM graph.node n
-        WHERE (n.account, n.kind, n.key) = (instance, 'virtual_team', team_key)
-          AND n.retired_at IS NULL AND (n.circle_labels, n.writer_circle) = (ARRAY[p_circle], p_circle)
-          AND n.name = team_name AND n.properties = '{}'::jsonb;
-        IF NOT FOUND THEN
-            RAISE EXCEPTION 'virtual team key already exists with different content or scope' USING ERRCODE = 'GRCFL';
-        END IF;
-    END IF;
-
-    id := team_id::text;
-    name := team_name;
-    label := 'virtual_team';
-    properties := '{}'::jsonb;
-    RETURN NEXT;
-END
-$function$;
-
--- Object references in facts are numbers.
+-- Object references and source keys of facts are numbers.
 CREATE OR REPLACE VIEW datalog.graph_input WITH (security_invoker = true) AS
 WITH nodes AS MATERIALIZED (
-    SELECT n.id, n.account, n.kind, n.writer_circle, n.scope_id, n.id AS ref,
+    SELECT n.id, n.account, n.kind, n.writer_circle, n.id AS ref,
            graph.canonical_edge_labels(n.circle_labels || n.writer_circle) AS labels,
            coalesce(n.work_owner,c.private_owner) AS owner
     FROM graph.node n LEFT JOIN graph.meeting_capture c ON (n.account,n.id)=(c.account,c.node_id)
@@ -286,7 +188,7 @@ WITH nodes AS MATERIALIZED (
 ), captures AS MATERIALIZED (
     SELECT m.ref AS meeting,t.ref AS part,c.series,c.occurrence,c.external_id,c.source,c.segments,
            graph.canonical_edge_labels(s.labels || m.labels || t.labels) AS labels,
-           t.writer_circle,t.owner,'legacy:graph:capture:' || t.scope_id AS src
+           t.writer_circle,t.owner,'legacy:graph:capture:' || t.id AS src
     FROM graph.meeting_capture c
     JOIN graph.meeting_occurrence o USING (account,series,occurrence)
     JOIN graph.meeting_series r USING (account,series)
@@ -294,7 +196,7 @@ WITH nodes AS MATERIALIZED (
     WHERE c.account=public.instance_account()
 )
 SELECT f.name,f.args,n.labels,n.writer_circle,n.owner AS private_owner,
-       'legacy:graph:node:' || n.scope_id AS source_key
+       'legacy:graph:node:' || n.id AS source_key
 FROM nodes n CROSS JOIN LATERAL (VALUES
     ('hub_node',jsonb_build_array(n.ref)),
     ('hub_kind',jsonb_build_array(n.ref,n.kind))
@@ -302,14 +204,14 @@ FROM nodes n CROSS JOIN LATERAL (VALUES
 UNION ALL
 SELECT 'hub_edge',jsonb_build_array(e.id,a.ref,e.rel,b.ref),
        graph.canonical_edge_labels(e.circle_labels || e.writer_circle || a.labels || b.labels),
-       e.writer_circle,coalesce(a.owner,b.owner),'legacy:graph:edge:' || e.scope_id
+       e.writer_circle,coalesce(a.owner,b.owner),'legacy:graph:edge:' || e.id
 FROM graph.edge e JOIN nodes a ON a.id=e.src JOIN nodes b ON b.id=e.dst
 WHERE e.account=public.instance_account() AND e.state='confirmed' AND e.valid_to IS NULL
   AND cardinality(e.circle_labels)>0 AND e.writer_circle IS NOT NULL
   AND (a.owner IS NULL OR b.owner IS NULL OR a.owner=b.owner)
 UNION ALL
 SELECT 'hub_status',jsonb_build_array(n.ref,t.status),n.labels,n.writer_circle,n.owner,
-       'legacy:graph:ticket:' || n.scope_id
+       'legacy:graph:ticket:' || n.id
 FROM nodes n JOIN graph.ticket g ON g.node_id=n.id JOIN public.tickets t ON t.seq=g.ticket_seq
 UNION ALL
 SELECT 'hub_capture',jsonb_build_array(meeting,part,source,external_id),labels,writer_circle,owner,src
@@ -329,7 +231,7 @@ SELECT p.id AS predicate,
        jsonb_build_array(n.id,o.state,d.properties->>'source_ref',n.writer_circle) AS args,
        graph.canonical_edge_labels(n.circle_labels || d.circle_labels || e.circle_labels ||
                                    ARRAY[n.writer_circle,d.writer_circle,e.writer_circle]) AS circle_labels,
-       n.writer_circle,n.work_owner AS private_owner,'legacy:graph:dispatch:'||n.scope_id AS source_key
+       n.writer_circle,n.work_owner AS private_owner,'legacy:graph:dispatch:'||n.id AS source_key
 FROM graph.handoff_outbox o JOIN graph.node n ON n.id=o.node_id
 JOIN graph.edge e ON e.src=n.id AND e.account=n.account AND e.rel='handoff_destination'
 JOIN graph.node d ON d.id=e.dst AND d.account=n.account
@@ -351,12 +253,17 @@ WITH inputs AS MATERIALIZED (
 )
 SELECT p.id AS predicate,jsonb_build_array(n.id)||i.terms AS args,
        graph.canonical_edge_labels(n.circle_labels||n.writer_circle) AS circle_labels,
-       n.writer_circle,n.work_owner AS private_owner,'legacy:graph:plan:'||n.scope_id AS source_key
+       n.writer_circle,n.work_owner AS private_owner,'legacy:graph:plan:'||n.id AS source_key
 FROM inputs i CROSS JOIN LATERAL (SELECT * FROM graph.ticket WHERE (account,ticket_seq)=(i.account,i.ticket_seq) OFFSET 0) t
-CROSS JOIN LATERAL (SELECT * FROM graph.node WHERE (account,id)=(t.account,t.node_id) OFFSET 0) n
+CROSS JOIN LATERAL (SELECT id,account,circle_labels,writer_circle,work_owner,retired_at FROM graph.node
+                    WHERE (account,id)=(t.account,t.node_id) OFFSET 0) n
 JOIN datalog.predicate p ON p.name=i.name AND p.managed
 WHERE n.account=public.instance_account() AND n.retired_at IS NULL
     AND cardinality(n.circle_labels)>0 AND n.writer_circle IS NOT NULL;
+
+ALTER TABLE graph.node DROP COLUMN scope_id;
+ALTER TABLE graph.edge DROP COLUMN scope_id;
+DROP FUNCTION datalog.public_id(uuid), graph.circle_node_uuid(text), graph.circle_node_ref(uuid);
 
 UPDATE datalog.predicate SET places = jsonb_set(places, '{0,type}', '"number"')
 WHERE managed AND name IN ('hub_node', 'hub_edge');
@@ -402,3 +309,8 @@ FROM (SELECT c.predicate, c.position, string_agg(coalesce(r.id::text, t.part), '
       LEFT JOIN refs r ON t.part = '"' || r.ref || '"'
       GROUP BY c.predicate, c.position) n
 WHERE (n.predicate, n.position) = (c.predicate, c.position) AND n.text <> c.text;
+
+UPDATE datalog.fact f SET source_key = left(f.source_key, -36) || r.id
+FROM refs r WHERE starts_with(f.source_key, 'legacy:') AND right(f.source_key, 36) = r.scope_id;
+UPDATE datalog.event e SET source_key = left(e.source_key, -36) || r.id
+FROM refs r WHERE starts_with(e.source_key, 'legacy:') AND right(e.source_key, 36) = r.scope_id;
