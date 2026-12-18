@@ -282,13 +282,13 @@ async fn another_circle_does_not_change_the_visible_graph() {
         read(&hub, "alice", &hidden).await,
         read(&hub, "alice", missing).await
     );
-    let historical_id: i64 =
-        sqlx::query_scalar("select id from graph.node where scope_id = $1::uuid")
+    let old_id: String =
+        sqlx::query_scalar("select scope_id::text from graph.node where id = $1::bigint")
             .bind(private_id)
             .fetch_one(&owner)
             .await
             .unwrap();
-    let historical = format!("/api/property-graph?id={historical_id}");
+    let historical = format!("/api/property-graph?id={old_id}");
     assert_eq!(
         read(&hub, "bob", &historical).await,
         read(&hub, "bob", &hidden).await

@@ -14,7 +14,7 @@ function fixture(initialState = 'queued') {
   const turns = [{ id: 'target-turn', items: [] }];
   const provider = {
     read_datalog: async ({ program }) => {
-      assert.equal(program, '?- hub_dispatch("7re",State,Destination,Circle).');
+      assert.equal(program, '?- hub_dispatch(7950,State,Destination,Circle).');
       return envelope({ rows: [[state, `codex://threads/${threadId}`, 'team']], truncated: false });
     },
     write_datalog: async ({ program, sourceKey, circle, private: personal, claim }) => {
@@ -22,7 +22,7 @@ function fixture(initialState = 'queued') {
       assert.ok(personal && claim.why);
       const [, args] = /^hub_handoff_step\((.*)\)\.$/.exec(program);
       const [key, destination, transition, detail] = JSON.parse(`[${args}]`);
-      assert.equal(key, id.toLowerCase());
+      assert.equal(key, 7950);
       assert.equal(destination, `codex://threads/${threadId}`);
       const handoff = { transition, receipt: detail, evidence: [{ source_ref: detail,
         kind: transition === 'delivered' ? 'delivery' : 'acknowledgement' }] };

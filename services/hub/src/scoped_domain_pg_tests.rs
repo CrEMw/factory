@@ -113,6 +113,14 @@ async fn login(hub: &Router, user: &str, path: &str, object_id: &str) -> (Status
 }
 
 pub(crate) async fn fixture(prefix: &str) -> (PgPool, String, PgPool, PgPool, Router) {
+    fixture_at(prefix, None).await
+}
+
+/// With a version, stop at that migration and own the schema as an ordinary role, as an installation does.
+pub(crate) async fn fixture_at(
+    prefix: &str,
+    version: Option<i64>,
+) -> (PgPool, String, PgPool, PgPool, Router) {
     let _ = tracing_subscriber::fmt().with_test_writer().try_init();
     let uri = std::env::var("HUB_TEST_DB_URI").unwrap();
     let admin = PgPool::connect(&uri).await.unwrap();
@@ -123,8 +131,35 @@ pub(crate) async fn fixture(prefix: &str) -> (PgPool, String, PgPool, PgPool, Ro
         .unwrap();
     let (base, _) = uri.rsplit_once('/').unwrap();
     let scoped_uri = format!("{base}/{database}");
-    let owner = PgPool::connect(&scoped_uri).await.unwrap();
-    migrations::baseline().run(&owner).await.unwrap();
+    let mut owner = PgPool::connect(&scoped_uri).await.unwrap();
+    let mut migrator = migrations::baseline();
+    if let Some(version) = version {
+        let role = format!("{database}_owner");
+        sqlx::raw_sql(&format!(
+            "create role {role} nosuperuser createrole; grant hub, hub_web to {role} with admin option;
+             alter database {database} owner to {role}"
+        ))
+        .execute(&owner)
+        .await
+        .unwrap();
+        owner = PgPoolOptions::new()
+            .after_connect(move |conn, _| {
+                let set = format!("set role {role}");
+                Box::pin(async move {
+                    sqlx::query(&set).execute(conn).await?;
+                    Ok(())
+                })
+            })
+            .connect(&scoped_uri)
+            .await
+            .unwrap();
+        migrator.migrations = migrator
+            .iter()
+            .filter(|m| m.version <= version)
+            .cloned()
+            .collect();
+    }
+    migrator.run(&owner).await.unwrap();
     sqlx::query("select public.seed_instance('acme', 'Etc/UTC', 20, null, '{docs/superpowers}')")
         .execute(&owner)
         .await

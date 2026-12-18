@@ -6,6 +6,15 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+### Changed
+
+- Number tickets and all other graph objects from one counter. A ticket and its node now have the same number.
+  Migration 1051 moves the ticket nodes and the nodes that held a ticket number, and keeps every link, event and right.
+  Saved decimal or short IDs of moved nodes can now name another object. New ticket numbers have gaps.
+- Publish the number as the public ID of nodes and edges, with and without circles. Older UUID IDs still work as input.
+- Identify graph objects in Datalog by number, as in `hub_status(152,S)`. The migration rewrites existing facts and
+  rules, and stops if a text place mixes object references with other text.
+
 ## [0.23.1] - 2026-12-17
 
 ### Fixed

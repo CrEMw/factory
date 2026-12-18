@@ -54,8 +54,9 @@ Use an explicit circle, stable source key and write claim for private or managed
 `mutate` are unavailable regardless of environment settings. The historical examples
 below that use the old graph API apply only to earlier releases.
 
-Datalog graph predicates expose stable scope UUIDs in Crockford Base32. Local assertions
-can use business keys as literal strings. They do not resolve legacy IDs automatically.
+Datalog graph predicates identify nodes and edges by number, as in `hub_status(152,S)`. GraphQL shows
+the same number in short Base32. Local assertions can use business keys as literal strings. Datalog
+does not resolve the Base32 or UUID spellings.
 
 ### Legacy graph references
 
@@ -65,6 +66,7 @@ node IDs in mutation results and `GraphChange.nodeId`. Edge IDs use uppercase Cr
 Treat these IDs as opaque strings. Reuse them in `node`, `edges`, `updateNode`, `connectNodes` and
 `disconnectEdge`. Resolve an established graph reference with `nodeByReference(label:, code:)`.
 
+Tickets and all other nodes share one counter, so a ticket and its node have the same number and no other node has it.
 Previously issued uppercase Crockford IDs, RFC 4648 IDs, decimal integer keys and raw UUIDs still work as inputs. An all-digit Crockford
 integer with two or more digits has a leading `0`, so `010` identifies decimal 32 and `10` still identifies
 decimal 10. A scoped ID whose Crockford spelling would also be a valid old UUID encoding has the same leading
@@ -72,8 +74,9 @@ decimal 10. A scoped ID whose Crockford spelling would also be a valid old UUID 
 `O` for `0` and `I` or `L` for `1` when the spelling is unambiguous. Derived read-only edges have stable IDs
 that start with `0` and contain 21 characters.
 
-After circle provisioning, `node(id:)` and `edges(node:)` accept historical integer IDs for visible records.
-Read results return their current IDs. Use those IDs for scoped writes.
+Installations with circles used to publish a UUID for each record. Reads and writes still accept that UUID in
+every spelling, under the same access checks, and results return the number. Migration 1051 renumbered ticket nodes
+and any node whose number belonged to a ticket. A decimal or short ID saved before it can now name another object.
 
 #### Extending the ontology
 
@@ -243,11 +246,11 @@ circle-aware native planning before these project declarations can be enabled th
 #### Cross-session handoffs
 
 For an existing queued handoff, the initiating user can read
-`?- hub_dispatch("7re",State,Destination,Circle).` through `read_datalog`. The
-projection checks the ticket, both endpoints and the destination edge. Require
-exactly one result. Keep the original destination and circle for each transition.
+`?- hub_dispatch(7950,State,Destination,Circle).` through `read_datalog`. The
+projection checks the ticket, both endpoints and the destination edge. The number 7950 is
+`7re` in GraphQL. Require exactly one result. Keep the original destination and circle for each transition.
 
-Send `hub_handoff_step("7re","<destination>","claim","").` with `write_datalog`,
+Send `hub_handoff_step(7950,"<destination>","claim","").` with `write_datalog`,
 the returned circle, `private: true`, a claim reason and a unique source key.
 A successful claim authorizes one send. A repeated or competing claim conflicts.
 The fourth argument is the provider receipt for `accepted`, then the distinct
@@ -305,7 +308,7 @@ circle, as the human does. It requires `canWrite: true` in the same entry. Witho
 requests stay equal to their retries.
 
 A personal scope is anchored to the existing `person` node. A team scope is anchored to a `virtual_team` node.
-Use `node-` followed by the canonical scoped Crockford ID of that node in the existing circle `id` and scope
+Use `node-` followed by the GraphQL ID of that node, or by its older UUID spelling, in the existing circle `id` and scope
 references. The policy validates the anchor against the active graph node in the current installation. The personal
 scope is available to the verified login bound to its person. MCP also requires an explicit `agentRead` grant for
 that login. Personal scopes are leaves. Team access uses explicit memberships, with no automatic grant on account
@@ -314,7 +317,7 @@ creation. Original source and ownership checks still apply to every protected fa
 The circle policy operator can register a `virtual_team` node with `createNode`. Supply a stable `key`, a `name`,
 and the same existing circle for its sole `circleLabels` entry and its `writerCircle`. Use the returned node ID for
 the node-anchored team scope. A read-only team roster can reference an existing `person` node by supplying `person-`
-followed by its canonical scoped ID in the existing membership `userId` field. The Person must already exist, and
+followed by its GraphQL ID in the existing membership `userId` field. The Person must already exist, and
 the grant becomes usable through that Person's active verified login. Use the same identifier to revoke the grant.
 
 #### Declaring the circle policy in the seed

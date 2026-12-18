@@ -26,6 +26,8 @@ mod meeting_grants;
 mod meeting_knowledge;
 mod meetings;
 mod migrations;
+#[cfg(test)]
+mod object_numbers_pg_tests;
 mod ontology;
 #[cfg(test)]
 mod ontology_edits_pg_tests;

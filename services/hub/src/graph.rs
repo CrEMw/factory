@@ -115,8 +115,8 @@ pub(crate) struct NewEdgeById {
 
 #[derive(sqlx::FromRow)]
 struct LinkEndpoint {
-    public_id: String,
     id: i64,
+    alias: String,
     kind: String,
     key: String,
     meeting_parent: Option<i64>,
@@ -536,12 +536,11 @@ pub(crate) async fn write_edge_by_id(
         "null::bigint"
     };
     let nodes: Vec<LinkEndpoint> = sqlx::query_as(&format!(
-        "select case when graph.scoped() then n.scope_id::text else n.id::text end as public_id, \
-            n.id,n.kind,graph.node_label(n.id) as key,{meeting_parent} as meeting_parent \
+        "select n.id,n.scope_id::text as alias,n.kind,graph.node_label(n.id) as key,{meeting_parent} as meeting_parent \
          from graph.node n join graph.node_kind k using (account,kind) \
          left join graph.meeting_occurrence o on (o.account,o.node_id) = (n.account,n.id) \
          where n.account = public.instance_account() and n.retired_at is null \
-         and (case when graph.scoped() then n.scope_id::text else n.id::text end) in ($1,$2) \
+         and (n.id::text in ($1,$2) or n.scope_id::text in ($1,$2)) \
          and graph.visible(n.circle_labels) and graph.visible(k.circle_labels) \
          and n.kind not in ('meeting_series','transcript') \
          and ($3 or o.node_id is null)",
@@ -555,7 +554,7 @@ pub(crate) async fn write_edge_by_id(
     let endpoint = |id: &str| {
         nodes
             .iter()
-            .find(|node| node.public_id == id)
+            .find(|node| node.id.to_string() == id || node.alias == id)
             .ok_or(AppError::Client(StatusCode::NOT_FOUND, "no such node"))
     };
     let src = endpoint(&new.from)?;
@@ -644,7 +643,7 @@ pub(crate) async fn write_edge_by_id(
     check_edge_shape(tx, &link, support).await?;
     let (edge_id, created) = insert_edge(tx, src.id, dst.id, &link, replay).await?;
     let (id, properties): (String, Value) = sqlx::query_as(&format!(
-        "select case when graph.scoped() then e.scope_id::text else e.id::text end, \
+        "select e.id::text, \
             case when $2 then {EDGE_PROPERTIES} \
                 else graph.project_properties(e.rel, e.src_kind, e.dst_kind, e.circle_labels, e.properties) end \
          from graph.edge e where e.account = public.instance_account() and e.id = $1",
@@ -656,7 +655,7 @@ pub(crate) async fn write_edge_by_id(
     .context("project graph link")?;
     let mut result = json!({
         "id": id, "label": link.rel, "name": link.name.as_deref().unwrap_or(&link.rel),
-        "from": new.from, "to": new.to, "properties": properties
+        "from": src.id.to_string(), "to": dst.id.to_string(), "properties": properties
     });
     if graph_representation {
         result["from_label"] = json!(src.kind);
@@ -770,7 +769,7 @@ pub(crate) async fn close_edge_by_id(
         "select e.id, graph.writable(e.circle_labels,e.writer_circle) and ({linkable}) and ({occurrence_policy})
          from graph.edge e join graph.rel_shape r using(account,rel,src_kind,dst_kind)
          where e.account=public.instance_account()
-           and (case when graph.scoped() then e.scope_id::text else e.id::text end)=$1"
+           and $1 in (e.id::text,e.scope_id::text)"
     ))
     .bind(&id)
     .fetch_optional(&mut *tx)
@@ -793,7 +792,7 @@ pub(crate) async fn close_edge_by_id(
         return Err(err(StatusCode::CONFLICT, json!({"error":"closed"})));
     }
     tx.commit().await.context("commit graph edge closure")?;
-    Ok(Json(json!({"id":id,"changed":changed})))
+    Ok(Json(json!({"id":internal.to_string(),"changed":changed})))
 }
 
 pub async fn ticket_links(

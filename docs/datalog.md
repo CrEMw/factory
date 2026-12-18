@@ -143,8 +143,7 @@ up to 20 seconds for one event.
   source and audience. Conflicting visible values from different sources fail a single-value
   read instead of silently picking a winner.
 - Hub limits writes to 256 KiB, reads to 32,000 UTF-8 bytes and programs to 4096 statements.
-  Recursive steps cannot concatenate strings. Keep opaque IDs as strings. Scope UUIDs use the existing
-  lowercase Crockford codec.
+  Recursive steps cannot concatenate strings. Graph objects are numbers. Keep other opaque IDs as strings.
 
 ## Existing installations
 
@@ -158,8 +157,8 @@ on each `hub migrate`. Leave the file out to skip this step.
 
 The owner imports one repeatable snapshot after the domain seeds. The
 [declarations and rules](../services/hub/src/datalog/graph.dl) use the regular compiler.
-The [source mapping](../services/hub/baseline/1042_graph_facts.sql) preserves scoped Crockford
-IDs and source keys. It reads active nodes, confirmed open edges with both endpoints,
+The [source mapping](../services/hub/baseline/1051_shared_object_numbers.sql) publishes object
+numbers and preserves source keys. It reads active nodes, confirmed open edges with both endpoints,
 ticket status, captures, timed segments and ticket evidence. Records without labels or writer
 circles stay in the original store, invisible until explicitly classified. Neither membership
 nor classification is granted by the import.

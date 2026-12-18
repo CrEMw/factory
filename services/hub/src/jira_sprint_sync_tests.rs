@@ -345,7 +345,7 @@ async fn jira_sprint_sync_worker_reconciles_source_and_revokes_reader_independen
             .await
             .unwrap();
         sqlx::query_scalar(
-            "select scope_id::text from graph.edge where rel='in_sprint' and valid_to is null",
+            "select id::text from graph.edge where rel='in_sprint' and valid_to is null",
         )
         .fetch_optional(&mut *reader)
         .await

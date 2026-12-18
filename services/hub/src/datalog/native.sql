@@ -242,7 +242,7 @@ visible_ticket AS MATERIALIZED (TABLE graph.ticket),
 visible_tickets AS MATERIALIZED (TABLE public.tickets),
 visible_edge AS MATERIALIZED (TABLE graph.edge),
 nodes AS MATERIALIZED (
-    SELECT n.id, n.account, n.kind, n.writer_circle, n.scope_id, datalog.public_id(n.scope_id) AS ref,
+    SELECT n.id, n.account, n.kind, n.writer_circle, n.scope_id, n.id AS ref,
            graph.canonical_edge_labels(n.circle_labels || n.writer_circle) AS labels,
            coalesce(n.work_owner,c.private_owner) AS owner
     FROM graph.node n LEFT JOIN visible_meeting_capture c ON (n.account,n.id)=(c.account,c.node_id)
@@ -266,7 +266,7 @@ FROM nodes n CROSS JOIN LATERAL (VALUES
     ('hub_kind',jsonb_build_array(n.ref,n.kind))
 ) f(name,args)
 UNION ALL
-SELECT 'hub_edge',jsonb_build_array(datalog.public_id(e.scope_id),a.ref,e.rel,b.ref),
+SELECT 'hub_edge',jsonb_build_array(e.id,a.ref,e.rel,b.ref),
        graph.canonical_edge_labels(e.circle_labels || e.writer_circle || a.labels || b.labels),
        e.writer_circle,coalesce(a.owner,b.owner),'legacy:graph:edge:' || e.scope_id
 FROM visible_edge e JOIN nodes a ON a.id=e.src JOIN nodes b ON b.id=e.dst

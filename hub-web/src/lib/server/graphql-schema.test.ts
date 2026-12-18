@@ -246,16 +246,16 @@ test('lowercase node IDs keep uppercase, decimal and fixed-width Base32 aliases 
     ['9223372036854775807', '7zzzzzzzzzzzz', 'P777777777776']
   ]) {
     assert.equal(encodeNodeId(decimal), compact);
-    for (const id of [decimal, compact, compact.toUpperCase(), fixed]) assert.equal(decodeNodeId(id, false), decimal);
+    for (const id of [decimal, compact, compact.toUpperCase(), fixed]) assert.equal(decodeNodeId(id), decimal);
   }
   for (const id of ['0', '01', '0010', '05VE', '5VE=', '8AAAAAAAAAAAA', 'P777777777777']) {
-    assert.throws(() => decodeNodeId(id, false), /Invalid node ID/);
+    assert.throws(() => decodeNodeId(id), /Invalid node ID/);
   }
-  assert.equal(decodeNodeId('5-ve', false), '5998');
-  assert.equal(decodeNodeId('o-lO', false), '32');
-  assert.equal(decodeNodeId('I', false), '1');
+  assert.equal(decodeNodeId('5-ve'), '5998');
+  assert.equal(decodeNodeId('o-lO'), '32');
+  assert.equal(decodeNodeId('I'), '1');
   for (const id of ['i-o', '1-0', `i-${'a'.repeat(12)}`]) {
-    assert.throws(() => decodeNodeId(id, false), /Invalid node ID/);
+    assert.throws(() => decodeNodeId(id), /Invalid node ID/);
   }
 });
 
@@ -264,25 +264,22 @@ test('a UUID with an old RFC spelling gets a distinct canonical Crockford ID', (
   const crockfordUuid = '4a5294a5-294a-5294-a529-4a5294a5294a';
   const oldUuid = 'd0000000-0000-0000-0000-000000000000';
   assert.equal(encodeNodeId(crockfordUuid), `0${ambiguous.toLowerCase()}`);
-  assert.equal(decodeNodeId(`0${ambiguous}`, true), crockfordUuid);
-  assert.equal(decodeNodeId(`0${ambiguous.toLowerCase()}`, true), crockfordUuid);
-  assert.equal(decodeNodeId(`o-${ambiguous.toLowerCase()}`, true), crockfordUuid);
-  assert.equal(decodeNodeId(ambiguous, true), oldUuid);
+  assert.equal(decodeNodeId(`0${ambiguous}`), crockfordUuid);
+  assert.equal(decodeNodeId(`0${ambiguous.toLowerCase()}`), crockfordUuid);
+  assert.equal(decodeNodeId(`o-${ambiguous.toLowerCase()}`), crockfordUuid);
+  assert.equal(decodeNodeId(ambiguous), oldUuid);
   for (const id of [ambiguous.toLowerCase(), `l-${'a'.repeat(25)}`]) {
-    assert.throws(() => decodeNodeId(id, true), /Invalid node ID/);
+    assert.throws(() => decodeNodeId(id), /Invalid node ID/);
   }
-  assert.equal(decodeNodeId(oldUuid.toUpperCase(), true), oldUuid);
-  assert.equal(encodeNodeId('00000000-0000-0000-0000-000000000000'), '0');
-  assert.equal(decodeNodeId('0', true), '00000000-0000-0000-0000-000000000000');
+  assert.equal(decodeNodeId(oldUuid.toUpperCase()), oldUuid);
   const maxUuid = 'ffffffff-ffff-ffff-ffff-ffffffffffff';
   const maxEncoded = `7${'z'.repeat(25)}`;
   assert.equal(encodeNodeId(maxUuid), maxEncoded);
-  assert.equal(decodeNodeId(maxEncoded, true), maxUuid);
-  assert.throws(() => decodeNodeId(`8${'Z'.repeat(25)}`, true), /Invalid node ID/);
+  assert.equal(decodeNodeId(maxEncoded), maxUuid);
+  assert.throws(() => decodeNodeId(`8${'Z'.repeat(25)}`), /Invalid node ID/);
 });
 
-test('scoped GraphQL reads accept historical integer IDs as aliases', async () => {
-  const scopedId = '11223344-5566-4777-8888-001122334455';
+test('scoped GraphQL reads accept every spelling of a number', async () => {
   const paths: string[] = [];
   const contextValue: GraphqlContext = {
     ...fixture(),
@@ -290,7 +287,7 @@ test('scoped GraphQL reads accept historical integer IDs as aliases', async () =
       paths.push(path);
       const { searchParams } = new URL(path, 'https://example.com');
       return searchParams.get('id') === '5998'
-        ? { items: [{ id: scopedId, name: 'Meeting', label: 'meeting', properties: {} }], total: 1 }
+        ? { items: [{ id: '5998', name: 'Meeting', label: 'meeting', properties: {} }], total: 1 }
         : { items: [], total: 0 };
     }
   };
@@ -298,7 +295,7 @@ test('scoped GraphQL reads accept historical integer IDs as aliases', async () =
     source: '{ node(id: "5ve") { id } edges(node: "AAAAAAAAAALW4") { total } }' });
   assert.equal(result.errors, undefined);
   assert.deepEqual(JSON.parse(JSON.stringify(result.data)), {
-    node: { id: encodeNodeId(scopedId) }, edges: { total: 0 }
+    node: { id: '5ve' }, edges: { total: 0 }
   });
   assert.ok(paths.some((path) => path.includes('id=5998')));
   assert.ok(paths.some((path) => path.includes('node=5998')));
@@ -784,17 +781,18 @@ test('a scoped writer disconnects an edge by its scoped ID', async () => {
   assert.deepEqual(requests, [['PATCH', `/api/property-graph/edges/${edgeId}`, { reason: 'removed' }]]);
 });
 
-test('scoped queries, mutations and subscriptions publish lowercase node IDs and accept old inputs', async () => {
+test('scoped queries, mutations and subscriptions publish numbers and accept old UUID inputs', async () => {
   const schema = createGraphqlSchema({ ...ontology, scoped: true,
     edge_types: ontology.edge_types.map(e => ({ ...e, linkable: true })) });
   const id = 'a4d1681d-047a-4f66-87ea-fe69d44db652';
-  const publicId = '54t5m1t13t9xk8ftqyd7a4vdjj';
-  const edgeId = publicId.toUpperCase();
+  const oldPublicId = '54t5m1t13t9xk8ftqyd7a4vdjj';
+  const publicId = '5ve';
+  const edgeId = '5VE';
   const oldId = 'UTIWQHIEPJHWNB7K7ZU5ITNWKI';
-  const target = '00000000-0000-0000-0000-000000000001';
-  const edge = { id, from: id, to: target, label: 'discussed_in', name: 'Discussed in', properties: {} };
+  const target = '1';
+  const edge = { id: '5998', from: '5998', to: target, label: 'discussed_in', name: 'Discussed in', properties: {} };
   const context: GraphqlContext = { userId: 'alice', async request(method, path, body) {
-    const item = { id, label: 'ticket', name: 'Updated ticket', properties: {} };
+    const item = { id: '5998', label: 'ticket', name: 'Updated ticket', properties: {} };
     if (method === 'GET') {
       if (path === `/api/property-graph?kind=node&id=${id}`) return { items: [item], total: 1 };
       assert.equal(path, `/api/property-graph?kind=edge&node=${id}`);
@@ -807,10 +805,10 @@ test('scoped queries, mutations and subscriptions publish lowercase node IDs and
     }
     assert.deepEqual([method, path, body], ['PATCH', `/api/property-graph/nodes/${id}`, { name: 'Updated ticket' }]);
     return item;
-  }, async *changes() { yield { nodeId: id, cursor: '11', kind: 'updated' }; } };
+  }, async *changes() { yield { nodeId: '5998', cursor: '11', kind: 'updated' }; } };
   const result = await graphql({ schema, contextValue: context,
     source: 'mutation Update($id: ID!) { updateNode(id: $id, input: { name: "Updated ticket" }) { id } }',
-    variableValues: { id: publicId.toUpperCase() }
+    variableValues: { id: oldPublicId.toUpperCase() }
   });
   assert.equal(result.errors, undefined);
   assert.deepEqual(JSON.parse(JSON.stringify(result.data)), { updateNode: { id: publicId } });
@@ -820,11 +818,11 @@ test('scoped queries, mutations and subscriptions publish lowercase node IDs and
   assert.deepEqual(JSON.parse(JSON.stringify(node.data)), { node: { id: publicId } });
   const links = await graphql({ schema, contextValue: context,
     source: 'query Edges($id: ID!) { edges(node: $id) { items { id from to } } }',
-    variableValues: { id: publicId } });
+    variableValues: { id: oldPublicId } });
   assert.equal(links.errors, undefined);
   assert.deepEqual(JSON.parse(JSON.stringify(links.data)), { edges: { items: [{ id: edgeId, from: publicId, to: '1' }] } });
   const joined = await graphql({ schema, contextValue: context, source: `mutation {
-    connectNodes(input: { from: "${publicId}", to: "1", label: "discussed_in" }) { id from to label name properties }
+    connectNodes(input: { from: "${oldPublicId}", to: "1", label: "discussed_in" }) { id from to label name properties }
   }` });
   assert.equal(joined.errors, undefined);
   assert.deepEqual(JSON.parse(JSON.stringify(joined.data?.connectNodes)), { ...edge, id: edgeId, from: publicId, to: '1' });

@@ -61,7 +61,7 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
            set local hub.actor_kind='human';
            set constraints all immediate;
            insert into predicate(name,places,one,inverse,circle_labels,writer_circle) values
-              ('factory_ticket','[{"name":"id","type":"string"}]',false,null,array['home'],'home'),
+              ('factory_ticket','[{"name":"id","type":"number"}]',false,null,array['home'],'home'),
               ('factory_status','[{"name":"ticket","type":"factory_ticket"},{"name":"status","type":"string"}]',
                true,null,array['home'],'home'),
               ('factory_blocks','[{"name":"before","type":"factory_ticket"},{"name":"after","type":"factory_ticket"}]',
@@ -95,7 +95,7 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
         };
         let (_, actual) = evaluate(&mut tx, &vocab, body, 10).await.unwrap();
         let expected: Vec<Value> = sqlx::query_scalar(
-            "select jsonb_build_array(datalog.public_id(a.scope_id),datalog.public_id(b.scope_id),ta.status,tb.status)
+            "select jsonb_build_array(a.id,b.id,ta.status,tb.status)
              from graph.edge e join graph.node a on a.id=e.src join graph.node b on b.id=e.dst
              join graph.ticket ga on ga.node_id=a.id join public.tickets ta on ta.seq=ga.ticket_seq
              join graph.ticket gb on gb.node_id=b.id join public.tickets tb on tb.seq=gb.ticket_seq
@@ -501,7 +501,7 @@ async fn owner_dispatch_survives_conversion() -> anyhow::Result<()> {
     let (status, result) = read("alice").await;
     assert_eq!(status, 200, "{result}");
     assert_eq!(result["rows"][0][1], "queued", "{result}");
-    let id = result["rows"][0][0].as_str().unwrap();
+    let id = result["rows"][0][0].as_i64().unwrap();
     let write = |who, step: &str, key: &str, dest: &str, proof: &str| {
         call(
             &hub,
@@ -510,7 +510,7 @@ async fn owner_dispatch_survives_conversion() -> anyhow::Result<()> {
             "POST",
             super::WRITE_PATH,
             json!({
-        "program":format!(r#"hub_handoff_step("{id}","{dest}","{step}","{proof}")."#),
+        "program":format!(r#"hub_handoff_step({id},"{dest}","{step}","{proof}")."#),
         "circle":"home","private":true,"sourceKey":key}),
         )
     };

@@ -93,21 +93,11 @@ function decodeBigint(id: string): bigint | undefined {
   }
 }
 
-export function decodeNodeLookupId(id: unknown, scoped: boolean): string {
-  if (scoped && typeof id === 'string') {
-    const historical = decodeBigint(id);
-    if (historical !== undefined) return historical.toString();
-  }
-  return decodeNodeId(id, scoped);
-}
-
-export function decodeNodeId(id: unknown, scoped: boolean): string {
+// Returns the number, or the UUID an older release published for the same object.
+export function decodeNodeId(id: unknown): string {
   if (typeof id !== 'string') throw new GraphQLError('Invalid node ID');
-  if (!scoped) {
-    const number = decodeBigint(id);
-    if (number === undefined) throw new GraphQLError('Invalid node ID');
-    return number.toString();
-  }
+  const key = decodeBigint(id);
+  if (key !== undefined) return key.toString();
   if (uuid.test(id)) return id.toLowerCase();
 
   let number: bigint;
@@ -115,7 +105,8 @@ export function decodeNodeId(id: unknown, scoped: boolean): string {
     number = readBase32(id, rfc4648) >> 2n;
   } else {
     const normalized = normalizeCrockford(id, true);
-    if (!normalized || normalized.length > 27) throw new GraphQLError('Invalid node ID');
+    // No number is longer than 14 characters, so the two spellings never overlap.
+    if (!normalized || normalized.length < 15 || normalized.length > 27) throw new GraphQLError('Invalid node ID');
     number = readBase32(normalized, crockford);
     if (number > maxUuidId || encodeUuid(number) !== normalized) throw new GraphQLError('Invalid node ID');
   }
@@ -135,10 +126,7 @@ export function parseEdgeId(id: unknown): string | undefined {
   if (typeof id === 'string') return decodeBigint(id)?.toString();
 }
 
-export function decodeEdgeId(id: unknown, scoped = false): string {
+export function decodeEdgeId(id: unknown): string {
   if (typeof id === 'string' && readOnlyEdgeId.test(id.toUpperCase())) throw new GraphQLError('Read-only edge IDs cannot be unlinked');
-  if (scoped) return decodeNodeId(id, true);
-  const key = parseEdgeId(id);
-  if (key === undefined) throw new GraphQLError('Invalid edge ID');
-  return key;
+  return decodeNodeId(id);
 }

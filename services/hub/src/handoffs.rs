@@ -167,7 +167,7 @@ async fn link(tx: &mut Tx<'_>, src: i64, dst: i64, rel: &str) -> Result<(), AppE
 }
 
 async fn read(tx: &mut Tx<'_>, id: i64) -> Result<NodeRecord, AppError> {
-    sqlx::query_as("select case when graph.scoped() then scope_id::text else id::text end as id, \
+    sqlx::query_as("select id::text as id, \
         name, kind as label, graph.project_properties(kind,null,null,circle_labels,properties) as properties \
         from graph.node where id=$1")
         .bind(id).fetch_one(&mut **tx).await.map_err(db_error)
@@ -350,7 +350,7 @@ pub(crate) async fn dispatch(
     args: &[Value],
 ) -> Result<(), AppError> {
     let [
-        Value::String(id),
+        Value::Number(id),
         Value::String(destination),
         Value::String(action),
         Value::String(detail),
@@ -371,27 +371,27 @@ pub(crate) async fn dispatch(
         .execute(&mut **tx)
         .await?;
     let ids: Vec<String> = sqlx::query_scalar(
-        "select n.scope_id::text from datalog.dispatch_rows r join graph.node n
+        "select n.id::text from datalog.dispatch_rows r join graph.node n
          on r.source_key='legacy:graph:dispatch:'||n.scope_id
          where r.args->>0=$1 and r.private_owner=$2 and r.writer_circle=$3
            and r.args->>2=$4 and graph.writable(n.circle_labels,n.writer_circle)
            and graph.fact_visible(r.circle_labels)
            and (select count(*) from datalog.dispatch_rows x where x.source_key=r.source_key)=1",
     )
-    .bind(id)
+    .bind(id.to_string())
     .bind(&actor.id)
     .bind(circle)
     .bind(destination)
     .fetch_all(&mut **tx)
     .await?;
-    let [uuid] = ids.as_slice() else {
+    let [id] = ids.as_slice() else {
         return Err(conflict("handoff destination unavailable"));
     };
     let native:bool=sqlx::query_scalar("select to_regprocedure('datalog.advance_dispatch(bigint,text,text,text,jsonb)') is not null").fetch_one(&mut **tx).await?;
     advance_in(
         tx,
         actor,
-        uuid,
+        id,
         input,
         native.then_some((destination, circle)),
     )
@@ -453,7 +453,7 @@ async fn advance_in(
     let (h, work_ticket, labels, writer, current): (i64,i64,Option<Vec<String>>,Option<String>,String) = sqlx::query_as(&format!(
         "select n.id,n.work_ticket,n.circle_labels,n.writer_circle,o.state from graph.node n join graph.handoff_outbox o on o.node_id=n.id \
          where n.account=public.instance_account() and n.work_owner=$1 and n.retired_at is null \
-           and (case when graph.scoped() then n.scope_id::text else n.id::text end)=$2 \
+           and $2 in (n.id::text,n.scope_id::text) \
            and graph.writable(n.circle_labels,n.writer_circle) {}",if native.is_none() {"for update of o"} else {""}))
         .bind(&actor.id).bind(id).fetch_optional(&mut **tx).await.map_err(db_error)?
         .ok_or(AppError::Client(StatusCode::NOT_FOUND, "writable handoff not found"))?;

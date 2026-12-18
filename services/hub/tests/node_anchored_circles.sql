@@ -19,8 +19,12 @@ INSERT INTO graph.node (scope_id, kind, key) VALUES
     ('a5533300-0000-4000-8000-000000000003', 'anchor_fixture', 'first'),
     ('a5544400-0000-4000-8000-000000000004', 'anchor_fixture', 'second'),
     ('a5555500-0000-4000-8000-000000000005', 'person', 'roster-person');
+-- Numbers 7950 and 7951 read 7re and 7rf in GraphQL.
+INSERT INTO graph.node (id, scope_id, kind, key) VALUES
+    (7950, 'a5566600-0000-4000-8000-000000000006', 'virtual_team', 'numbered-team'),
+    (7951, 'a5577700-0000-4000-8000-000000000007', 'person', 'numbered-person');
 INSERT INTO graph.person (node_id, handle, name)
-    SELECT id, key, key FROM graph.node WHERE kind = 'person' AND key IN ('owner', 'roster-person');
+    SELECT id, key, key FROM graph.node WHERE kind = 'person' AND key IN ('owner', 'roster-person', 'numbered-person');
 INSERT INTO graph.person_directory_identity (handle, tenant_id, object_id, registered_by, registered_kind)
     VALUES ('owner', '9d3e2cad-1d3e-4e31-b1ae-4a2398814fd0', 'b5fb85da-bcad-4c5c-bef6-98dc86998764', 'fixture', 'human'),
            ('roster-person', '9d3e2cad-1d3e-4e31-b1ae-4a2398814fd0', 'de16b78c-3beb-4262-90e0-1ae183dad125', 'fixture', 'human');
@@ -155,7 +159,25 @@ DO $$ BEGIN
         IS DISTINCT FROM '{"revision":3}'::jsonb THEN
         RAISE EXCEPTION 'roster revocation failed';
     END IF;
+    IF graph.apply_circle_policy(3, 'anchor-fixture-numbers', '{
+        "circles":[{"id":"node-7re","home":false}],"parents":[{"child":"node-7re","parent":"home"}],
+        "memberships":[{"circle":"node-7re","userId":"person-7rf","canWrite":false,"agentRead":true,
+            "canSchema":false,"isOwner":false}]}') IS DISTINCT FROM '{"revision":4}'::jsonb THEN
+        RAISE EXCEPTION 'a node number did not anchor a circle';
+    END IF;
 END $$;
+RESET ROLE;
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT FROM graph.circle_node_anchor WHERE (circle, node_id) = ('node-7re', 7950))
+        OR NOT EXISTS (SELECT FROM graph.circle_member WHERE circle = 'node-7re'
+            AND principal = 'person:' || datalog.public_id('a5577700-0000-4000-8000-000000000007'))
+        OR graph.circle_node_id('node-' || datalog.public_id('a5566600-0000-4000-8000-000000000006')) <> 7950
+        OR num_nonnulls(graph.circle_node_id('node-7950'), graph.circle_node_id('node-07re'),
+            graph.circle_node_id('node-7rg')) <> 0 THEN
+        RAISE EXCEPTION 'a node number and its UUID spelling do not name the same node';
+    END IF;
+END $$;
+SET LOCAL ROLE hub;
 SELECT set_config('hub.actor', 'user:anchor-roster-login', true);
 DO $$ BEGIN
     IF cardinality(graph.visible_circles()) <> 0 THEN

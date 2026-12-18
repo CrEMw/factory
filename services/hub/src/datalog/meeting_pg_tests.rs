@@ -54,10 +54,10 @@ async fn scoped_capture_backfill_rehearsal() -> anyhow::Result<()> {
            set local hub.actor_kind='human';
            set constraints all immediate;
            insert into predicate(name,places,circle_labels,writer_circle) values
-             ('factory_capture','[{"name":"meeting","type":"string"},{"name":"series","type":"string"},
-                {"name":"occurrence","type":"string"},{"name":"part","type":"string"},
+             ('factory_capture','[{"name":"meeting","type":"number"},{"name":"series","type":"string"},
+                {"name":"occurrence","type":"string"},{"name":"part","type":"number"},
                 {"name":"external_id","type":"string"},{"name":"source","type":"string"}]',array['home'],'home'),
-             ('factory_segment','[{"name":"part","type":"string"},{"name":"idx","type":"number"},
+             ('factory_segment','[{"name":"part","type":"number"},{"name":"idx","type":"number"},
                 {"name":"start_ms","type":"number"},{"name":"end_ms","type":"number"}]',array['home'],'home');"#,
     )
     .execute(&mut *tx)
@@ -91,8 +91,8 @@ async fn scoped_capture_backfill_rehearsal() -> anyhow::Result<()> {
         };
         let (_, actual) = evaluate(&mut tx, &vocab, body, 300).await.unwrap();
         let expected: Vec<Value> = sqlx::query_scalar(
-            "select jsonb_build_array(datalog.public_id(m.scope_id),c.series,c.occurrence,
-                       datalog.public_id(t.scope_id),c.external_id,c.source,i,i*1000,i*1000+700)
+            "select jsonb_build_array(m.id,c.series,c.occurrence,
+                       t.id,c.external_id,c.source,i,i*1000,i*1000+700)
              from graph.meeting_capture c join graph.meeting_occurrence o using(account,series,occurrence)
              join graph.node m on m.id=o.node_id join graph.node t on t.id=c.node_id
              cross join lateral generate_series(0,jsonb_array_length(c.segments)-1) i order by 1",

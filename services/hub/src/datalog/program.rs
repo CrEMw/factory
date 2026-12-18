@@ -132,7 +132,7 @@ pub(super) async fn catalog(tx: &mut Tx) -> anyhow::Result<Vocab> {
                 false,null,false,true,array['hub_belongs(U,C) :- hub_member(U,C).',
                     'hub_belongs(U,P) :- hub_belongs(U,C), hub_parent(C,P).']
          union all
-         select -5-row_number() over(order by k.kind), k.kind, '[{"name":"id","type":"string"}]'::jsonb,
+         select -5-row_number() over(order by k.kind), k.kind, '[{"name":"id","type":"number"}]'::jsonb,
                 false,null,false,true,array[format('%s(X) :- hub_kind(X,%s).',k.kind,to_json(k.kind))]
          from graph.node_kind k
          where k.account=public.instance_account() and graph.visible(k.circle_labels)

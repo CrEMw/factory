@@ -301,6 +301,7 @@ services/hub/baseline/1046_live_facts.sql
 services/hub/baseline/1047_dispatch.sql
 services/hub/baseline/1048_plan_facts.sql
 services/hub/baseline/1049_circle_facts.sql
+services/hub/baseline/1051_shared_object_numbers.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/examples/transcripts.dl
@@ -365,6 +366,7 @@ services/hub/src/meeting_knowledge/pg_tests.rs
 services/hub/src/meetings.rs
 services/hub/src/meetings/graph.rs
 services/hub/src/migrations.rs
+services/hub/src/object_numbers_pg_tests.rs
 services/hub/src/ontology.rs
 services/hub/src/ontology_edits_pg_tests.rs
 services/hub/src/people.rs

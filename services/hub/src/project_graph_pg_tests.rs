@@ -170,13 +170,12 @@ async fn projects_and_repository_membership_are_graph_writes() {
     let project_id = created["id"].as_str().unwrap().to_owned();
     let replay = request(&hub, "alice", "POST", NODES, widgets.clone()).await;
     assert_eq!(replay, (StatusCode::OK, created.clone()));
-    let key: String = sqlx::query_scalar(
-        "select key from graph.node where kind = 'project' and scope_id::text = $1",
-    )
-    .bind(&project_id)
-    .fetch_one(&owner)
-    .await
-    .unwrap();
+    let key: String =
+        sqlx::query_scalar("select key from graph.node where kind = 'project' and id::text = $1")
+            .bind(&project_id)
+            .fetch_one(&owner)
+            .await
+            .unwrap();
     assert_eq!(
         key, "widgets",
         "tickets and plans refer to the project slug"
@@ -276,7 +275,7 @@ async fn projects_and_repository_membership_are_graph_writes() {
 
     // Membership: a writer connects and disconnects it; the closed edge stays as history.
     let repo_id: String = sqlx::query_scalar(
-        "select scope_id::text from graph.node where kind = 'repository' and key = 'https://github.com/acme/widgets'",
+        "select id::text from graph.node where kind = 'repository' and key = 'https://github.com/acme/widgets'",
     )
     .fetch_one(&owner)
     .await

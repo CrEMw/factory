@@ -71,7 +71,7 @@ export async function loadBrowserMeeting(
 export function canonicalCaptureId(meeting: Meeting, capture: string | null): string | null {
   if (!capture || meeting.captures.some(({ id }) => id === capture)) return capture;
   try {
-    return encodeNodeId(decodeNodeId(capture, false));
+    return encodeNodeId(decodeNodeId(capture));
   } catch {
     return capture;
   }
