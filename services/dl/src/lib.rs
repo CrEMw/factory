@@ -1404,10 +1404,13 @@ impl Vocab {
                                     .args
                                     .iter()
                                     .position(|a| a == t && matches!(a, Term::Var(_)))?;
-                                if self.thing(&l.pred).is_some() && l.pred != p.name {
-                                    return Some(l.pred.clone());
+                                // A circle comes after the declared places and has no type.
+                                let name = base(&l.pred);
+                                let ty = out.get(name)?.get(j)?;
+                                if self.thing(name).is_some() && name != p.name {
+                                    return Some(name.into());
                                 }
-                                out.get(&l.pred)?.get(j)?.clone()
+                                ty.clone()
                             });
                         if let Some(ty) = ty {
                             found.push((p.name.clone(), i, ty));

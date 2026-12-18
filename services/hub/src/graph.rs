@@ -709,6 +709,23 @@ pub(crate) async fn write_link(
     if !found.is_empty() {
         return Ok(());
     }
+    if actor.is_human() {
+        // A person who asserts a proposed link confirms it.
+        let confirmed = sqlx::query(
+            "update graph.edge set state='confirmed',confirmed_at=now(),confirmed_by=$4
+             where account=public.instance_account() and (src,rel,dst)=($1,$2,$3) and state='proposed' and valid_to is null",
+        )
+        .bind(src)
+        .bind(relation)
+        .bind(dst)
+        .bind(&actor.id)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| db_error(e, "confirm link"))?;
+        if confirmed.rows_affected() > 0 {
+            return Ok(());
+        }
+    }
     let new = NewEdgeById {
         from: src.to_string(),
         to: dst.to_string(),

@@ -109,7 +109,7 @@ port="$(docker port "$name" 5432/tcp | sed -n 's/^127\.0\.0\.1:\([0-9]*\)$/\1/p'
 # (src/scoped_domain_pg_tests.rs) the domain routes under circle grants, and one
 # (src/circle_policy_seed_pg_tests.rs) the circle-policy.json seed of `hub migrate`.
 # Five cover Datalog, circle ownership, handoff dispatch and scoped backfill, one the shared object counter.
-n=57
+n=58
 [ ! -d services/hub/migrations ] || n=64
 [ ! -f services/hub/src/pg_tests_chain.rs ] || n=$((n + 1))
 (cd services && HUB_TEST_DB_URI="postgres://postgres:x@127.0.0.1:$port/hub_rs" \

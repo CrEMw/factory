@@ -608,14 +608,16 @@ pub(super) async fn apply_program(tx: &mut Tx, actor: &Actor, program: &str) -> 
 }
 
 /// Stored facts follow changed objects at the end of the transaction. The final query needs them now.
+/// A converted copy has no source tables: its objects are facts already.
+pub(super) async fn converted(tx: &mut Tx) -> Result<bool> {
+    sqlx::query_scalar("select to_regclass('datalog.graph_dirty') is null")
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db_error)
+}
+
 async fn publish_objects(tx: &mut Tx) -> Result<()> {
-    // A converted copy has no such trigger: its objects are facts already.
-    let deferred: bool =
-        sqlx::query_scalar("select to_regclass('datalog.graph_dirty') is not null")
-            .fetch_one(&mut **tx)
-            .await
-            .map_err(db_error)?;
-    if deferred {
+    if !converted(tx).await? {
         sqlx::query("set constraints datalog.flush_graph immediate")
             .execute(&mut **tx)
             .await
@@ -875,6 +877,11 @@ async fn write_program(
             _ => {}
         }
     }
+    // In one order, so that two programs do not wait for each other.
+    let shared: BTreeSet<&String> = targets.iter().flatten().collect();
+    for circle in shared {
+        lock(tx, circle).await?;
+    }
     let (found, rest): (Vec<_>, Vec<_>) = statements
         .into_iter()
         .zip(targets)
@@ -937,10 +944,6 @@ async fn write_program(
             Stmt::RetractFact(lit) => facts.push((lit, circle.as_deref(), true)),
             _ => return Err(Error::new("Use declarations, rules and facts")),
         }
-    }
-    let shared: BTreeSet<&String> = targets.iter().copied().flatten().collect();
-    for circle in shared {
-        lock(tx, circle).await?;
     }
     // Predicates and rules that the catalog does not have yet, with the circle each was given.
     let mut introduced = BTreeMap::<String, String>::new();

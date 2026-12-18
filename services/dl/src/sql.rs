@@ -687,7 +687,9 @@ pub fn compile(
             })
             .collect()
     }
+    let written = body;
     let body = &circles(body, v)?;
+    check(body, None)?;
     let goals: Vec<_> = deep(body).iter().map(|(l, _)| l.pred.clone()).collect();
     // A rule that cannot pass a circle on stays as written, and the check below refuses it if the query needs it.
     let rules: &HashMap<String, Vec<Clause>> = &rules
@@ -803,10 +805,10 @@ pub fn compile(
     }
     let rules = &split;
     let (prog, q) = magic(rules, body);
-    match to_sql(&prog, &q, body, &places, v, limit) {
+    match to_sql(&prog, &q, written, &places, v, limit) {
         Ok(s) => Ok(s),
         // Magic sets can break stratification the program had: then as written.
-        Err(_) => to_sql(rules, body, body, &places, v, limit),
+        Err(_) => to_sql(rules, body, written, &places, v, limit),
     }
 }
 
@@ -927,6 +929,14 @@ mod tests {
         assert!(compile(&v.rules_map(), body, &v, 10).is_ok());
         v.0.retain(|p| p.name != "part");
         assert!(compile(&v.rules_map(), body, &v, 10).is_err());
+
+        let mut v = vocab("decl part(id: string). alias(X) :- part(X).");
+        let Stmt::Ask { body, .. } = &parse("?- alias(X)@C.").unwrap()[0] else {
+            panic!()
+        };
+        assert!(compile(&v.rules_map(), body, &v, 10).is_ok());
+        v.0.retain(|p| p.name != "part");
+        assert!(compile(&v.rules_map(), body, &v, 10).is_err());
     }
 
     #[test]
@@ -935,6 +945,12 @@ mod tests {
             "idle(P) :- person(P).",
             "?- A = B, person(B), person(C), A = \"a\".",
         );
+        assert_eq!(q.vars, ["A", "B", "C"]);
+        let v = vocab("decl link(a: string, b: string). back(X,Y) :- link(Y,X).");
+        let Stmt::Ask { body, .. } = &parse("?- back(A,B)@C.").unwrap()[0] else {
+            panic!()
+        };
+        let q = compile(&v.rules_map(), body, &v, 10).unwrap();
         assert_eq!(q.vars, ["A", "B", "C"]);
     }
 

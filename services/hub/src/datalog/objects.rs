@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use axum::http::StatusCode;
 use dl::{Lit, Stmt, Term, Val, Vocab};
 
-use super::program::{Error, Result, lock};
+use super::program::{Error, Result, converted};
 use super::{Actor, Tx, db_error};
 use crate::{AppError, graph};
 
@@ -72,6 +72,12 @@ pub(super) async fn write(
     facts: Vec<(Stmt, &Option<String>)>,
 ) -> Result<New> {
     let mut new = New::new();
+    if !facts.is_empty() && converted(tx).await? {
+        return Err(Error(
+            StatusCode::FORBIDDEN,
+            "Tickets and links are read-only in a converted copy".into(),
+        ));
+    }
     let mut tickets = BTreeMap::<String, (Option<&str>, Vec<(String, String, bool)>)>::new();
     let mut links = vec![];
     for (statement, circle) in facts {
@@ -100,7 +106,6 @@ pub(super) async fn write(
                 "Name a new ticket and its circle: ticket(T)@\"circle\"",
             ));
         };
-        lock(tx, circle).await?;
         let id: String = sqlx::query_scalar("select graph.short_id(graph.next_node_id())")
             .fetch_one(&mut **tx)
             .await
@@ -284,6 +289,21 @@ async fn ticket(
         if !valid {
             return Err(Error::new(message));
         }
+    }
+    // A new project is an object of the home circle.
+    let known: bool = sqlx::query_scalar(
+        "select exists(select from graph.node where account=public.instance_account() and kind='project' and key=$1)
+             or graph.ticket_creatable()",
+    )
+    .bind(project)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db_error)?;
+    if !known {
+        return Err(Error(
+            StatusCode::FORBIDDEN,
+            format!("The new project {project} needs the right to write in the home circle"),
+        ));
     }
     let write = if let Some(circle) = circle {
         // The ticket trigger keeps a node that is already there, and with it the circle.

@@ -175,7 +175,6 @@ DECLARE
     condition text;
     plan_view text := pg_get_viewdef('datalog.plan_rows'::regclass);
     dispatch_view text := pg_get_viewdef('datalog.dispatch_rows'::regclass);
-    ticket_view text := pg_get_viewdef('datalog.ticket_rows'::regclass);
     proof_view text := pg_get_viewdef('datalog.handoff_proof_rows'::regclass);
     edge_view text := pg_get_viewdef('graph.edge_v'::regclass);
     baseline_view text := pg_get_viewdef('plan.baseline_live'::regclass);
@@ -184,7 +183,7 @@ BEGIN
     -- Fail on any unrecognized dependency. Never cascade to client objects.
     DROP POLICY audience ON datalog.fact;
     DROP POLICY read ON datalog.event;
-    DROP VIEW datalog.graph_rows, datalog.plan_rows, datalog.ticket_rows, datalog.handoff_proof_rows, datalog.dispatch_rows, datalog.graph_input, graph.edge_v, plan.baseline_live, plan.flow_stream_live;
+    DROP VIEW datalog.graph_rows, datalog.plan_rows, datalog.handoff_proof_rows, datalog.dispatch_rows, datalog.graph_input, graph.edge_v, plan.baseline_live, plan.flow_stream_live;
     ALTER TABLE datalog.fact DROP CONSTRAINT fact_writer_circle_fkey;
     ALTER TABLE datalog.predicate DROP CONSTRAINT predicate_writer_circle_fkey;
     DROP FUNCTION graph.check_property(graph.property_definition,jsonb),
@@ -217,9 +216,6 @@ BEGIN
     EXECUTE 'CREATE VIEW datalog.dispatch_rows WITH (security_invoker=true) AS '||dispatch_view;
     REVOKE ALL ON datalog.dispatch_rows FROM PUBLIC,hub_web;
     GRANT SELECT ON datalog.dispatch_rows TO hub;
-    EXECUTE 'CREATE VIEW datalog.ticket_rows WITH (security_invoker=true) AS '||ticket_view;
-    REVOKE ALL ON datalog.ticket_rows FROM PUBLIC,hub_web;
-    GRANT SELECT ON datalog.ticket_rows TO hub;
     EXECUTE 'CREATE VIEW datalog.handoff_proof_rows WITH (security_invoker=true) AS '||proof_view;
     REVOKE ALL ON datalog.handoff_proof_rows FROM PUBLIC,hub_web;
     GRANT SELECT ON datalog.handoff_proof_rows TO hub;
@@ -282,9 +278,15 @@ WHERE e.account=public.instance_account() AND e.state='confirmed' AND e.valid_to
   AND cardinality(e.circle_labels)>0 AND e.writer_circle IS NOT NULL
   AND (a.owner IS NULL OR b.owner IS NULL OR a.owner=b.owner)
 UNION ALL
-SELECT 'hub_status',jsonb_build_array(n.ref,t.status),n.labels,n.writer_circle,n.owner,
+SELECT f.name,jsonb_build_array(n.ref,f.value),n.labels,n.writer_circle,n.owner,
        'legacy:graph:ticket:' || n.id
 FROM nodes n JOIN visible_ticket g ON g.node_id=n.id JOIN visible_tickets t ON t.seq=g.ticket_seq
+CROSS JOIN LATERAL (
+    VALUES ('hub_status',t.status),('hub_title',t.summary),('hub_project',t.project),
+           ('hub_body',nullif(t.body,'')),('hub_priority',t.priority)
+    UNION ALL SELECT DISTINCT 'hub_tag',tag FROM unnest(t.tags) tags(tag)
+) f(name,value)
+WHERE f.value IS NOT NULL
 UNION ALL
 SELECT 'hub_capture',jsonb_build_array(meeting,part,source,external_id),labels,writer_circle,owner,src
 FROM captures
@@ -306,7 +308,6 @@ FROM datalog.graph_input i CROSS JOIN LATERAL (
     SELECT i.name,i.args
     UNION ALL SELECT 'hub_ticket_circle',jsonb_build_array(i.args->0,i.writer_circle) WHERE i.name='hub_status'
 ) v JOIN datalog.predicate p ON p.name=v.name AND p.managed
-UNION ALL TABLE datalog.ticket_rows
 UNION ALL TABLE datalog.dispatch_rows
 UNION ALL TABLE datalog.handoff_proof_rows
 UNION ALL TABLE datalog.plan_rows;

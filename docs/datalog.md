@@ -26,7 +26,7 @@ predicates never enter the catalog or journal. Each stored input is filtered for
 Declarations, retractions, constraints and overriding visible predicate names are rejected.
 
 When the managed graph catalog is enabled, each visible ontology node kind supplies
-a read-only unary predicate. For example, `?- ticket(T).` returns the same IDs as
+a unary predicate. For example, `?- ticket(T).` returns the same IDs as
 `?- hub_kind(T, "ticket").` with the same row restrictions and result limit.
 Use `{ ticket { id } }` in GraphQL. A visible type with no instances returns no rows.
 A new type such as `flight_ticket` gets its own predicate on the next request.
@@ -118,9 +118,11 @@ blocks(T, "6b").
   that the ontology lets you write. A program can withdraw one `part_of` and assert another.
 - Fields and links belong to the circles of their objects, so they take no `@`. Both objects must be visible to
   you, and the write needs the right to write in the circle of the ticket or the link.
+  The first ticket of a new project also needs the right to write in the home circle.
 - A link that closes a cycle is refused with `cycle`, also if a part of the cycle is hidden from you. The refusal does not
   name that part, but it does show that there is one.
-- Some relations need a person to confirm them. An agent cannot assert those.
+- Some relations need a person to confirm them. An agent cannot assert those. It also cannot withdraw a link that a
+  person asserted or confirmed.
 - A converted copy keeps tickets and links read-only.
 
 ## GraphQL compatibility and subscriptions
@@ -203,7 +205,7 @@ The owner imports one repeatable snapshot after the domain seeds. The
 [declarations and rules](../services/hub/src/datalog/graph.dl) use the regular compiler.
 The [source mapping](../services/hub/baseline/1051_shared_object_numbers.sql) publishes object
 IDs in Base32 and uses the numbers in source keys. It reads active nodes, confirmed open edges with both endpoints,
-ticket status, captures, timed segments and ticket evidence. Records without labels or writer
+ticket titles, projects, bodies, priorities, statuses and tags, handoffs, captures, timed segments and ticket evidence. Records without labels or writer
 circles stay in the original store, invisible until explicitly classified. Neither membership
 nor classification is granted by the import.
 
@@ -218,10 +220,10 @@ Use `read_datalog` to find transitive dependencies or count Teams segments acros
 ```
 
 Count only visible rows. Absence of a visible dependency is not proof of readiness.
-An evidence tuple joins to a segment by part and zero-based index. Original text,
+An evidence tuple joins to a segment by part and zero-based index. Original transcript text,
 vectors, properties, aliases and historical revisions stay with the source. GraphQL
-publishes the same declarations under `@datalog`. Source facts and rules are immutable
-to MCP writers. Use separately named native rules to extend them.
+publishes the same declarations under `@datalog`. MCP writers change source facts only as
+described for tickets, links, circles and handoffs. Source rules are immutable. Use separately named native rules to extend them.
 
 With migration 1046 a managed catalog also follows source writes at commit.
 The source transaction and its fact and journal changes succeed or fail together.

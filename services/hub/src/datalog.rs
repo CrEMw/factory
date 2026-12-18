@@ -224,6 +224,12 @@ fn db_error(error: sqlx::Error) -> Error {
             );
         }
         Some("GRCFL") => return Error(StatusCode::CONFLICT, "Circle policy conflict".into()),
+        Some("40P01") => {
+            return Error(
+                StatusCode::CONFLICT,
+                "Another program writes the same objects. Send the program again".into(),
+            );
+        }
         Some("23505") => {
             return Error(StatusCode::CONFLICT, "Conflicting Datalog assertion".into());
         }

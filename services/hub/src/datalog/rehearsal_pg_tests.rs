@@ -402,6 +402,10 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
     }
     for (program, ok) in [
         (r#"ticket("fake")@"home"."#, false),
+        (
+            r#"ticket(T)@"home". hub_title(T,"x"). hub_project(T,"demo")."#,
+            false,
+        ),
         (r#"work(X)@"home" :- ticket(X)."#, true),
         // A circle can use the name of a relation for its own predicate.
         (
@@ -419,6 +423,7 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
         )
         .await;
         assert_eq!(status.is_success(), ok, "{result}");
+        assert!(status.as_u16() < 500, "{result}");
     }
     let (status, result) = crate::scoped_domain_pg_tests::call(
         &hub,
@@ -585,6 +590,11 @@ async fn tickets_and_links_are_written_as_facts() -> anyhow::Result<()> {
         ("carol", format!(r#"hub_title("{t}","x")."#), 403),
         ("carol", format!(r#"relates_to("{t}","{e}")."#), 403),
         ("dave", format!(r#"hub_title("{t}","x")."#), 403),
+        (
+            "dave",
+            r#"ticket(N)@"team". hub_title(N,"x"). hub_project(N,"unknown")."#.into(),
+            403,
+        ),
     ] {
         let result = write(who, &program).await;
         assert_eq!(result.0.as_u16(), expected, "{who} {program} {result:?}");
