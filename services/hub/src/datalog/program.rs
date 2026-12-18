@@ -78,9 +78,19 @@ struct Definition {
 
 pub(super) async fn catalog(tx: &mut Tx) -> anyhow::Result<Vocab> {
     let rows = sqlx::query_as::<_, Definition>(
-        "select p.id, p.name, p.places, p.one, p.inverse, p.managed, datalog.can_declare(p.writer_circle) as mine,
+        r#"select p.id, p.name, p.places, p.one, p.inverse, p.managed, datalog.can_declare(p.writer_circle) as mine,
            array(select c.text from datalog.clause c where c.predicate = p.id order by position) as clauses
-         from datalog.predicate p order by p.name"
+         from datalog.predicate p
+         union all
+         select -1, 'hub_policy_revision', '[{"name":"revision","type":"number"}]'::jsonb,
+                false,null,false,true,array[format('hub_policy_revision(%s).',revision)]
+         from graph.member_policy_revision() revision where revision is not null
+         union all
+         select -2, 'hub_edit_scope', '[{"name":"circle","type":"string"},{"name":"namespace","type":"string"}]'::jsonb,
+                false,null,false,true,array(select format('hub_edit_scope(%s,%s).',s->'circle',s->'namespace')
+                     from jsonb_array_elements(graph.ontology_edit_scopes()) s
+                     where datalog.can_declare(s->>'circle'))
+         order by name"#
     ).fetch_all(&mut **tx).instrument(telemetry::db_span("read Datalog catalog")).await?;
     let mut vocab = Vocab::default();
     for row in rows {
@@ -103,13 +113,15 @@ pub(super) async fn catalog(tx: &mut Tx) -> anyhow::Result<Vocab> {
                 anyhow::bail!("invalid stored clause")
             };
             anyhow::ensure!(
-                c.head.pred == row.name && !c.body.is_empty(),
+                c.head.pred == row.name && (row.id < 0 || !c.body.is_empty()),
                 "invalid stored rule head"
             );
             clauses.push(c.clone());
         }
         // Write authority is checked against the selected fact audience by RLS at write time.
         vocab.0.push(Pred {
+            // Negative IDs are request-local policy inputs, never persisted facts.
+            input: row.id < 0,
             id: row.id,
             name: row.name,
             places,

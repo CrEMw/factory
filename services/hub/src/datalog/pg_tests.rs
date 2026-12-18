@@ -455,6 +455,12 @@ async fn native_programs_use_the_readers_facts_even_for_rules_and_events() {
 #[tokio::test]
 #[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
 async fn circle_owner_controls_only_their_team() {
+    for native in [false, true] {
+        check_team_ownership(native).await;
+    }
+}
+
+async fn check_team_ownership(native: bool) {
     let (admin, database, owner, db, hub) = fixture("owners").await;
     sqlx::raw_sql(
         "insert into graph.circle (id,home) values ('home',true);
@@ -464,6 +470,16 @@ async fn circle_owner_controls_only_their_team() {
     .execute(&owner)
     .await
     .unwrap();
+    if native {
+        let mut tx = owner.begin().await.unwrap();
+        sqlx::raw_sql("set local hub.native_copy='isolated';set local hub.actor='fixture'; set local hub.actor_kind='seed'")
+        .execute(&mut *tx).await.unwrap();
+        sqlx::raw_sql(include_str!("native.sql"))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
     let write = |user: &'static str, circle: &str, key: &str, program: &str| {
         call(
             &hub,
@@ -559,6 +575,17 @@ async fn circle_owner_controls_only_their_team() {
         .0,
         StatusCode::FORBIDDEN
     );
+    let (status, current) = call(
+        &hub,
+        "bob",
+        "agent",
+        "POST",
+        super::READ_PATH,
+        json!({"program":"?- hub_policy_revision(R)."}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{current}");
+    assert_eq!(current["rows"], json!([[5]]));
     let (status, catalog) = call(&hub, "bob", "agent", "GET", "/api/ontology", Value::Null).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(catalog["member_policy_revision"], 5);

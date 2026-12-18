@@ -94,6 +94,7 @@ pub enum Action {
     Apply,
     Adopt,
     LocalDemo,
+    NativeCopy,
 }
 
 /// `hub migrate`: apply the migrations, seed instance and exit. Address: HUBDB_MIGRATE_URI (the app owner in the cluster),
@@ -142,6 +143,46 @@ pub async fn run(action: Action) -> anyhow::Result<()> {
             .await
             .context("connect to hub database as the migration owner")?
     };
+    if native(&db).await? {
+        anyhow::ensure!(
+            matches!(action, Action::Apply | Action::NativeCopy),
+            "native database"
+        );
+        verify(&db, &source.migrator()).await?;
+        config.check_instance(&db).await?;
+        return Ok(());
+    }
+    if action == Action::NativeCopy {
+        anyhow::ensure!(
+            source == Source::Baseline,
+            "native copy requires the baseline"
+        );
+        let copy: bool = sqlx::query_scalar(
+            "select right(current_database(), 7) = '_native' and not exists
+             (select from pg_stat_activity where datname=current_database() and pid<>pg_backend_pid())"
+        ).fetch_one(&db).await?;
+        anyhow::ensure!(copy, "use an offline database copy ending in _native");
+        config.check_instance(&db).await?;
+        let migrator = source.migrator();
+        migrator.run(&db).await?;
+        let mut tx = db.begin().await?;
+        sqlx::raw_sql(
+            "set local lock_timeout='5s'; set local hub.actor='seed:native';
+             set local hub.actor_kind='seed'; set local hub.native_copy='isolated';
+             lock table datalog.predicate, datalog.fact, datalog.event in access exclusive mode",
+        )
+        .execute(&mut *tx)
+        .await?;
+        crate::datalog::refresh_graph(&mut tx).await?;
+        sqlx::raw_sql(include_str!("datalog/native.sql"))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        verify(&db, &migrator).await?;
+        config.check_instance(&db).await?;
+        tracing::info!("converted offline database copy to Datalog");
+        return Ok(());
+    }
     match journal {
         Some(journal) => {
             let mut conn = db
@@ -166,6 +207,13 @@ pub async fn run(action: Action) -> anyhow::Result<()> {
     db.close().await;
     tracing::info!(latest, "hub migrations applied");
     Ok(())
+}
+
+pub(crate) async fn native(db: &PgPool) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "select exists(select from pg_catalog.pg_attribute
+            where attrelid=to_regclass('datalog.predicate') and attname='internal' and not attisdropped)"
+    ).fetch_one(db).await?)
 }
 
 fn validate_local_demo_target(

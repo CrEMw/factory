@@ -231,7 +231,7 @@ async fn begin(db: &PgPool, caller: &Caller, actor: &Actor, write: bool) -> Resu
     };
     sqlx::query(
         "select set_config('search_path','pg_catalog,datalog,pg_temp',true),
-        set_config('statement_timeout','5s',true), set_config('transaction_timeout','30s',true)",
+        set_config('jit','off',true), set_config('statement_timeout','5s',true), set_config('transaction_timeout','30s',true)",
     )
     .execute(&mut *transaction)
     .await?;

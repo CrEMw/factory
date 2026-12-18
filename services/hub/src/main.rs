@@ -794,12 +794,6 @@ fn build_app(db: PgPool, callers: callers::Callers, legacy: Router<PgPool>) -> R
                 .layer(DefaultBodyLimit::max(ontology::EDIT_BODY_LIMIT)),
         )
         .route(graph_events::PATH, get(graph_events::get))
-        .route(datalog::READ_PATH, post(datalog::read))
-        .route(datalog::WRITE_PATH, post(datalog::write))
-        .route(
-            datalog::PATH,
-            post(datalog::execute).layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
-        )
         .route(property_graph::PATH, get(property_graph::get))
         .route(graph_records::NODES_PATH, post(graph_records::create_node))
         .route(graph_records::NODE_PATH, patch(graph_records::patch_node))
@@ -807,7 +801,18 @@ fn build_app(db: PgPool, callers: callers::Callers, legacy: Router<PgPool>) -> R
         .route(graph::EDGE_BY_ID_PATH, post(graph::create_edge_by_id))
         .route(graph::EDGE_PATH, patch(graph::close_edge_by_id))
         .route(meeting_grants::PATH, post(meeting_grants::set))
-        .merge(legacy)
+        .merge(legacy);
+    serve_api(db, callers, api)
+}
+
+fn serve_api(db: PgPool, callers: callers::Callers, api: Router<PgPool>) -> Router {
+    let api = api
+        .route(datalog::READ_PATH, post(datalog::read))
+        .route(datalog::WRITE_PATH, post(datalog::write))
+        .route(
+            datalog::PATH,
+            post(datalog::execute).layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
+        )
         .route_layer(axum::middleware::from_fn_with_state(
             callers,
             callers::require,
@@ -937,7 +942,8 @@ async fn run() -> anyhow::Result<()> {
         scope_ready || policy_bootstrap,
         "graph circle policy is missing or invalid"
     );
-    if scope_ready {
+    let native = migrations::native(&db).await?;
+    if scope_ready && !native {
         seed::sync_scoped_ticket_readiness(&db).await?;
         // Scope plans are recomputed every 5 s from the plan.dirty queue and at 00:05 installation local time, as the
         // plan service actor (migration 1038).
@@ -949,6 +955,13 @@ async fn run() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("bind {addr}"))?;
     tracing::info!(%addr, version = env!("CARGO_PKG_VERSION"), "hub listening");
+    if native {
+        // A converted copy cannot run legacy writers or subscribe to production sources.
+        axum::serve(listener, serve_api(db, callers, Router::new()))
+            .with_graceful_shutdown(shutdown())
+            .await?;
+        return Ok(());
+    }
     let restate = jira_sprint_sync::serve(&db).await?;
     let hub = axum::serve(listener, app(db, callers)).with_graceful_shutdown(shutdown());
     if let Some((listener, restate)) = restate {
@@ -981,10 +994,11 @@ fn main() {
             {
                 [] => run().await,
                 ["migrate"] => migrations::run(migrations::Action::Apply).await,
+                ["migrate", "--native-copy"] => migrations::run(migrations::Action::NativeCopy).await,
                 ["migrate", "--adopt"] => migrations::run(migrations::Action::Adopt).await,
                 ["migrate", "--local-demo"] => migrations::run(migrations::Action::LocalDemo).await,
                 other => Err(anyhow::anyhow!(
-                    "unknown command {other:?}: expected none, `migrate`, `migrate --adopt`, or `migrate --local-demo`"
+                    "unknown command {other:?}: expected none, `migrate`, `migrate --native-copy`, `migrate --adopt`, or `migrate --local-demo`"
                 )),
             }
         });

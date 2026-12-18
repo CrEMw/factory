@@ -178,14 +178,14 @@ an older server cannot serve new native data.
 
 ## Circle ownership
 
-Read `{ ontology { circlePolicyRevision } }` with MCP query. Send one ground fact per
+Read `?- hub_policy_revision(R).` with MCP `read_datalog`. Send one ground fact per
 `write_datalog` call with a non-private target `circle`, a reason in `claim.why` and a unique
 `sourceKey` (1–128 characters, starting with a letter or digit, then letters, digits or `._:-`).
 For example, for circle `design` in an installation whose home is `home`:
 
 - `hub_circle_create(19,"home").` creates a fresh unanchored circle under home. The verified
   creator owns it and may write, delegate agent access and declare predicates in its
-  namespace (see ontology editScopes). No existing records are reclassified.
+  namespace (see `?- hub_edit_scope(C,N).`). No existing records are reclassified.
 - `hub_circle_member(20,"bob",true,true,false,true,false).` replaces Bob's direct grant.
   Flags are canWrite, agentRead, agentWrite, canSchema, isOwner, in that order. Use the Hub
   login ID. The recipient must already have the corresponding read access to ancestors.

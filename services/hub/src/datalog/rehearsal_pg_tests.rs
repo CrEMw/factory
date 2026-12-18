@@ -166,7 +166,7 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
         datalog: Some(r#"{"graph":"classified"}"#.into()),
         ..Default::default()
     };
-    sqlx::query("update graph.circle_member set agent_read=true where principal='user:alice'")
+    sqlx::query("update graph.circle_member set agent_read=true, agent_write=true where principal='user:alice'")
         .execute(&owner)
         .await?;
     let mut previous = None;
@@ -272,6 +272,44 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
             end;
         end $$;
         rollback;"#).execute(&owner).await?;
+    let mut tx = owner.begin().await?;
+    sqlx::raw_sql("set local hub.native_copy='isolated'; set local hub.actor='fixture'; set local hub.actor_kind='seed'")
+        .execute(&mut *tx).await?;
+    sqlx::raw_sql(include_str!("native.sql"))
+        .execute(&mut *tx)
+        .await?;
+    sqlx::raw_sql("set local role hub; set local hub.actor='user:alice'; set local hub.actor_kind='agent';set local search_path=pg_catalog,datalog,pg_temp")
+        .execute(&mut *tx).await?;
+    let vocab = program::catalog(&mut tx).await?;
+    assert!(!vocab.0.iter().any(|p| p.name.starts_with("internal_")));
+    let live = program::ask(&mut tx, &vocab, "?- hub_status(X,Y).", 100)
+        .await
+        .unwrap();
+    assert_eq!(live["rows"].as_array().unwrap().len(), 3);
+    let internal: i64 = sqlx::query_scalar(
+        "select count(*) from datalog.fact where starts_with(source_key,'legacy:internal:')",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(internal, 0);
+    tx.commit().await?;
+    for _ in 0..2 {
+        let (status,result) = crate::scoped_domain_pg_tests::call(
+            &hub, "alice", "agent", "POST", super::WRITE_PATH,
+            serde_json::json!({"program":r#"decl factory_note(key:string). factory_note("new")."#,"circle":"home","sourceKey":"test:native"}),
+        ).await;
+        assert_eq!(status, 200, "{result}");
+    }
+    let (status, result) = crate::scoped_domain_pg_tests::call(
+        &hub,"alice","agent","POST",super::PATH,
+        serde_json::json!({"operation":"query","request":{"query":"{ changeCursor factoryNote { id } }"}})
+    ).await;
+    assert_eq!(status, 200, "{result}");
+    assert!(result["data"]["changeCursor"].is_string(), "{result}");
+    assert_eq!(
+        result["data"]["factoryNote"],
+        serde_json::json!([{"id":"new"}])
+    );
     db.close().await;
     owner.close().await;
     sqlx::query(&format!("drop database {database}"))

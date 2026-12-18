@@ -154,6 +154,15 @@ async fn scoped_capture_backfill_rehearsal() -> anyhow::Result<()> {
     .await?;
     assert!(super::rehearsal_pg_tests::refresh(&mut tx).await? > 0);
     assert_eq!(super::rehearsal_pg_tests::refresh(&mut tx).await?, 0);
+    sqlx::raw_sql("savepoint before_cutover; set local hub.native_copy='isolated'")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::raw_sql(include_str!("native.sql"))
+        .execute(&mut *tx)
+        .await?;
+    sqlx::raw_sql("set local search_path=pg_catalog,datalog,pg_temp")
+        .execute(&mut *tx)
+        .await?;
     sqlx::raw_sql("set local role hub; set local hub.actor_kind='human';")
         .execute(&mut *tx)
         .await?;
@@ -189,7 +198,7 @@ async fn scoped_capture_backfill_rehearsal() -> anyhow::Result<()> {
         assert_eq!(events, parts);
     }
     sqlx::raw_sql(
-        "reset role;set local hub.actor='fixture';set local hub.actor_kind='seed';
+        "rollback to before_cutover; reset role;set local hub.actor='fixture';set local hub.actor_kind='seed';
         update graph.meeting_series set readers=array['alice'] where series='planning';
         set local role hub;set local hub.actor='user:bob';set local hub.actor_kind='human';",
     )
