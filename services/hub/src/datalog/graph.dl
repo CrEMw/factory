@@ -19,3 +19,6 @@ decl hub_effort(ticket: hub_node, points: number) one.
 decl hub_delay(ticket: hub_node, business: number, criticality: number, opportunity: number).
 decl hub_wsjf(ticket: hub_node, score: number) one.
 hub_wsjf(T,S) :- hub_delay(T,B,C,O), hub_effort(T,P), S = ((B + C + O) * 100) // P.
+
+decl in_circle(object: hub_node, circle: string).
+in_circle(T,C) :- hub_ticket_circle(T,C).

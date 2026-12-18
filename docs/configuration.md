@@ -48,9 +48,8 @@ The optional `@datalog` operation directive remains valid. Unknown fields never 
 to the old graph. Discover fields with `__schema`, `__type` or
 `{ predicates { name declaration rules } }`. Use the Datalog change cursor for subscriptions.
 
-Use `read_datalog` for temporary rules and one final query. For shared local facts and rules,
-send `program` to `write_datalog` and select `circle` if multiple schema scopes are editable.
-Use an explicit circle, stable source key and write claim for private or managed operations. GraphQL mutations and MCP
+Use `read_datalog` for temporary rules and one final query. `write_datalog` also
+takes only `program`. A fact is private to its author unless `in_circle` names a circle. GraphQL mutations and MCP
 `mutate` are unavailable regardless of environment settings. The historical examples
 below that use the old graph API apply only to earlier releases.
 
@@ -245,14 +244,13 @@ circle-aware native planning before these project declarations can be enabled th
 For an existing queued handoff, the initiating user can read
 `?- hub_dispatch("7re",State,Destination,Circle).` through `read_datalog`. The
 projection checks the ticket, both endpoints and the destination edge. Require
-exactly one result. Keep the original destination and circle for each transition.
+exactly one result. Keep the original destination for each transition.
 
-Send `hub_handoff_step("7re","<destination>","claim","").` with `write_datalog`,
-the returned circle, `private: true`, a claim reason and a unique source key.
-A successful claim authorizes one send. A repeated or competing claim conflicts.
+Send `hub_handoff_step("7re","<destination>","claim","").` with `write_datalog`.
+The handoff keeps its circle, so do not add `in_circle`. A successful claim authorizes one send. A repeated or competing claim conflicts.
 The fourth argument is the provider receipt for `accepted`, then the distinct
 source reference for each of `delivered` and `acknowledged`. Retry those steps
-with the same key and payload. The outbox and transition evidence commit
+with the same program. The outbox and transition evidence commit
 together. Converted copies retain proof in the handoff journal. They do not
 create separate evidence nodes. This adapter covers dispatch of existing work
 through acknowledgement. Queue creation, completion and release still depend

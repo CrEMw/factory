@@ -2,7 +2,7 @@ import { createMcpHandler, McpServer } from '@modelcontextprotocol/server';
 import { GraphQLError } from 'graphql';
 import * as z from 'zod/v4';
 import { createGraphqlContext } from '#lib/server/graphql-hub';
-import { claim, output, registerGraphqlTools } from '#lib/server/graphql-mcp';
+import { output, registerGraphqlTools } from '#lib/server/graphql-mcp';
 import type { Claim } from '#lib/server/hub';
 
 const INSTRUCTIONS = 'The Hub exposes GraphQL through query and subscribe. For an unfamiliar type, field or relation, ' +
@@ -16,19 +16,10 @@ function boundedText(bytes: number) {
     { message: `Expected at most ${bytes} UTF-8 bytes` });
 }
 
-const readInput = z.strictObject({
-  program: boundedText(32_000),
-  limit: z.number().int().min(1).max(1000).default(100)
-});
-const writeInput = z.strictObject({
-  program: boundedText(256 * 1024),
-  circle: z.string().min(1).regex(/\S/).optional(),
-  sourceKey: boundedText(512).optional(),
-  private: z.boolean().default(false),
-  claim: claim.strict().extend({ why: claim.shape.why.regex(/\S/) }).optional()
-});
+const readInput = z.strictObject({ program: boundedText(32_000) });
+const writeInput = z.strictObject({ program: boundedText(256 * 1024) });
 const readResult = z.object({ columns: z.array(z.string()), rows: z.array(z.array(z.unknown())), truncated: z.boolean() });
-const writeResult = z.object({ sourceKey: z.string(), statements: z.number().int(), revision: z.number().int().optional(),
+const writeResult = z.object({ statements: z.number().int(), private: z.number().int().optional(), revision: z.number().int().optional(),
   ...readResult.partial().shape });
 const rejection = z.object({ error: z.string() });
 
@@ -53,23 +44,20 @@ function registerDatalogTools(server: McpServer, userId?: string, clientId?: str
 
   server.registerTool('read_datalog', {
     description: 'Read visible facts with one ?- query. Optional temporary rules and facts must precede the query ' +
-      'and use fresh predicate names. No declarations or retractions. Returns columns, rows and truncated.',
+      'and use fresh predicate names. No declarations or retractions. Returns columns, up to 100 rows and truncated.',
     annotations: { readOnlyHint: true },
     inputSchema: readInput
   }, (input, ctx) => run('read', input, ctx.mcpReq.signal));
   server.registerTool('write_datalog', {
-    description: 'Send program alone for shared local facts and rules in your sole editable circle. Specify circle if ambiguous. ' +
-      'An optional final ?- query reads the result of the write and adds columns, rows and truncated. If it fails, nothing is written. For explicit writes supply circle, claim.why and a stable sourceKey. ' +
-      'Private programs may only change facts for the signed-in user. For circle policy send one fact with the result of ?- hub_policy_revision(R).: ' +
+    description: 'Write facts, rules and declarations, or withdraw a fact with retract. A fact without a circle is private to the signed-in user, ' +
+      'and the result counts them in private. in_circle(object, "circle"). shares the facts whose first argument is that object. ' +
+      'in_circle(_, "circle"). shares the whole program. New predicates and rules need one circle. ' +
+      'An optional final ?- query reads the result of the write and adds columns, rows and truncated. If it fails, nothing is written. ' +
+      'For circle policy send in_circle(_, "circle"). and one fact with the result of ?- hub_policy_revision(R).: ' +
       'hub_circle_create(rev,home), hub_circle_member(rev,userId,canWrite,agentRead,agentWrite,canSchema,isOwner) or hub_circle_revoke(rev,userId).',
     annotations: { readOnlyHint: false },
     inputSchema: writeInput
-  }, ({ claim: provenance, ...input }, ctx) => {
-    if ((input.sourceKey || input.private) && !(input.circle && input.sourceKey && provenance)) {
-      return output({ error: 'Supply circle, sourceKey and claim for explicit writes' }, true);
-    }
-    return run('write', input, ctx.mcpReq.signal, provenance ?? { why: 'Persist circle facts and rules via write_datalog' });
-  });
+  }, (input, ctx) => run('write', input, ctx.mcpReq.signal, { why: 'Write with write_datalog' }));
 }
 
 export function mcpServerName(env: Record<string, string | undefined> = process.env): string {

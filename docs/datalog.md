@@ -33,59 +33,53 @@ A new type such as `flight_ticket` gets its own predicate on the next request.
 No new facts are stored. Use `hub_kind` for names reserved by the language or Hub,
 or when an existing predicate or generated GraphQL name takes precedence.
 
-`write_datalog` takes a program of declarations, facts, persistent rules or exact withdrawals.
-For shared facts and rules you can send just `program` when you have exactly one writable
-schema scope. Otherwise select it with `circle`. For example:
+`write_datalog` takes only a program: facts, exact withdrawals, declarations and persistent rules.
+A fact without a circle is private to the signed-in user. `in_circle` shares it:
 
 ```prolog
+in_circle("AIM-1057", "home").
 discussed("AIM-1057", "5VE", 29).
 discussed("AIM-1119", "5VE", 30).
+```
+
+The first `discussed` fact goes to the circle `home`. The second stays private. The result is
+`{"statements":2,"private":1}`. `statements` counts accepted statements, including replays, and
+`private` counts the facts that only their author can read.
+
+- `in_circle(object, "circle").` covers the facts and withdrawals whose first argument is that object.
+- `in_circle(_, "circle").` covers the whole program.
+- It directs this write only. It is not stored, does not move an object and grants no access. A
+  program that names an object without a fact about it is refused. To see where a ticket belongs,
+  ask `?- in_circle(T, C).` with `read_datalog`.
+- Use circle IDs. `?- hub_edit_scope(C, N).` lists the circles where you can declare predicates.
+
+New predicates and rules are always shared, so they need exactly one circle:
+
+```prolog
+in_circle(_, "home").
+decl link(src: string, dst: string).
+link("a", "b").
 meeting_ticket(M, T) :- discussed(T, M, _).
 ```
 
-With a single editable scope, read back with `?- meeting_ticket("5VE", T).`.
-With multiple scopes use the full predicate name from the catalog. Local names are qualified
-with the selected namespace. Quoted IDs are string values. This creates circle assertions,
-without changing imported evidence or resolving a segment to a capture. Replay the same text
-in the same circle for the same SHA-256 source key. MCP supplies a default journal reason.
-Use the explicit form for private data, declarations, retractions, policy changes, and
-stable source identity across edits.
+Short names get the namespace of the named circle, here `home_link` and `home_meeting_ticket`.
+Without a circle a short name finds the only one of your circles that has it. If
+several have it, use the full name from the catalog. Quoted IDs are string values.
 
-For a circle `home` with namespace `home`, send the following arguments to create a predicate
-and assert one fact. Reuse the source key on retries.
-
-```json
-{
-  "program": "decl home_link(src:string,dst:string).\nhome_link(\"a\",\"b\").",
-  "circle": "home",
-  "sourceKey": "sample:links",
-  "claim": { "why": "Record the sample dependency" }
-}
-```
-
-The result is `{"sourceKey":"sample:links","statements":2}`. The count describes accepted
-statements, including replays. For personal facts add `"private": true` and use an existing
-predicate. The owner comes from the signed-in user.
+A repeated program changes nothing. A fact exists once per circle and once per author among private
+facts, whichever program wrote it. `retract` and the replacement of a `one` value act within that
+same audience: without a circle they reach your private facts only. Imported evidence never changes.
 
 A write may end with one `?-` query. It runs after the write in the same transaction, under the
 caller's row access, and adds `columns`, `rows` (up to 100) and `truncated` to the result:
 
 ```prolog
-home_link("b", "c").
-?- home_link("b", Y).
+in_circle(_, "home").
+link("b", "c").
+?- link("b", Y).
 ```
 
-If the query is invalid or fails, nothing is written. The query does not change the generated
-source key. Temporary rules are for `read_datalog` only. A rule in a write is stored.
-
-## Plain UTF-8 requests on the internal Hub API
-
-Authenticated Hub callers can POST a program as `Content-Type: text/plain` to
-`/api/datalog/read` (default limit) or `/api/datalog/write`. For a write supply
-exactly one each of `X-Hub-Circle`, `X-Hub-Source-Key` and `X-Hub-Private`
-(`true` or `false`). The caller, signed actor, agent claim, limits and RLS are
-the same as for JSON. Responses remain JSON. This does not expose a new public
-endpoint or change the MCP JSON-RPC envelope.
+If the query is invalid or fails, nothing is written. Temporary rules are for `read_datalog` only. A rule in a write is stored.
 
 ## GraphQL compatibility and subscriptions
 
@@ -96,7 +90,7 @@ with `async-graphql`.
 
 Native GraphQL supports queries and subscriptions only. Send the contents of
 [transcripts.dl](../services/hub/examples/transcripts.dl) to `write_datalog` as `program`
-with `circle: "home"`, `sourceKey: "sample:schema"` and a reason in `claim.why`.
+after the line `in_circle(_, "home").`
 
 Use a stable source key for each import. For example, submit these facts with source
 `sample:shared` after the declarations.
@@ -247,9 +241,8 @@ protected internal facts, with no second roster. Reader rules cannot change RLS 
 permissions. Submit a policy change separately with the previous revision.
 
 Read `?- hub_policy_revision(R).` with MCP `read_datalog`. Send one ground fact per
-`write_datalog` call with a non-private target `circle`, a reason in `claim.why` and a unique
-`sourceKey` (1–128 characters, starting with a letter or digit, then letters, digits or `._:-`).
-For example, for circle `design` in an installation whose home is `home`:
+`write_datalog` call after `in_circle(_, "circle").` with the target circle. For example, for
+`in_circle(_, "design").` in an installation whose home is `home`:
 
 - `hub_circle_create(19,"home").` creates a fresh unanchored circle under home. The verified
   creator owns it and may write, delegate agent access and declare predicates in its
@@ -259,7 +252,7 @@ For example, for circle `design` in an installation whose home is `home`:
   login ID. The recipient must already have the corresponding read access to ancestors.
 - `hub_circle_revoke(21,"bob").` removes the direct grant. Other memberships still apply.
 
-Use the returned revision for the next change. Replay the same key and fact on an uncertain
+Use the returned revision for the next change. Replay the same program on an uncertain
 outcome. On conflict read the current revision and review the change before submitting again.
 Only a direct owner can change grants. MCP also requires agent read and write on the target.
 Home, personal circles, roster bindings, topology and recovery remain installation controls.

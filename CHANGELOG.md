@@ -10,6 +10,16 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 - End a `write_datalog` program with one `?-` query to read the result in the same transaction.
   If the query fails, the write is rolled back.
+- Choose the circle of a write in Datalog: `in_circle(object, "circle").` shares the facts about one object,
+  `in_circle(_, "circle").` the whole program. `?- in_circle(T, C).` reads the circle of a ticket.
+
+### Changed
+
+- **Breaking:** `read_datalog` and `write_datalog` accept only `program`. The fields `limit`, `circle`, `sourceKey`,
+  `private` and `claim` are gone, as is the text/plain form of the internal Datalog API.
+- **Breaking:** a fact written without a circle is private to its author. It used to be shared. The result counts
+  such facts in `private` and no longer has `sourceKey`.
+- Withdraw or replace a fact whichever program wrote it, within the named circle or your own private facts.
 
 ## [0.23.1] - 2026-12-17
 

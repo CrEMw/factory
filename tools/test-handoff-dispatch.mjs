@@ -14,12 +14,11 @@ function fixture(initialState = 'queued') {
   const turns = [{ id: 'target-turn', items: [] }];
   const provider = {
     read_datalog: async ({ program }) => {
-      assert.equal(program, '?- hub_dispatch("7re",State,Destination,Circle).');
-      return envelope({ rows: [[state, `codex://threads/${threadId}`, 'team']], truncated: false });
+      assert.equal(program, '?- hub_dispatch("7re",State,Destination,_).');
+      return envelope({ rows: [[state, `codex://threads/${threadId}`]], truncated: false });
     },
-    write_datalog: async ({ program, sourceKey, circle, private: personal, claim }) => {
-      assert.equal(circle, 'team');
-      assert.ok(personal && claim.why);
+    write_datalog: async ({ program, ...rest }) => {
+      assert.deepEqual(rest, {});
       const [, args] = /^hub_handoff_step\((.*)\)\.$/.exec(program);
       const [key, destination, transition, detail] = JSON.parse(`[${args}]`);
       assert.equal(key, id.toLowerCase());
@@ -31,7 +30,7 @@ function fixture(initialState = 'queued') {
       }
       transitions.push(handoff);
       state = handoff.transition === 'claim' ? 'dispatching' : handoff.transition;
-      return envelope({ sourceKey, statements: 1 });
+      return envelope({ statements: 1 });
     },
     async send(message) {
       assert.equal(message.threadId, threadId);
@@ -88,7 +87,7 @@ test('ambiguous send resumes without a resend and only exact native evidence adv
 
 test('unavailable claims and mismatched native destinations never authorize sending', async () => {
   const first = fixture();
-  first.provider.write_datalog = async () => envelope({ sourceKey: 'stale', statements: 1 });
+  first.provider.write_datalog = async () => envelope({ statements: 0 });
   await assert.rejects(() => dispatchHandoff(id, first.provider), /claim/);
   assert.equal(first.sent.length, 0);
 

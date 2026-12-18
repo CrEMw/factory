@@ -21,9 +21,8 @@ test('direct Datalog tools send only program inputs to Hub and preserve signed-i
   const warn = mock.method(console, 'warn', () => {});
   const program = 'temporary("a"). selected(X) :- temporary(X). ?- selected(X).';
   const claim = { why: 'verify program provenance', session: 'local' };
-  const write = { program: 'home_note("a").', circle: 'home', sourceKey: 'note-1' };
   const readResult = { columns: ['X'], rows: [['a']], truncated: false };
-  const writeResult = { sourceKey: 'note-1', statements: 1 };
+  const writeResult = { statements: 1, private: 0 };
   const sent: { path: string; body: unknown; meta: unknown }[] = [];
   const fetchMock = mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
     assert.equal(init.method, 'POST');
@@ -44,23 +43,16 @@ test('direct Datalog tools send only program inputs to Hub and preserve signed-i
     assert.equal(writeTool.annotations.readOnlyHint, false);
     assert.match(writeTool.description, /optional final \?- query/);
     assert.match(readTool.description, /fresh predicate names.*declarations or retractions/);
-    assert.deepEqual(Object.keys(readTool.inputSchema.properties).sort(), ['limit', 'program']);
-    assert.deepEqual(Object.keys(writeTool.inputSchema.properties).sort(), ['circle', 'claim', 'private', 'program', 'sourceKey']);
+    assert.deepEqual(Object.keys(readTool.inputSchema.properties), ['program']);
+    assert.deepEqual(Object.keys(writeTool.inputSchema.properties), ['program']);
     const run = async (name: string, args: object) => JSON.parse((await tool(name, args, 'alice')).result.content[0].text);
     assert.deepEqual(await run('read_datalog', { program }), readResult);
-    assert.deepEqual(await run('read_datalog', { program, limit: 1 }), readResult);
-    assert.deepEqual(await run('write_datalog', { ...write, claim }), writeResult);
-    assert.deepEqual(await run('write_datalog', { ...write, private: true, claim }), writeResult);
-    const short = { program: 'discussed("AIM-1057","5VE",29).' };
-    assert.deepEqual(await run('write_datalog', short), writeResult);
+    const write = { program: 'in_circle(_,"home"). home_note("a").' };
+    assert.deepEqual(await run('write_datalog', write), writeResult);
     const client = 'test-client';
     assert.deepEqual(sent, [
-      { path: '/api/datalog/read', body: { program, limit: 100 }, meta: { client } },
-      { path: '/api/datalog/read', body: { program, limit: 1 }, meta: { client } },
-      { path: '/api/datalog/write', body: { ...write, private: false }, meta: { client, claim } },
-      { path: '/api/datalog/write', body: { ...write, private: true }, meta: { client, claim } },
-      { path: '/api/datalog/write', body: { ...short, private: false },
-        meta: { client, claim: { why: 'Persist circle facts and rules via write_datalog' } } }
+      { path: '/api/datalog/read', body: { program }, meta: { client } },
+      { path: '/api/datalog/write', body: write, meta: { client, claim: { why: 'Write with write_datalog' } } }
     ]);
   } finally {
     fetchMock.mock.restore();
@@ -71,17 +63,16 @@ test('direct Datalog tools send only program inputs to Hub and preserve signed-i
 test('direct Datalog rejects invalid or unsigned tool arguments before HTTP', async () => {
   const fetchMock = mock.method(globalThis, 'fetch', async () => { throw new Error('unexpected Hub request'); });
   const read = { program: '?- home_note(X).' };
-  const write = { program: 'home_note("a").', circle: 'home', sourceKey: 'note-1', claim: { why: 'test' } };
+  const write = { program: 'home_note("a").' };
   try {
     assert.equal((await tool('read_datalog', read)).result.isError, true);
     assert.equal((await tool('write_datalog', write)).result.isError, true);
-    for (const extra of [{ program: '' }, { program: 'a'.repeat(32_001) }, { limit: 0 }, { limit: 1001 },
-      { limit: 1.5 }, { actor: 'bob' }, { claim: write.claim }]) {
+    for (const extra of [{ program: '' }, { program: 'a'.repeat(32_001) }, { limit: 1 }, { actor: 'bob' }]) {
       const response = await tool('read_datalog', { ...read, ...extra }, 'alice');
       assert.ok(response.error || response.result?.isError);
     }
-    for (const extra of [{ program: ' ' }, { program: 'é'.repeat(128 * 1024 + 1) }, { circle: '' }, { sourceKey: '' },
-      { private: 'true' }, { owner: 'bob' }, { claim: undefined }, { claim: { why: ' ' } }, { claim: { why: 'a', owner: 'bob' } }]) {
+    for (const extra of [{ program: ' ' }, { program: 'é'.repeat(128 * 1024 + 1) }, { circle: 'home' },
+      { sourceKey: 'note-1' }, { private: true }, { owner: 'bob' }, { claim: { why: 'a' } }]) {
       const response = await tool('write_datalog', { ...write, ...extra }, 'alice');
       assert.ok(response.error || response.result?.isError);
     }

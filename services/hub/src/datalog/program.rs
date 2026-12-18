@@ -1,5 +1,5 @@
 //! Shared Datalog semantics for MCP and GraphQL.
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use axum::http::StatusCode;
 use dl::{Pred, Stmt, Term, Vocab};
@@ -25,33 +25,81 @@ impl std::fmt::Display for Error {
     }
 }
 
-// Qualify parsed predicates only. Quoted business keys and variables are opaque.
-fn qualify(lits: &mut [dl::Lit], prefix: &str, visible: &Vocab, writing: bool) {
-    for lit in lits {
-        if !dl::is_op(lit) && !lit.pred.starts_with("hub_") && !lit.pred.starts_with(prefix) {
-            let name = format!("{prefix}{}", lit.pred);
-            let local = if writing {
-                !visible.get(&lit.pred).is_some_and(|p| p.input)
-            } else {
-                visible.get(&lit.pred).is_none() && visible.get(&name).is_some()
-            };
-            if local {
-                lit.pred = name;
-            }
-        }
-        qualify(&mut lit.body, prefix, visible, writing);
-    }
+/// Short predicate names. The target circle's namespace wins, then an exact name. Without a target
+/// the only editable namespace that has the name is used. Quoted business keys and variables are opaque.
+struct Names<'a> {
+    visible: &'a Vocab,
+    local: HashSet<String>,
+    /// Editable circles and their namespace prefixes.
+    scopes: Vec<(String, String)>,
 }
 
-// Short names resolve in the caller's only editable namespace.
-fn sole_prefix(visible: &Vocab) -> Result<Option<String>> {
-    let Some(scopes) = visible.get("hub_edit_scope") else {
-        return Ok(None);
-    };
-    let [scope] = scopes.clauses.as_slice() else {
-        return Ok(None);
-    };
-    Ok(tuple(&scope.head)?[1].as_str().map(|ns| format!("{ns}_")))
+impl<'a> Names<'a> {
+    fn new(visible: &'a Vocab) -> Result<Self> {
+        let mut scopes = vec![];
+        for clause in visible
+            .get("hub_edit_scope")
+            .map_or(&[][..], |p| &p.clauses)
+        {
+            if let [Value::String(circle), Value::String(ns)] = tuple(&clause.head)?.as_slice() {
+                scopes.push((circle.clone(), format!("{ns}_")));
+            }
+        }
+        Ok(Self {
+            visible,
+            local: HashSet::new(),
+            scopes,
+        })
+    }
+
+    fn prefix(&self, circle: &str) -> Option<&str> {
+        let scope = self.scopes.iter().find(|(id, _)| id == circle)?;
+        Some(&scope.1)
+    }
+
+    fn find(&self, name: &str, prefix: Option<&str>) -> Result<Option<String>> {
+        let known = |n: &str| self.visible.get(n).is_some() || self.local.contains(n);
+        let preferred = prefix.map(|p| format!("{p}{name}")).filter(|n| known(n));
+        if preferred.is_some() || known(name) || name.starts_with("hub_") {
+            return Ok(Some(preferred.unwrap_or_else(|| name.into())));
+        }
+        if prefix.is_some() {
+            return Ok(None);
+        }
+        let mut found = self
+            .scopes
+            .iter()
+            .map(|(_, p)| format!("{p}{name}"))
+            .filter(|n| known(n));
+        let first = found.next();
+        if found.next().is_some() {
+            return Err(Error::new(format!(
+                "Several circles have {name}. Use its full name"
+            )));
+        }
+        Ok(first)
+    }
+
+    /// A name the program introduces goes to the target circle's namespace.
+    fn find_or_new(&self, name: &str, prefix: Option<&str>) -> Result<String> {
+        let new = || match prefix {
+            Some(p) if !name.starts_with(p) => format!("{p}{name}"),
+            _ => name.into(),
+        };
+        Ok(self.find(name, prefix)?.unwrap_or_else(new))
+    }
+
+    fn qualify(&self, lits: &mut [dl::Lit], prefix: Option<&str>) -> Result<()> {
+        for lit in lits {
+            if !dl::is_op(lit)
+                && let Some(name) = self.find(&lit.pred, prefix)?
+            {
+                lit.pred = name;
+            }
+            self.qualify(&mut lit.body, prefix)?;
+        }
+        Ok(())
+    }
 }
 
 #[tracing::instrument(name = "datalog.ask", skip_all)]
@@ -60,10 +108,17 @@ pub(super) async fn ask(tx: &mut Tx, old: &Vocab, program: &str, limit: i64) -> 
         return Err(Error::new("Invalid query length or row limit"));
     }
     let mut parsed = dl::parse(program).map_err(|e| Error::new(e.show(program)))?;
-    if let [Stmt::Ask { body, .. }] = parsed.as_mut_slice()
-        && let Some(prefix) = sole_prefix(old)?
-    {
-        qualify(body, &prefix, old, false);
+    let mut names = Names::new(old)?;
+    names.local.extend(parsed.iter().filter_map(|s| match s {
+        Stmt::Clause(c) => Some(c.head.pred.clone()),
+        _ => None,
+    }));
+    for statement in &mut parsed {
+        match statement {
+            Stmt::Clause(c) => names.qualify(&mut c.body, None)?,
+            Stmt::Ask { body, .. } => names.qualify(body, None)?,
+            _ => {}
+        }
     }
     let vocab = dl::declared(&parsed, old);
     dl::check(&parsed, old, &vocab).map_err(|e| Error::new(e.show(program)))?;
@@ -239,15 +294,14 @@ fn circle_policy(actor: &Actor, circle: &str, pred: &str, args: &[Value]) -> Res
     Ok((revision, policy))
 }
 
-fn tuple(lit: &dl::Lit) -> Result<Value> {
+fn tuple(lit: &dl::Lit) -> Result<Vec<Value>> {
     lit.args
         .iter()
         .map(|term| match term {
             Term::Val(value) => Ok(value.to_json()),
             _ => Err(Error::new("A stored fact requires literal values")),
         })
-        .collect::<Result<Vec<_>>>()
-        .map(Value::Array)
+        .collect()
 }
 
 async fn declare(tx: &mut Tx, circle: &str, old: &Vocab, vocab: &mut Vocab) -> Result<()> {
@@ -318,52 +372,109 @@ async fn rules(
     Ok(())
 }
 
+// One fact per audience, whoever wrote it. A retraction or functional replacement touches only
+// that audience: the named circle, or the private facts of the caller.
 async fn write_facts(
     tx: &mut Tx,
     changes: Vec<Value>,
     circle: &str,
     owner: Option<&str>,
-    source: &str,
 ) -> Result<()> {
-    if changes.is_empty() {
-        return Ok(());
-    }
-    // A retraction or functional replacement never touches another owner, source or audience.
     let input = Value::Array(changes);
     sqlx::query(
         "delete from datalog.fact f using jsonb_to_recordset($1)
              as c(predicate bigint, args jsonb, retract boolean, one boolean)
-         where f.predicate=c.predicate and f.circle_labels=array[$2]
-           and f.private_owner is not distinct from $3 and f.source_key=$4
+         where f.predicate=c.predicate and not starts_with(f.source_key,'legacy:')
+           and f.private_owner is not distinct from $3 and ($3 is not null or f.circle_labels=array[$2])
            and case when c.retract then f.args=c.args
                     else c.one and f.args - -1 = c.args - -1 and f.args <> c.args end",
     )
     .bind(&input)
     .bind(circle)
     .bind(owner)
-    .bind(source)
     .execute(&mut **tx)
     .await
     .map_err(db_error)?;
     sqlx::query(
         "insert into datalog.fact(predicate,args,circle_labels,writer_circle,private_owner,source_key)
-         select predicate,args,array[$2],$2,$3,$4 from jsonb_to_recordset($1)
-             as c(predicate bigint, args jsonb, retract boolean) where not retract
+         select predicate,args,array[$2],$2,$3,'program' from jsonb_to_recordset($1)
+             as c(predicate bigint, args jsonb, retract boolean)
+         where not retract and not exists(select from datalog.fact f
+             where f.predicate=c.predicate and f.args=c.args and f.private_owner is not distinct from $3
+               and ($3 is not null or f.circle_labels=array[$2]))
          on conflict (predicate,circle_labels,private_owner,source_key,fact_key) do nothing")
-        .bind(&input).bind(circle).bind(owner).bind(source)
+        .bind(&input).bind(circle).bind(owner)
         .execute(&mut **tx).await.map_err(db_error)?;
     Ok(())
 }
 
+/// `in_circle(object, "circle")` picks the audience of the facts about an object,
+/// `in_circle(_, "circle")` that of the whole program. It never moves an object or grants access.
+#[derive(Default)]
+struct Routes {
+    all: Option<String>,
+    objects: Vec<(Value, String)>,
+}
+
+impl Routes {
+    fn take(statements: &mut Vec<Stmt>) -> Result<Self> {
+        let mut routes = Self::default();
+        let mut invalid = false;
+        statements.retain(|s| {
+            let Stmt::Clause(c) = s else { return true };
+            if c.head.pred != "in_circle" {
+                return true;
+            }
+            let object = match c.head.args.as_slice() {
+                [object, Term::Val(dl::Val::Str(circle))] if c.body.is_empty() => {
+                    Some((object, circle.clone()))
+                }
+                _ => None,
+            };
+            match object {
+                Some((Term::Var(v), circle)) if v == "_" && routes.all.is_none() => {
+                    routes.all = Some(circle);
+                }
+                Some((Term::Val(v), circle))
+                    if !routes.objects.iter().any(|(o, _)| *o == v.to_json()) =>
+                {
+                    routes.objects.push((v.to_json(), circle));
+                }
+                _ => invalid = true,
+            }
+            false
+        });
+        if invalid {
+            return Err(Error::new(
+                "Name one circle per object: in_circle(object, \"circle\") or in_circle(_, \"circle\")",
+            ));
+        }
+        Ok(routes)
+    }
+
+    fn of(&self, fact: &dl::Lit) -> Option<&str> {
+        let object = match fact.args.first() {
+            Some(Term::Val(v)) => Some(v.to_json()),
+            _ => None,
+        };
+        self.objects
+            .iter()
+            .find(|(o, _)| Some(o) == object.as_ref())
+            .map(|(_, circle)| circle)
+            .or(self.all.as_ref())
+            .map(String::as_str)
+    }
+
+    /// Declarations and rules have no object, so they need the program's only circle.
+    fn schema(&self) -> Option<&str> {
+        let mut circles = self.objects.iter().map(|(_, c)| c);
+        let only = circles.next().filter(|first| circles.all(|c| c == *first));
+        self.all.as_ref().or(only).map(String::as_str)
+    }
+}
+
 #[tracing::instrument(name = "datalog.apply", skip_all)]
-pub(super) async fn apply_program(
-    tx: &mut Tx,
-    actor: &Actor,
-    program: &str,
-    circle: Option<&str>,
-    private: bool,
-    source_key: Option<&str>,
-) -> Result<Value> {
+pub(super) async fn apply_program(tx: &mut Tx, actor: &Actor, program: &str) -> Result<Value> {
     if program.len() > 256 * 1024 {
         return Err(Error::new("Invalid program size"));
     }
@@ -372,30 +483,38 @@ pub(super) async fn apply_program(
     if statements.iter().any(|s| matches!(s, Stmt::Ask { .. })) {
         return Err(Error::new("End a write with at most one ?- query"));
     }
-    // The generated source key covers the write alone, so adding a query replays the same facts.
-    let source = question
-        .as_ref()
-        .map_or(program, |q| before(program, q.pos()))
-        .trim_end();
-    let mut prefix = None;
-    let mut result = write_program(
-        tx,
-        actor,
-        source,
-        statements,
-        circle,
-        private,
-        source_key,
-        &mut prefix,
-    )
-    .await?;
+    let routes = Routes::take(&mut statements)?;
+    if statements.is_empty() || statements.len() > 4096 {
+        return Err(Error::new("Expected 1 to 4096 Datalog statements"));
+    }
+    let mut result = match statements.as_slice() {
+        [Stmt::Clause(c)] if c.body.is_empty() && c.head.pred == "hub_handoff_step" => {
+            if routes.schema().is_some() {
+                return Err(Error::new("A handoff step keeps the circle of its handoff"));
+            }
+            handoff_step(tx, actor, &tuple(&c.head)?).await?
+        }
+        [Stmt::Clause(c)]
+            if c.body.is_empty()
+                && matches!(
+                    c.head.pred.as_str(),
+                    "hub_circle_create" | "hub_circle_member" | "hub_circle_revoke"
+                ) =>
+        {
+            let circle = routes.all.as_deref().ok_or_else(|| {
+                Error::new("Name the circle of a policy change with in_circle(_, \"circle\")")
+            })?;
+            change_policy(tx, actor, circle, &c.head).await?
+        }
+        _ => write_program(tx, actor, program, statements, &routes).await?,
+    };
     if let Some(Stmt::Ask { mut body, pos }) = question {
         let vocab = catalog(tx)
             .await
             .map_err(|_| Error::new("Invalid catalog"))?;
-        if let Some(prefix) = prefix.map_or_else(|| sole_prefix(&vocab), |p| Ok(Some(p)))? {
-            qualify(&mut body, &prefix, &vocab, false);
-        }
+        let names = Names::new(&vocab)?;
+        let prefix = routes.schema().and_then(|circle| names.prefix(circle));
+        names.qualify(&mut body, prefix)?;
         let ask = [Stmt::Ask { body, pos }];
         dl::check(&ask, &vocab, &vocab).map_err(|e| Error::new(e.show(program)))?;
         let [Stmt::Ask { body, .. }] = &ask else {
@@ -411,138 +530,87 @@ pub(super) async fn apply_program(
     Ok(result)
 }
 
-fn before(program: &str, pos: dl::Pos) -> &str {
-    let start: usize = program
-        .split_inclusive('\n')
-        .take(pos.line - 1)
-        .map(str::len)
-        .sum();
-    let end = program[start..]
-        .char_indices()
-        .nth(pos.col - 1)
-        .map_or(program.len(), |(i, _)| start + i);
-    &program[..end]
+async fn handoff_step(tx: &mut Tx, actor: &Actor, args: &[Value]) -> Result<Value> {
+    crate::handoffs::dispatch(tx, actor, args)
+        .await
+        .map_err(|e| match e {
+            crate::AppError::Client(status, msg) => Error(status, msg.into()),
+            _ => Error(StatusCode::INTERNAL_SERVER_ERROR, "Dispatch failed".into()),
+        })?;
+    Ok(json!({"statements":1}))
 }
 
-#[allow(clippy::too_many_arguments)]
+async fn change_policy(
+    tx: &mut Tx,
+    actor: &Actor,
+    circle: &str,
+    change: &dl::Lit,
+) -> Result<Value> {
+    use sha2::{Digest, Sha256};
+    let args = tuple(change)?;
+    let (revision, policy) = circle_policy(actor, circle, &change.pred, &args)?;
+    // The expected revision is part of the change, so a repeated change is a replay.
+    let key = Sha256::digest(json!([circle, change.pred, args]).to_string());
+    sqlx::query_scalar(
+        "select graph.apply_circle_policy($1,$2,$3,$4) || jsonb_build_object('statements',1)",
+    )
+    .bind(revision)
+    .bind(format!("program:{key:x}"))
+    .bind(policy)
+    .bind(circle)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db_error)
+}
+
 async fn write_program(
     tx: &mut Tx,
     actor: &Actor,
     program: &str,
     mut statements: Vec<Stmt>,
-    circle: Option<&str>,
-    private: bool,
-    source_key: Option<&str>,
-    local_prefix: &mut Option<String>,
+    routes: &Routes,
 ) -> Result<Value> {
-    if statements.is_empty() || statements.len() > 4096 {
-        return Err(Error::new("Expected 1 to 4096 Datalog statements"));
-    }
-    let scopes;
-    let generated;
-    let (circle, source_key) = if let Some(key) = source_key {
-        if key.trim().is_empty() || key.starts_with("legacy:") || key.len() > 512 {
-            return Err(Error::new("Invalid source key"));
-        }
-        (
-            circle.ok_or_else(|| Error::new("Specify circle with sourceKey"))?,
-            key,
-        )
-    } else {
-        use sha2::{Digest, Sha256};
-        if private {
-            return Err(Error::new("Private writes require circle and sourceKey"));
-        }
-        scopes = sqlx::query_as::<_,(String,String)>(
-            "select s->>'circle',s->>'namespace' from jsonb_array_elements(graph.ontology_edit_scopes()) s
-             where ($1::text is null or s->>'circle'=$1) and datalog.can_declare(s->>'circle')"
-        ).bind(circle).fetch_all(&mut **tx).await.map_err(db_error)?;
-        let [(target, ns)] = scopes.as_slice() else {
-            return Err(Error::new(
-                "Specify one authorized circle with schema access",
-            ));
-        };
-        *local_prefix = Some(format!("{ns}_"));
-        for stmt in &mut statements {
-            let Stmt::Clause(c) = stmt else {
-                return Err(Error::new("Short form accepts facts and rules only"));
-            };
-            if c.head.pred.starts_with("hub_") {
-                return Err(Error::new("Reserved Hub predicate"));
-            }
-        }
-        generated = format!("program:{:x}", Sha256::digest(program.as_bytes()));
-        (target.as_str(), generated.as_str())
-    };
-    if let [Stmt::Clause(c)] = statements.as_slice()
-        && c.body.is_empty()
-        && matches!(
-            c.head.pred.as_str(),
-            "hub_circle_create" | "hub_circle_member" | "hub_circle_revoke"
-        )
-    {
-        if private {
-            return Err(Error::new("Circle policy cannot be private"));
-        }
-        let Value::Array(args) = tuple(&c.head)? else {
-            return Err(Error::new("Invalid circle policy tuple"));
-        };
-        let (revision, policy) = circle_policy(actor, circle, &c.head.pred, &args)?;
-        return sqlx::query_scalar(
-            "select graph.apply_circle_policy($1,$2,$3,$4) ||
-            jsonb_build_object('sourceKey',$2::text,'statements',1)",
-        )
-        .bind(revision)
-        .bind(source_key)
-        .bind(policy)
-        .bind(circle)
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(db_error);
-    }
-    let owner = private.then_some(actor.id.as_str());
-    let authorized: bool = sqlx::query_scalar("select graph.writable(array[$1],$1)")
-        .bind(circle)
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(db_error)?;
-    if !authorized {
-        return Err(Error(
-            StatusCode::FORBIDDEN,
-            "Circle write access required".into(),
-        ));
-    }
-    sqlx::query("select pg_advisory_xact_lock(hashtext('datalog.write'),hashtext($1))")
-        .bind(circle)
-        .execute(&mut **tx)
-        .await
-        .map_err(db_error)?;
-    if let [Stmt::Clause(c)] = statements.as_slice()
-        && c.body.is_empty()
-        && c.head.pred == "hub_handoff_step"
-    {
-        if !private {
-            return Err(Error::new("Dispatch requires a private assertion"));
-        }
-        let args = tuple(&c.head)?;
-        crate::handoffs::dispatch(tx, actor, circle, source_key, args.as_array().unwrap())
-            .await
-            .map_err(|e| match e {
-                crate::AppError::Client(status, msg) => Error(status, msg.into()),
-                _ => Error(StatusCode::INTERNAL_SERVER_ERROR, "Dispatch failed".into()),
-            })?;
-        return Ok(json!({"sourceKey":source_key,"statements":1}));
-    }
     let old = catalog(tx)
         .await
         .map_err(|_| Error::new("Invalid catalog"))?;
-
-    if let Some(prefix) = local_prefix {
-        for stmt in &mut statements {
-            if let Stmt::Clause(c) = stmt {
-                qualify(std::slice::from_mut(&mut c.head), prefix, &old, true);
-                qualify(&mut c.body, prefix, &old, true);
+    let schema = routes.schema();
+    let mut names = Names::new(&old)?;
+    let target = |s: &Stmt| match s {
+        Stmt::Clause(c) if c.body.is_empty() => routes.of(&c.head),
+        Stmt::RetractFact(lit) => routes.of(lit),
+        _ => schema,
+    };
+    // Private facts may use names that the rest of the program introduces, so they come last.
+    for private in [false, true] {
+        for s in &mut statements {
+            let circle = target(s);
+            if circle.is_none() != private {
+                continue;
             }
+            let prefix = circle.and_then(|c| names.prefix(c)).map(str::to_owned);
+            let prefix = prefix.as_deref();
+            match s {
+                Stmt::Decl(d) => {
+                    d.name = names.find_or_new(&d.name, prefix)?;
+                    names.local.insert(d.name.clone());
+                    for ty in d.places.iter_mut().filter_map(|p| p.ty.as_mut()) {
+                        if !dl::TYPES.contains(&ty.as_str()) {
+                            *ty = names.find_or_new(ty, prefix)?;
+                        }
+                    }
+                }
+                Stmt::Clause(c) => {
+                    c.head.pred = names.find_or_new(&c.head.pred, prefix)?;
+                    names.local.insert(c.head.pred.clone());
+                }
+                Stmt::RetractFact(lit) => lit.pred = names.find_or_new(&lit.pred, prefix)?,
+                _ => {}
+            }
+        }
+    }
+    for s in &mut statements {
+        if let Stmt::Clause(c) = s {
+            names.qualify(&mut c.body, schema.and_then(|circle| names.prefix(circle)))?;
         }
     }
     let mut vocab = dl::declared(&statements, &old);
@@ -553,11 +621,7 @@ async fn write_program(
     for statement in &statements {
         match statement {
             Stmt::Decl(d)
-                if !(private
-                    || d.input
-                    || d.public
-                    || d.readers.is_some()
-                    || d.writers.is_some()) =>
+                if !(d.input || d.public || d.readers.is_some() || d.writers.is_some()) =>
             {
                 dependencies.extend(
                     d.places
@@ -567,7 +631,7 @@ async fn write_program(
                 );
             }
             Stmt::Clause(c) if c.body.is_empty() => facts.push((&c.head, false)),
-            Stmt::Clause(c) if !private => {
+            Stmt::Clause(c) => {
                 dependencies.extend(
                     dl::deep(&c.body)
                         .into_iter()
@@ -581,18 +645,30 @@ async fn write_program(
                     .push(dl::print_clause(c));
             }
             Stmt::RetractFact(lit) => facts.push((lit, true)),
-            _ => {
-                return Err(Error::new(
-                    "Use scoped declarations, rules and facts. Private programs only accept facts.",
-                ));
-            }
+            _ => return Err(Error::new("Use declarations, rules and facts")),
         }
     }
-    let new_schema = vocab.0.len() > old.0.len() || !clauses.is_empty();
-    if private && new_schema {
-        return Err(Error::new("Declare predicates before adding private facts"));
+    if let Some((object, _)) = routes.objects.iter().find(|(object, _)| {
+        !facts
+            .iter()
+            .any(|(f, _)| matches!(f.args.first(), Some(Term::Val(v)) if v.to_json() == *object))
+    }) {
+        return Err(Error::new(format!(
+            "in_circle picks the circle of new facts and does not move an object: no fact about {object}"
+        )));
     }
-    if new_schema {
+    let shared: BTreeSet<&str> = facts
+        .iter()
+        .filter_map(|(f, _)| routes.of(f))
+        .chain(schema)
+        .collect();
+    for circle in shared {
+        lock(tx, circle).await?;
+    }
+    if vocab.0.len() > old.0.len() || !clauses.is_empty() {
+        let circle = schema.ok_or_else(|| {
+            Error::new("New predicates and rules need one circle: add in_circle(_, \"circle\")")
+        })?;
         // A visible rule or type must never mention a name hidden from one of its readers.
         let dependencies: Vec<&str> = dependencies.into_iter().collect();
         let unsafe_dependency: bool = sqlx::query_scalar(
@@ -609,10 +685,19 @@ async fn write_program(
         if unsafe_dependency {
             return Err(Error::new("Hidden dependency in declaration"));
         }
+        declare(tx, circle, &old, &mut vocab).await?;
     }
-    declare(tx, circle, &old, &mut vocab).await?;
+    // A private fact is stored under the circle of its predicate, which decides who may use the name.
+    let homes: HashMap<i64, String> =
+        sqlx::query_as("select id,writer_circle from datalog.predicate")
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(db_error)?
+            .into_iter()
+            .collect();
     let mut keys = HashSet::new();
-    let mut changes = vec![];
+    let mut changes = BTreeMap::<(String, bool), Vec<Value>>::new();
+    let mut private = 0;
     for (lit, retract) in facts {
         let pred = vocab
             .get(&lit.pred)
@@ -620,15 +705,23 @@ async fn write_program(
         if !pred.clauses.is_empty() || clauses.contains_key(&pred.name) {
             return Err(Error::new("Derived predicates cannot be asserted"));
         }
+        let circle = routes.of(lit);
         let args = tuple(lit)?;
         let mut key = args.clone();
         if pred.one {
-            key.as_array_mut().expect("tuple").pop();
+            key.pop();
         }
-        if !keys.insert((pred.id, key)) {
+        if !keys.insert((pred.id, circle, key)) {
             return Err(Error::new("Only one change per fact key in a program"));
         }
-        changes.push(json!({"predicate":pred.id,"args":args,"one":pred.one,"retract":retract}));
+        private += usize::from(circle.is_none());
+        let home = circle
+            .or_else(|| homes.get(&pred.id).map(String::as_str))
+            .ok_or_else(|| Error::new("Unknown predicate"))?;
+        changes
+            .entry((home.into(), circle.is_none()))
+            .or_default()
+            .push(json!({"predicate":pred.id,"args":args,"one":pred.one,"retract":retract}));
     }
     if clauses
         .keys()
@@ -638,15 +731,45 @@ async fn write_program(
             "An existing base predicate cannot become a rule",
         ));
     }
-    rules(tx, &vocab, clauses, circle).await?;
-    write_facts(tx, changes, circle, owner, source_key).await?;
+    let new_schema = vocab.0.len() > old.0.len() || !clauses.is_empty();
+    if let Some(circle) = schema {
+        rules(tx, &vocab, clauses, circle).await?;
+    }
+    for ((circle, personal), changes) in changes {
+        if personal {
+            lock(tx, &circle).await?;
+        }
+        let owner = personal.then_some(actor.id.as_str());
+        write_facts(tx, changes, &circle, owner).await?;
+    }
     if new_schema {
         let catalog = catalog(tx)
             .await
             .map_err(|_| Error::new("Invalid stored declarations"))?;
         schema::build(catalog).map_err(|_| Error::new("Invalid generated GraphQL schema"))?;
     }
-    Ok(json!({"sourceKey":source_key,"statements":statements.len()}))
+    Ok(json!({"statements":statements.len(),"private":private}))
+}
+
+/// Checks the write grant and serializes writers of one circle.
+async fn lock(tx: &mut Tx, circle: &str) -> Result<()> {
+    let authorized: bool = sqlx::query_scalar("select graph.writable(array[$1],$1)")
+        .bind(circle)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db_error)?;
+    if !authorized {
+        return Err(Error(
+            StatusCode::FORBIDDEN,
+            "Circle write access required".into(),
+        ));
+    }
+    sqlx::query("select pg_advisory_xact_lock(hashtext('datalog.write'),hashtext($1))")
+        .bind(circle)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_error)?;
+    Ok(())
 }
 
 // Owner-only seed. The source schema and all rules use the ordinary Datalog compiler.
@@ -701,19 +824,4 @@ pub(crate) async fn refresh_graph(tx: &mut Tx) -> anyhow::Result<u64> {
         .fetch_one(&mut **tx)
         .await?;
     Ok(changes.try_into()?)
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn a_final_query_is_cut_at_its_position() {
-        for (write, ask) in [
-            ("a(1).", " ?- a(X)."),
-            ("a(\"é\").\n  b(2).", "\n  ?- b(X)."),
-        ] {
-            let program = format!("{write}{ask}");
-            let pos = dl::parse(&program).unwrap().last().unwrap().pos();
-            assert_eq!(super::before(&program, pos).trim_end(), write);
-        }
-    }
 }

@@ -1,5 +1,3 @@
-import { randomUUID } from 'node:crypto';
-
 const handoffId = /^[0-9A-HJKMNP-TV-Z]{1,27}$/i;
 const threadRef = /^codex:\/\/threads\/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/;
 const providerId = /^[a-zA-Z0-9:_.-]{1,128}$/;
@@ -49,25 +47,23 @@ export async function dispatchHandoff(id, { read_datalog, write_datalog, send, r
   if (typeof id !== 'string' || !handoffId.test(id)) throw new Error('A canonical Hub handoff ID is required');
   id = id.toLowerCase();
   const result = toolPayload(await read_datalog({
-    program: `?- hub_dispatch(${JSON.stringify(id)},State,Destination,Circle).`, limit: 2
+    program: `?- hub_dispatch(${JSON.stringify(id)},State,Destination,_).`
   }));
   if (result?.truncated !== false || result.rows?.length !== 1 || !Array.isArray(result.rows[0])) {
     throw new Error('Hub handoff destination is unavailable');
   }
-  let [[state, destination, circle]] = result.rows;
+  let [[state, destination]] = result.rows;
   const threadId = typeof destination === 'string' && threadRef.exec(destination)?.[1];
-  if (!states.has(state) || !threadId || typeof circle !== 'string' || !circle) {
+  if (!states.has(state) || !threadId) {
     throw new Error('Hub handoff destination is unavailable');
   }
   if (['acknowledged', 'completed', 'released'].includes(state)) return { id, state };
   async function advance(transition, proof = '') {
-    const sourceKey = `handoff:${id}:${transition}${transition === 'claim' ? ':' + randomUUID() : ''}`;
     const terms = [id, destination, transition, proof].map(value => JSON.stringify(value));
     const reply = toolPayload(await write_datalog({
-      program: `hub_handoff_step(${terms.join(',')}).`, private: true, sourceKey, circle,
-      claim: { why: `Record handoff ${transition} for ${id}.` }
+      program: `hub_handoff_step(${terms.join(',')}).`
     }));
-    if (reply?.sourceKey !== sourceKey || reply.statements !== 1) {
+    if (reply?.statements !== 1) {
       throw new Error(`Hub did not confirm handoff ${transition}`);
     }
   }
