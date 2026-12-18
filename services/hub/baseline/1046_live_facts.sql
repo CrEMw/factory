@@ -9,20 +9,28 @@ CREATE FUNCTION datalog.reconcile_graph() RETURNS bigint
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     removed bigint;
-    added bigint;
+    additions datalog.graph_rows[];
 BEGIN
     UPDATE datalog.graph_epoch SET singleton=true;
-    DELETE FROM datalog.fact f WHERE starts_with(f.source_key,'legacy:graph:')
-      AND NOT EXISTS (SELECT FROM datalog.graph_rows r WHERE r.predicate=f.predicate
-        AND r.source_key=f.source_key AND r.args=f.args AND r.circle_labels=f.circle_labels
-        AND r.writer_circle=f.writer_circle AND r.private_owner IS NOT DISTINCT FROM f.private_owner);
-    GET DIAGNOSTICS removed = ROW_COUNT;
-    INSERT INTO datalog.fact(predicate,args,circle_labels,writer_circle,private_owner,source_key)
-        TABLE datalog.graph_rows EXCEPT
+    -- Read the classified source once. Both differences use the same snapshot.
+    -- Insert only after retiring old values of functional predicates.
+    WITH live AS MATERIALIZED (TABLE datalog.graph_rows),
+    retired AS (
+        DELETE FROM datalog.fact f WHERE starts_with(f.source_key,'legacy:graph:')
+          AND NOT EXISTS (SELECT FROM live r WHERE r.predicate=f.predicate
+            AND r.source_key=f.source_key AND r.args=f.args AND r.circle_labels=f.circle_labels
+            AND r.writer_circle=f.writer_circle AND r.private_owner IS NOT DISTINCT FROM f.private_owner)
+        RETURNING 1
+    ), missing AS (
+        TABLE live EXCEPT
         SELECT predicate,args,circle_labels,writer_circle,private_owner,source_key
-        FROM datalog.fact WHERE starts_with(source_key,'legacy:graph:');
-    GET DIAGNOSTICS added = ROW_COUNT;
-    RETURN removed + added;
+        FROM datalog.fact WHERE starts_with(source_key,'legacy:graph:')
+    )
+    SELECT (SELECT count(*) FROM retired), ARRAY(SELECT ROW(m.*)::datalog.graph_rows FROM missing m)
+    INTO removed, additions;
+    INSERT INTO datalog.fact(predicate,args,circle_labels,writer_circle,private_owner,source_key)
+        SELECT * FROM unnest(additions);
+    RETURN removed + cardinality(additions);
 END
 $$;
 REVOKE ALL ON FUNCTION datalog.reconcile_graph() FROM PUBLIC, hub, hub_web;
