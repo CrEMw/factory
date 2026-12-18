@@ -38,7 +38,7 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
          insert into graph.circle_ontology(circle,namespace) values ('home','factory');
          insert into graph.circle_member(circle,principal,can_write,can_schema) values
             ('home','user:alice',true,true), ('team','user:alice',true,false),
-            ('home','user:bob',false,false);
+            ('home','user:bob',false,false),('home','user:carol',true,false);
          update graph.node n set circle_labels=array[m.scope], writer_circle=m.scope
          from graph.ticket g join public.tickets t on t.seq=g.ticket_seq
          join (values ('a','home'),('b','home'),('c','team')) m(code,scope) using(code)
@@ -293,6 +293,7 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
     .await?;
     assert_eq!(internal, 0);
     tx.commit().await?;
+    check_plan(&hub, &db, &owner).await?;
     for (user, total) in [("alice", 3), ("bob", 2)] {
         for path in [
             "/api/ticket-page",
@@ -449,5 +450,104 @@ async fn owner_dispatch_survives_conversion() -> anyhow::Result<()> {
     sqlx::query(&format!("drop database {database} with (force)"))
         .execute(&admin)
         .await?;
+    Ok(())
+}
+
+async fn check_plan(
+    hub: &axum::Router,
+    db: &sqlx::PgPool,
+    owner: &sqlx::PgPool,
+) -> anyhow::Result<()> {
+    use crate::scoped_domain_pg_tests::call;
+    use serde_json::json;
+    let input = json!({"effort_sp":3,"aggressive_hd":2,"safe_hd":4});
+    let path = "/api/tickets/a/estimate";
+    assert!(
+        !call(hub, "bob", "human", "PUT", path, input.clone())
+            .await
+            .0
+            .is_success()
+    );
+    for (verb, url, data) in [
+        ("PUT", path, input.clone()),
+        (
+            "PUT",
+            "/api/tickets/a/wsjf",
+            json!({"business_value":5,"time_criticality":3,"risk_opportunity":1}),
+        ),
+        ("POST", "/api/scopes", json!({"root":"a"})),
+    ] {
+        let (status, result) = call(hub, "alice", "human", verb, url, data).await;
+        assert!(status.is_success(), "{url} {status} {result}");
+    }
+    let replay = call(hub, "alice", "human", "PUT", path, input).await;
+    assert_eq!(replay.0, 200, "{replay:?}");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from plan.ticket_estimate")
+            .fetch_one(owner)
+            .await?,
+        1
+    );
+    let today = chrono::Utc::now().date_naive();
+    assert!(crate::plan::recompute_dirty(db, today).await? > 0);
+    let (status, plan) = call(hub, "alice", "human", "GET", "/api/plan/a", Value::Null).await;
+    assert_eq!(status, 200, "{plan}");
+    assert_eq!(plan["source"], "stored", "{plan}");
+    let query = || {
+        call(
+            hub,
+            "alice",
+            "human",
+            "POST",
+            super::READ_PATH,
+            json!({"program":"?- hub_wsjf(_,S)."}),
+        )
+    };
+    let before = query().await.1;
+    assert_eq!(before["rows"], json!([[300]]), "{before}");
+    let approve = "/api/plan/a/baseline";
+    let args = json!({"accept_defaults":true});
+    assert_eq!(
+        call(hub, "alice", "agent", "POST", approve, args.clone())
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        call(hub, "alice", "human", "POST", approve, args.clone())
+            .await
+            .0,
+        403
+    );
+    let (status, result) = call(hub, "carol", "human", "POST", approve, args).await;
+    assert_eq!(status, 201, "{result}");
+    let (status, result) = call(hub, "alice", "human", "PUT", path, json!({"effort_sp":5})).await;
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from plan.ticket_estimate where valid_to is not null"
+        )
+        .fetch_one(owner)
+        .await?,
+        1
+    );
+    assert!(crate::plan::recompute_dirty(db, today).await? > 0);
+    assert_eq!(crate::plan::recompute_dirty(db, today).await?, 0);
+    assert_eq!(query().await.1["rows"], json!([[180]]));
+    let (status, graph) = call(
+        hub,
+        "alice",
+        "human",
+        "POST",
+        super::PATH,
+        json!({"operation":"query","request":{"query":"{hubWsjf {score}}"}}),
+    )
+    .await;
+    assert_eq!(status, 200, "{graph}");
+    assert_eq!(
+        graph["data"]["hubWsjf"][0]["score"].as_f64(),
+        Some(180.0),
+        "{graph}"
+    );
     Ok(())
 }

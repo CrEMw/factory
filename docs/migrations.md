@@ -135,7 +135,13 @@ and event stream with distinct accounts, including an owner and a denied reader.
 Test a native write and replay its source key. Compare table counts, identifiers,
 evidence and private captures against the source before discarding the restore.
 
-The copy serves Datalog and the generated read and subscription schema. Legacy
-forms, planner workers, synchronization jobs and operator reclassification cannot
-write to it. Do not switch a live database until their replacements and reverse
-replay have been tested. Discarding the copy loses any writes made only there.
+The copy serves Datalog and the generated read and subscription schema.
+Existing handoffs can advance through acknowledgement. The planning adapters
+accept estimates, delay inputs, scopes and baseline approvals. The planner
+uses the same queue counters and scheduling code against the converted views.
+Isolate the restore from external callers and message delivery.
+
+Ticket editing, new handoffs, source synchronization and operator
+reclassification still require their original writers. Do not switch a live
+database until these clients and reverse replay have been tested. Discarding
+the copy loses any writes made only there.

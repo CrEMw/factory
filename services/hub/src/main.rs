@@ -692,7 +692,7 @@ async fn scoped_legacy(
         .await)
 }
 
-fn domain_reads() -> Router<PgPool> {
+fn domain_api() -> Router<PgPool> {
     Router::new()
         .route("/api/tickets", get(list_tickets))
         .route("/api/tickets/{code}", get(get_ticket))
@@ -718,18 +718,18 @@ fn domain_reads() -> Router<PgPool> {
         .route("/api/documents", get(list_documents))
         .route("/api/documents/{*path}", get(documents::get_document))
         .route("/api/meetings/{series}/{occurrence}", get(meetings::detail))
-}
-
-fn legacy_api() -> Router<PgPool> {
-    domain_reads()
-        .route("/api/tickets", post(create_ticket))
-        .route("/api/tickets/{code}", patch(update_ticket))
-        .route("/api/tickets/{code}/fields", post(people::set_fields))
         .route("/api/tickets/{code}/estimate", put(plan::put_estimate))
         .route("/api/tickets/{code}/wsjf", put(plan::put_wsjf))
         .route("/api/scopes", post(plan::create_scope))
         .route("/api/scopes/{root}", put(plan::update_scope))
         .route("/api/plan/{root}/baseline", post(plan::approve))
+}
+
+fn legacy_api() -> Router<PgPool> {
+    domain_api()
+        .route("/api/tickets", post(create_ticket))
+        .route("/api/tickets/{code}", patch(update_ticket))
+        .route("/api/tickets/{code}/fields", post(people::set_fields))
         .route("/api/people", post(people::create_person))
         .route(
             "/api/people/logins",
@@ -943,8 +943,10 @@ async fn run() -> anyhow::Result<()> {
         "graph circle policy is missing or invalid"
     );
     let native = migrations::native(&db).await?;
-    if scope_ready && !native {
-        seed::sync_scoped_ticket_readiness(&db).await?;
+    if scope_ready {
+        if !native {
+            seed::sync_scoped_ticket_readiness(&db).await?;
+        }
         // Scope plans are recomputed every 5 s from the plan.dirty queue and at 00:05 installation local time, as the
         // plan service actor (migration 1038).
         plan::spawn(db.clone());
@@ -956,8 +958,8 @@ async fn run() -> anyhow::Result<()> {
         .with_context(|| format!("bind {addr}"))?;
     tracing::info!(%addr, version = env!("CARGO_PKG_VERSION"), "hub listening");
     if native {
-        // A converted copy cannot run legacy writers or subscribe to production sources.
-        let reads = domain_reads().route_layer(axum::middleware::from_fn_with_state(
+        // Only mount converted adapters. External synchronization stays offline.
+        let reads = domain_api().route_layer(axum::middleware::from_fn_with_state(
             db.clone(),
             scoped_legacy,
         ));

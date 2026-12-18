@@ -176,6 +176,18 @@ replay subsequent native changes back into the previous writer. Until then keep 
 clients on the original contract. Rolling back the image preserves the native tables but
 an older server cannot serve new native data.
 
+## Planning and dispatch
+
+Migration 1047 projects the initiating user’s active handoff destination and
+delivery state as `hub_dispatch(H,State,Destination,Circle)`. See
+[dispatch and retries](configuration.md#cross-session-handoffs).
+
+Migration 1048 publishes the current story points as `hub_effort(T,P)` and
+the three delay inputs as `hub_delay(T,B,C,O)`. The read-only rule
+`hub_wsjf(T,S)` returns the planning score in hundredths when both inputs
+are present. The same value is available in GraphQL through `hubWsjf`.
+No calculated score is stored. The planning forms still edit the inputs.
+
 ## Circle ownership
 
 Read `?- hub_policy_revision(R).` with MCP `read_datalog`. Send one ground fact per

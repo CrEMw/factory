@@ -299,6 +299,7 @@ services/hub/baseline/1044_node_kind_visible.sql
 services/hub/baseline/1045_edge_endpoint_visible.sql
 services/hub/baseline/1046_live_facts.sql
 services/hub/baseline/1047_dispatch.sql
+services/hub/baseline/1048_plan_facts.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/examples/transcripts.dl

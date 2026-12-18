@@ -33,6 +33,20 @@ SELECT c.oid, n.nspname, c.relname, format('%I.%I',n.nspname,c.relname) AS src,
        NULL::bigint AS pred, NULL::text AS decode
 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
 WHERE n.nspname IN ('graph','public','plan','sync','mailbox') AND c.relkind='r';
+-- Retain the source checks and column defaults for the planning adapters.
+CREATE TEMP TABLE plan_layout ON COMMIT DROP AS
+SELECT l.src,l.relname,
+    (SELECT string_agg(format('ALTER VIEW %s ALTER COLUMN %I SET DEFAULT %s;',l.src,a.attname,
+            pg_get_expr(d.adbin,d.adrelid)),' ')
+        FROM pg_attrdef d JOIN pg_attribute a ON (a.attrelid,a.attnum)=(d.adrelid,d.adnum)
+        WHERE d.adrelid=l.oid) AS defaults,
+    (SELECT string_agg(format('(%s) IS NOT FALSE',pg_get_expr(conbin,conrelid)),' AND ')
+        FROM pg_constraint WHERE conrelid=l.oid AND contype='c') AS checks,
+    (SELECT string_agg(format('%I IS NOT NULL',attname),' AND ') FROM pg_attribute
+        WHERE attrelid=l.oid AND attnum>0 AND NOT attisdropped AND attnotnull) AS required,
+    (SELECT string_agg(format('CASE WHEN x.%1$I IS NULL THEN ''0'' ELSE ''1''||x.%1$I::text END',attname),',' ORDER BY attnum)
+        FROM pg_attribute WHERE attrelid=l.oid AND attnum>0 AND NOT attisdropped) AS encode
+FROM layout l WHERE nspname='plan' AND relname IN ('ticket_estimate','ticket_wsjf','scope','baseline','current','fever_point','dirty');
 
 -- Internal tuples include sensitive data. Import without emitting a second
 -- public change stream. The original source journals are imported as relations.
@@ -121,6 +135,20 @@ $copy$;
 ALTER TABLE datalog.predicate ENABLE TRIGGER record_event;
 ALTER TABLE datalog.fact ENABLE TRIGGER record_event;
 ANALYZE datalog.fact;
+-- Evaluate the common node-kind membership once. Retain the full meeting
+-- checks and every restrictive policy. A custom node_readable keeps its body.
+UPDATE layout SET allow_read=$access$
+    CASE WHEN kind IN ('meeting_series','meeting','transcript')
+         THEN graph.node_readable(account,kind,id,key,circle_labels)
+         ELSE graph.fact_visible(circle_labels) AND (account,kind) IN
+              (SELECT k.account,k.kind FROM graph.node_kind k
+               WHERE k.account=(SELECT public.instance_account()) AND graph.visible(k.circle_labels))
+    END
+$access$
+WHERE src='graph.node' AND allow_read='(graph.node_readable(account, kind, id, key, circle_labels))'
+  AND (SELECT md5(prosrc) FROM pg_proc WHERE oid='graph.node_readable(text,text,bigint,text,text[])'::regprocedure)
+      ='c148576899beb2f267f61a5aae4ba587';
+
 -- The original ticket_scope predicate tests one ticket at a time. Compute
 -- exactly the same visible ticket set once instead of rescanning every node
 -- in every ticket check. Do not overwrite any installation-specific policy.
@@ -145,6 +173,7 @@ DO $replace$
 DECLARE
     r record;
     condition text;
+    plan_view text := pg_get_viewdef('datalog.plan_rows'::regclass);
     dispatch_view text := pg_get_viewdef('datalog.dispatch_rows'::regclass);
     edge_view text := pg_get_viewdef('graph.edge_v'::regclass);
     baseline_view text := pg_get_viewdef('plan.baseline_live'::regclass);
@@ -153,7 +182,7 @@ BEGIN
     -- Fail on any unrecognized dependency. Never cascade to client objects.
     DROP POLICY audience ON datalog.fact;
     DROP POLICY read ON datalog.event;
-    DROP VIEW datalog.graph_rows, datalog.dispatch_rows, datalog.graph_input, graph.edge_v, plan.baseline_live, plan.flow_stream_live;
+    DROP VIEW datalog.graph_rows, datalog.plan_rows, datalog.dispatch_rows, datalog.graph_input, graph.edge_v, plan.baseline_live, plan.flow_stream_live;
     ALTER TABLE datalog.fact DROP CONSTRAINT fact_writer_circle_fkey;
     ALTER TABLE datalog.predicate DROP CONSTRAINT predicate_writer_circle_fkey;
     DROP FUNCTION graph.check_property(graph.property_definition,jsonb),
@@ -180,6 +209,9 @@ BEGIN
         END IF;
         EXECUTE format('GRANT SELECT ON %s TO hub',r.src);
     END LOOP;
+    EXECUTE 'CREATE VIEW datalog.plan_rows WITH (security_invoker=true) AS '||plan_view;
+    REVOKE ALL ON datalog.plan_rows FROM PUBLIC,hub_web;
+    GRANT SELECT ON datalog.plan_rows TO hub;
     EXECUTE 'CREATE VIEW datalog.dispatch_rows WITH (security_invoker=true) AS '||dispatch_view;
     REVOKE ALL ON datalog.dispatch_rows FROM PUBLIC,hub_web;
     GRANT SELECT ON datalog.dispatch_rows TO hub;
@@ -263,7 +295,8 @@ WHERE e.account=public.instance_account() AND e.segment_index >= 0 AND e.segment
 CREATE VIEW datalog.graph_rows WITH (security_invoker = true) AS
 SELECT p.id AS predicate,i.args,i.labels AS circle_labels,i.writer_circle,i.private_owner,i.source_key
 FROM datalog.graph_input i JOIN datalog.predicate p ON p.name=i.name AND p.managed
-UNION ALL TABLE datalog.dispatch_rows;
+UNION ALL TABLE datalog.dispatch_rows
+UNION ALL TABLE datalog.plan_rows;
 REVOKE ALL ON datalog.graph_input,datalog.graph_rows FROM PUBLIC,hub_web;
 GRANT SELECT ON datalog.graph_input,datalog.graph_rows TO hub;
 
@@ -494,3 +527,173 @@ END
 $$;
 REVOKE ALL ON FUNCTION datalog.advance_dispatch(bigint,text,text,text,jsonb) FROM PUBLIC,hub_web;
 GRANT EXECUTE ON FUNCTION datalog.advance_dispatch(bigint,text,text,text,jsonb) TO hub;
+
+-- Checked relations are writable only from the corresponding domain trigger.
+-- Reuse the migration encoder so dates, arrays and bytea have identical round trips.
+DO $plan$
+DECLARE
+    r record;
+BEGIN
+    FOR r IN TABLE plan_layout LOOP
+        IF r.defaults IS NOT NULL THEN EXECUTE r.defaults; END IF;
+        EXECUTE format('CREATE FUNCTION datalog.encode_plan(x %s) RETURNS jsonb
+            LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $body$
+            BEGIN
+                IF NOT (SELECT %s AND %s FROM (SELECT (x).*) v) THEN
+                    RAISE EXCEPTION ''invalid planning tuple'' USING ERRCODE=''23514'';
+                END IF;
+                RETURN jsonb_build_array(%s);
+            END $body$',r.src,r.required,r.checks,r.encode);
+        EXECUTE format('REVOKE ALL ON FUNCTION datalog.encode_plan(%s) FROM PUBLIC,hub,hub_web',r.src);
+    END LOOP;
+END
+$plan$;
+
+CREATE FUNCTION datalog.store_plan(rel text, keys text[], terms jsonb)
+RETURNS void LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
+DECLARE
+    pid bigint;
+    scope text;
+BEGIN
+    SELECT id,writer_circle INTO STRICT pid,scope FROM datalog.predicate
+        WHERE name='internal_plan_'||rel AND internal;
+    DELETE FROM datalog.fact f WHERE f.predicate=pid AND NOT EXISTS (
+        SELECT FROM unnest(keys) WITH ORDINALITY AS k(value,pos)
+        WHERE f.args->>(pos::integer-1) IS DISTINCT FROM '1'||value
+    );
+    INSERT INTO datalog.fact(predicate,args,circle_labels,writer_circle,source_key)
+        VALUES(pid,terms,ARRAY[scope],scope,'legacy:internal:plan.'||rel||':1');
+END
+$$;
+REVOKE ALL ON FUNCTION datalog.store_plan(text,text[],jsonb) FROM PUBLIC,hub,hub_web;
+
+CREATE OR REPLACE FUNCTION plan.flush(p_account text DEFAULT NULL,p_root bigint DEFAULT NULL,p_done bigint DEFAULT NULL)
+RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+DECLARE
+    pending text[] := string_to_array(nullif(current_setting('plan.pending',true),''),',');
+    home text := public.instance_account();
+    root bigint;
+    d plan.dirty;
+BEGIN
+    IF p_root IS NOT NULL AND (NOT graph.planner() OR p_account IS DISTINCT FROM home) THEN
+        RAISE EXCEPTION 'planner required' USING ERRCODE='GRDEN';
+    END IF;
+    PERFORM set_config('plan.pending','',true);
+    PERFORM pg_advisory_xact_lock(hashtext('datalog.plan'),0);
+    FOR root IN SELECT DISTINCT split_part(k,'/',2)::bigint FROM unnest(pending || ARRAY[p_account||'/'||p_root]) k
+        WHERE k IS NOT NULL AND split_part(k,'/',1)=home ORDER BY 1 LOOP
+        SELECT * INTO d FROM plan.dirty WHERE account=home AND root_seq=root;
+        IF NOT FOUND THEN d := ROW(home,root,0,0,now()); END IF;
+        IF root=p_root THEN d.done := greatest(d.done,p_done); END IF;
+        IF home||'/'||root = ANY(pending) THEN
+            IF d.marked<=d.done THEN d.since:=now(); END IF;
+            d.marked:=d.marked+1;
+        END IF;
+        PERFORM datalog.store_plan('dirty',ARRAY[home,root::text],datalog.encode_plan(d));
+    END LOOP;
+END
+$$;
+
+CREATE FUNCTION datalog.authorize_plan() RETURNS trigger
+LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
+DECLARE
+    permitted boolean;
+BEGIN
+    PERFORM pg_advisory_xact_lock(hashtext('datalog.plan'),0);
+    NEW.account := public.instance_account();
+    IF TG_TABLE_NAME IN ('ticket_estimate','ticket_wsjf') THEN
+        permitted := graph.ticket_writable(NEW.ticket_seq);
+    ELSIF TG_TABLE_NAME IN ('scope','baseline') THEN
+        permitted := graph.home_visible() AND graph.ticket_writable(NEW.root_seq)
+            AND (TG_TABLE_NAME<>'baseline' OR plan.scope_within_root(NEW.root_seq));
+    ELSE
+        permitted := graph.planner() AND graph.ticket_visible(NEW.root_seq);
+    END IF;
+    IF NOT coalesce(permitted,false) THEN RAISE EXCEPTION 'plan write denied' USING ERRCODE='42501'; END IF;
+    RETURN NEW;
+END
+$$;
+
+CREATE FUNCTION datalog.save_plan() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+DECLARE
+    keys text[];
+    src text;
+    pid bigint;
+    prior record;
+    who text[];
+    metadata text[] := ARRAY['id','valid_from','valid_to','closed_by'];
+BEGIN
+    IF TG_TABLE_NAME IN ('ticket_estimate','ticket_wsjf') THEN
+        who := plan.require_actor(ARRAY['human','agent']);
+        NEW.actor := who[1];
+        NEW.actor_kind := who[2];
+        NEW.valid_from := now();
+        NEW.valid_to := NULL;
+        NEW.closed_by := NULL;
+        EXECUTE format('SELECT * FROM plan.%I WHERE account=$1 AND ticket_seq=$2 AND valid_to IS NULL',TG_TABLE_NAME)
+            INTO prior USING NEW.account,NEW.ticket_seq;
+        IF prior.id IS NOT NULL THEN
+            IF to_jsonb(prior)-metadata=to_jsonb(NEW)-metadata THEN RETURN prior; END IF;
+            prior.valid_to := NEW.valid_from;
+            prior.closed_by := NEW.actor;
+            EXECUTE format('SELECT datalog.store_plan($1,$2,datalog.encode_plan(jsonb_populate_record(NULL::plan.%I,$3)))',TG_TABLE_NAME)
+                USING TG_TABLE_NAME::text,ARRAY[prior.id::text],to_jsonb(prior);
+        END IF;
+    END IF;
+    IF TG_TABLE_NAME IN ('current','fever_point') THEN
+        keys := ARRAY[NEW.account,NEW.root_seq::text];
+        IF TG_TABLE_NAME='fever_point' THEN
+            keys := keys || ARRAY[NEW.day::text,NEW.buffer_key];
+        END IF;
+    ELSE
+        IF TG_OP='INSERT' THEN
+            EXECUTE format('SELECT coalesce(max(id),0)+1 FROM plan.%I',TG_TABLE_NAME) INTO NEW.id;
+        END IF;
+        keys := ARRAY[NEW.id::text];
+    END IF;
+    PERFORM datalog.store_plan(TG_TABLE_NAME,keys,datalog.encode_plan(NEW));
+    IF TG_OP='INSERT' AND TG_TABLE_NAME IN ('ticket_estimate','ticket_wsjf') THEN
+        SELECT 'legacy:graph:plan:'||n.scope_id INTO STRICT src
+        FROM graph.ticket t JOIN graph.node n ON n.id=t.node_id
+        WHERE (t.account,t.ticket_seq)=(NEW.account,NEW.ticket_seq);
+        SELECT id INTO STRICT pid FROM datalog.predicate
+        WHERE name=CASE WHEN TG_TABLE_NAME='ticket_estimate' THEN 'hub_effort' ELSE 'hub_delay' END AND managed;
+        DELETE FROM datalog.fact WHERE source_key=src AND predicate=pid;
+        INSERT INTO datalog.fact(predicate,args,circle_labels,writer_circle,private_owner,source_key)
+            SELECT * FROM datalog.plan_rows WHERE source_key=src AND predicate=pid;
+        PERFORM plan.mark_now(NEW.account,plan.roots_of(NEW.account,ARRAY[NEW.ticket_seq]));
+    ELSIF TG_TABLE_NAME IN ('scope','baseline') THEN
+        PERFORM plan.mark_now(NEW.account,ARRAY[NEW.root_seq]);
+    END IF;
+    RETURN NEW;
+END
+$$;
+REVOKE ALL ON FUNCTION datalog.authorize_plan(),datalog.save_plan() FROM PUBLIC,hub,hub_web;
+
+DO $views$
+DECLARE
+    r record;
+    events text;
+BEGIN
+    FOR r IN SELECT * FROM plan_layout WHERE relname<>'dirty' LOOP
+        events := 'INSERT';
+        IF r.relname='scope' THEN
+            events := 'INSERT OR UPDATE';
+            EXECUTE format('GRANT UPDATE(valid_to) ON %s TO hub',r.src);
+            CREATE TRIGGER c_version INSTEAD OF INSERT OR UPDATE ON plan.scope FOR EACH ROW
+                EXECUTE FUNCTION plan.version_guard('root_seq','human,agent');
+        ELSIF r.relname IN ('current','fever_point') THEN
+            EXECUTE format('CREATE TRIGGER b_service INSTEAD OF INSERT ON %s FOR EACH ROW
+                EXECUTE FUNCTION plan.service_guard()',r.src);
+        END IF;
+        EXECUTE format('CREATE TRIGGER a_auth INSTEAD OF %s ON %s FOR EACH ROW EXECUTE FUNCTION datalog.authorize_plan()',events,r.src);
+        EXECUTE format('CREATE TRIGGER d_store INSTEAD OF %s ON %s FOR EACH ROW EXECUTE FUNCTION datalog.save_plan()',events,r.src);
+        EXECUTE format('GRANT INSERT ON %s TO hub',r.src);
+    END LOOP;
+END
+$views$;
+CREATE TRIGGER b_scope INSTEAD OF INSERT ON plan.scope FOR EACH ROW EXECUTE FUNCTION plan.scope_guard();
+CREATE TRIGGER e_admission INSTEAD OF INSERT ON plan.scope FOR EACH ROW EXECUTE FUNCTION plan.check_project_scope();
+CREATE TRIGGER b_baseline INSTEAD OF INSERT ON plan.baseline FOR EACH ROW EXECUTE FUNCTION plan.baseline_guard();
+CREATE TRIGGER e_downstream INSTEAD OF INSERT ON plan.current FOR EACH ROW EXECUTE FUNCTION plan.current_dirty();

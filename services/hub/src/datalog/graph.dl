@@ -13,3 +13,8 @@ hub_precedes(X,Z) :- hub_precedes(X,Y), hub_edge(_,Y,"blocks",Z).
 
 decl hub_teams_total(meeting: hub_node, segments: number) one.
 hub_teams_total(M,N) :- hub_capture(M,_,"teams",_), N = count{P,I : hub_capture(M,P,"teams",_), hub_segment(P,I,_,_)}.
+
+decl hub_effort(ticket: hub_node, points: number) one.
+decl hub_delay(ticket: hub_node, business: number, criticality: number, opportunity: number).
+decl hub_wsjf(ticket: hub_node, score: number) one.
+hub_wsjf(T,S) :- hub_delay(T,B,C,O), hub_effort(T,P), S = ((B + C + O) * 100) // P.
