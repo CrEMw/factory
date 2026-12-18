@@ -6,12 +6,12 @@ use dl::{Pred, Stmt, Term, Vocab};
 use serde_json::{Value, json};
 use tracing::Instrument;
 
-use super::{Actor, MAX_LIMIT, Tx, db_error, schema};
+use super::{Actor, MAX_LIMIT, Tx, db_error, objects, schema};
 use crate::telemetry;
 
 #[derive(Debug)]
 pub(super) struct Error(pub StatusCode, pub String);
-type Result<T> = std::result::Result<T, Error>;
+pub(super) type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
     pub(super) fn new(message: impl Into<String>) -> Self {
@@ -558,13 +558,14 @@ pub(super) async fn apply_program(tx: &mut Tx, actor: &Actor, program: &str) -> 
     resolve_circles(tx, &mut statements).await?;
     let question = statements.pop_if(|s| matches!(s, Stmt::Ask { .. }));
     let targets: Vec<_> = statements.iter_mut().map(target).collect::<Result<_>>()?;
-    let private = if statements.is_empty() {
-        0
+    let (private, new) = if statements.is_empty() {
+        (0, objects::New::new())
     } else {
         write_program(tx, actor, program, statements, &targets).await?
     };
     let mut result = json!({"statements":count,"private":private});
     if let Some(Stmt::Ask { mut body, pos }) = question {
+        publish_objects(tx).await?;
         let vocab = catalog(tx)
             .await
             .map_err(|_| Error::new("Invalid catalog"))?;
@@ -574,6 +575,23 @@ pub(super) async fn apply_program(tx: &mut Tx, actor: &Actor, program: &str) -> 
         let only = circles.first().filter(|_| circles.len() == 1);
         let prefix = only.and_then(|circle| names.prefix(circle));
         names.qualify(&mut body, prefix)?;
+        // In the query the variable of a new object is that object.
+        let asked: BTreeSet<_> = dl::deep(&body)
+            .into_iter()
+            .flat_map(|(lit, _)| &lit.args)
+            .filter_map(|arg| match arg {
+                Term::Var(name) => Some((name.clone(), new.get(name)?.clone())),
+                _ => None,
+            })
+            .collect();
+        body.extend(asked.into_iter().map(|(name, id)| dl::Lit {
+            pred: "=".into(),
+            args: vec![Term::Var(name), Term::Val(dl::Val::Str(id))],
+            negated: false,
+            pos,
+            arg_pos: vec![pos; 2],
+            body: vec![],
+        }));
         let ask = [Stmt::Ask { body, pos }];
         dl::check(&ask, &vocab, &vocab).map_err(|e| Error::new(e.show(program)))?;
         let [Stmt::Ask { body, .. }] = &ask else {
@@ -587,6 +605,23 @@ pub(super) async fn apply_program(tx: &mut Tx, actor: &Actor, program: &str) -> 
         result.as_object_mut().expect("write result").extend(rows);
     }
     Ok(result)
+}
+
+/// Stored facts follow changed objects at the end of the transaction. The final query needs them now.
+async fn publish_objects(tx: &mut Tx) -> Result<()> {
+    // A converted copy has no such trigger: its objects are facts already.
+    let deferred: bool =
+        sqlx::query_scalar("select to_regclass('datalog.graph_dirty') is not null")
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(db_error)?;
+    if deferred {
+        sqlx::query("set constraints datalog.flush_graph immediate")
+            .execute(&mut **tx)
+            .await
+            .map_err(db_error)?;
+    }
+    Ok(())
 }
 
 /// The facts that move a handoff on. Withdrawing it from the queue claims it, so only one worker sends it.
@@ -618,10 +653,7 @@ async fn advance_handoff(tx: &mut Tx, actor: &Actor, action: &str, args: &[Value
     };
     crate::handoffs::dispatch(tx, actor, id, destination, action, proof)
         .await
-        .map_err(|e| match e {
-            crate::AppError::Client(status, msg) => Error(status, msg.into()),
-            _ => Error(StatusCode::INTERNAL_SERVER_ERROR, "Dispatch failed".into()),
-        })
+        .map_err(objects::failed)
 }
 
 const RIGHTS: [&str; 5] = ["write", "agent_read", "agent_write", "schema", "owner"];
@@ -807,7 +839,7 @@ async fn write_program(
     program: &str,
     mut statements: Vec<Stmt>,
     targets: &[Option<String>],
-) -> Result<usize> {
+) -> Result<(usize, objects::New)> {
     let old = catalog(tx)
         .await
         .map_err(|_| Error::new("Invalid catalog"))?;
@@ -843,6 +875,21 @@ async fn write_program(
             _ => {}
         }
     }
+    let (found, rest): (Vec<_>, Vec<_>) = statements
+        .into_iter()
+        .zip(targets)
+        .partition(|(s, _)| objects::is_fact(s, &old));
+    let new = objects::write(tx, actor, found).await?;
+    let (mut statements, targets): (Vec<_>, Vec<_>) = rest.into_iter().unzip();
+    for s in &mut statements {
+        match s {
+            Stmt::Clause(dl::Clause { head: lit, body }) if body.is_empty() => {
+                objects::bind(lit, &new);
+            }
+            Stmt::RetractFact(lit) => objects::bind(lit, &new),
+            _ => {}
+        }
+    }
     let mut vocab = dl::declared(&statements, &old);
     dl::check(&statements, &old, &vocab).map_err(|e| Error::new(e.show(program)))?;
     // Who depends on what: a visible rule or type must never mention a name hidden from one of its readers.
@@ -850,7 +897,7 @@ async fn write_program(
     let mut dependencies = vec![];
     let mut clauses = BTreeMap::<String, Vec<String>>::new();
     let mut facts = vec![];
-    for (statement, circle) in statements.iter().zip(targets) {
+    for (statement, circle) in statements.iter().zip(&targets) {
         match statement {
             Stmt::Decl(d)
                 if !(d.input || d.public || d.readers.is_some() || d.writers.is_some()) =>
@@ -891,7 +938,7 @@ async fn write_program(
             _ => return Err(Error::new("Use declarations, rules and facts")),
         }
     }
-    let shared: BTreeSet<&String> = targets.iter().flatten().collect();
+    let shared: BTreeSet<&String> = targets.iter().copied().flatten().collect();
     for circle in shared {
         lock(tx, circle).await?;
     }
@@ -994,11 +1041,11 @@ async fn write_program(
             .map_err(|_| Error::new("Invalid stored declarations"))?;
         schema::build(catalog).map_err(|_| Error::new("Invalid generated GraphQL schema"))?;
     }
-    Ok(private)
+    Ok((private, new))
 }
 
 /// Checks the write grant and serializes writers of one circle.
-async fn lock(tx: &mut Tx, circle: &str) -> Result<()> {
+pub(super) async fn lock(tx: &mut Tx, circle: &str) -> Result<()> {
     let authorized: bool = sqlx::query_scalar("select graph.writable(array[$1],$1)")
         .bind(circle)
         .fetch_one(&mut **tx)

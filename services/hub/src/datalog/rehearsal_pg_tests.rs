@@ -123,7 +123,7 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
     )
     .execute(&mut *tx)
     .await?;
-    assert_eq!(refresh(&mut tx).await?, 14); // three tickets and two confirmed edges
+    assert_eq!(refresh(&mut tx).await?, 20); // three tickets with a title and a project, and two confirmed edges
     assert_eq!(refresh(&mut tx).await?, 0);
     sqlx::raw_sql(
         "set local jit=off;
@@ -462,6 +462,163 @@ pub(super) async fn refresh(tx: &mut Tx) -> anyhow::Result<u64> {
     .await?;
     assert!(identical);
     Ok(changed)
+}
+
+#[tokio::test]
+#[ignore = "needs Aspire PostgreSQL"]
+async fn tickets_and_links_are_written_as_facts() -> anyhow::Result<()> {
+    use crate::scoped_domain_pg_tests::{call, fixture};
+    use serde_json::json;
+    let (admin, database, owner, db, hub) = fixture("objects").await;
+    sqlx::raw_sql("begin; set local hub.actor='fixture'; set local hub.actor_kind='seed';
+        insert into graph.circle values ('home',true),('team',false);
+        insert into graph.circle_parent values ('team','home');
+        insert into graph.circle_member(circle,principal,can_write,agent_read,agent_write) values
+          ('home','user:alice',true,true,true),('team','user:alice',true,true,true),
+          ('home','user:bob',true,true,true),('home','user:carol',false,true,false),('team','user:dave',true,true,true);
+        commit;").execute(&owner).await?;
+    let mut tx = owner.begin().await?;
+    sqlx::raw_sql("set local hub.actor='fixture';set local hub.actor_kind='seed'")
+        .execute(&mut *tx)
+        .await?;
+    refresh(&mut tx).await?;
+    tx.commit().await?;
+    let send = |who, path, program: &str| {
+        call(&hub, who, "agent", "POST", path, json!({"program":program}))
+    };
+    let write = |who, program: &str| send(who, super::WRITE_PATH, program);
+    let read = |who, program: &str| send(who, super::READ_PATH, program);
+    let (status, made) = write(
+        "alice",
+        r#"ticket(T)@"home". hub_title(T,"Fix login"). hub_project(T,"demo"). hub_tag(T,"bug").
+           ticket(S)@"team". hub_title(S,"Part"). hub_project(S,"demo"). hub_body(S,"Steps"). hub_status(S,"doing").
+           ticket(E)@"home". hub_title(E,"End"). hub_project(E,"demo").
+           blocks(T,S). blocks(S,E).
+           ?- blocks(T,S), blocks(S,E), hub_title(T,X), ticket(S)@C, hub_status(E,Y)."#,
+    )
+    .await;
+    assert_eq!(status, 200, "{made}");
+    assert_eq!(made["private"], 0, "{made}");
+    assert_eq!(made["rows"].as_array().map(Vec::len), Some(1), "{made}");
+    let value = |name: &str| {
+        let columns = made["columns"].as_array().unwrap();
+        let column = columns.iter().position(|c| c == name).unwrap();
+        made["rows"][0][column].as_str().unwrap().to_owned()
+    };
+    assert_eq!(
+        (value("X"), value("C"), value("Y")),
+        ("Fix login".into(), "team".into(), "open".into())
+    );
+    let (t, s, e) = (value("T"), value("S"), value("E"));
+    // Bob sees neither the ticket of the team nor its links.
+    for (program, rows) in [
+        ("?- hub_title(_,X).", json!([["End"], ["Fix login"]])),
+        ("?- blocks(X,Y).", json!([])),
+        ("?- hub_body(X,Y).", json!([])),
+        ("?- hub_tag(X,Y).", json!([[t, "bug"]])),
+    ] {
+        assert_eq!(read("bob", program).await.1["rows"], rows, "{program}");
+    }
+    // A repeated fact changes nothing.
+    let count =
+        "select (select count(*) from public.ticket_change)+(select count(*) from graph.edge)";
+    let before: i64 = sqlx::query_scalar(count).fetch_one(&owner).await?;
+    let again =
+        format!(r#"blocks("{t}","{s}"). hub_title("{t}","Fix login"). hub_tag("{t}","bug")."#);
+    let (status, result) = write("alice", &again).await;
+    assert_eq!(status, 200, "{result}");
+    let after: i64 = sqlx::query_scalar(count).fetch_one(&owner).await?;
+    assert_eq!(after, before);
+    // One of two programs that take the same ticket wins.
+    let take = format!(r#"retract hub_status("{t}","open"). hub_status("{t}","doing")."#);
+    let (a, b) = tokio::join!(write("alice", &take), write("bob", &take));
+    let mut codes = [a.0.as_u16(), b.0.as_u16()];
+    codes.sort();
+    assert_eq!(codes, [200, 409], "{a:?} {b:?}");
+    // A link through a hidden ticket closes a cycle. The refusal does not name the ticket.
+    let (status, result) = write("bob", &format!(r#"blocks("{e}","{t}")."#)).await;
+    assert_eq!(status, 409, "{result}");
+    assert_eq!(
+        result["error"],
+        format!(r#"blocks("{e}","{t}"): cycle"#),
+        "{result}"
+    );
+    for (who, program, expected) in [
+        ("alice", format!(r#"retract blocks("{t}","{e}")."#), 409),
+        (
+            "alice",
+            format!(r#"retract hub_title("{t}","Old"). hub_title("{t}","New")."#),
+            409,
+        ),
+        (
+            "alice",
+            format!(r#"retract hub_title("{t}","Fix login")."#),
+            400,
+        ),
+        (
+            "alice",
+            format!(r#"hub_title("{t}","A"). hub_title("{t}","B")."#),
+            400,
+        ),
+        ("alice", format!(r#"hub_status("{t}","lost")."#), 400),
+        ("alice", format!(r#"blocks("{t}","{e}")@"home"."#), 400),
+        ("alice", format!(r#"ticket("{t}")@"home"."#), 400),
+        (
+            "alice",
+            r#"ticket(N)@"home". hub_title(N,"No project")."#.into(),
+            400,
+        ),
+        (
+            "alice",
+            r#"ticket(N). hub_title(N,"x"). hub_project(N,"demo")."#.into(),
+            400,
+        ),
+        ("alice", r#"hub_title(N,"x")."#.into(), 400),
+        ("alice", r#"blocks("zzzz","zzzy")."#.into(), 404),
+        ("bob", format!(r#"hub_status("{s}","done")."#), 404),
+        ("bob", format!(r#"retract blocks("{t}","{s}")."#), 409),
+        (
+            "bob",
+            r#"ticket(N)@"team". hub_title(N,"x"). hub_project(N,"demo")."#.into(),
+            403,
+        ),
+        ("carol", format!(r#"hub_title("{t}","x")."#), 403),
+        ("carol", format!(r#"relates_to("{t}","{e}")."#), 403),
+        ("dave", format!(r#"hub_title("{t}","x")."#), 403),
+    ] {
+        let result = write(who, &program).await;
+        assert_eq!(result.0.as_u16(), expected, "{who} {program} {result:?}");
+    }
+    // A member of the team who may not write in the home circle creates a ticket in the team.
+    let (status, result) = write(
+        "dave",
+        r#"ticket(N)@"team". hub_title(N,"Mine"). hub_project(N,"demo"). ?- ticket(N)@C, hub_title(N,X)."#,
+    )
+    .await;
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(result["rows"][0][1], "team", "{result}");
+    // A ticket is a part of one other ticket. A program replaces it, and fields change together.
+    let program = format!(
+        r#"part_of("{t}","{e}"). hub_priority("{t}","p1"). retract hub_tag("{t}","bug"). hub_tag("{t}","web").
+           ?- part_of("{t}",X), hub_priority("{t}",P), hub_tag("{t}",G)."#
+    );
+    let (status, result) = write("alice", &program).await;
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(result["rows"], json!([[e, "p1", "web"]]), "{result}");
+    let (status, result) = write(
+        "alice",
+        &format!(r#"retract blocks("{t}","{s}"). retract blocks("{s}","{e}"). retract part_of("{t}","{e}"). part_of("{t}","{s}").
+                    retract hub_priority("{t}","p1"). ?- part_of("{t}",X), not blocks(X,_), not hub_priority("{t}",_)."#),
+    )
+    .await;
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(result["rows"], json!([[s]]), "{result}");
+    db.close().await;
+    owner.close().await;
+    sqlx::query(&format!("drop database {database} with (force)"))
+        .execute(&admin)
+        .await?;
+    Ok(())
 }
 
 #[tokio::test]

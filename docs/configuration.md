@@ -49,7 +49,7 @@ to the old graph. Discover fields with `__schema`, `__type` or
 `{ predicates { name declaration rules } }`. Use the Datalog change cursor for subscriptions.
 
 Use `read_datalog` for temporary rules and one final query. `write_datalog` also
-takes only `program`. A fact is private to its author unless `in_circle` names a circle. GraphQL mutations and MCP
+takes only `program`. A fact is private to its author unless `@"circle"` follows it. GraphQL mutations and MCP
 `mutate` are unavailable regardless of environment settings. The historical examples
 below that use the old graph API apply only to earlier releases.
 
@@ -244,11 +244,11 @@ For an existing queued handoff, the initiating user can read
 `?- hub_dispatch("7re",State,Destination,Circle).` through `read_datalog`. The
 projection checks the ticket, both endpoints and the destination edge. Require exactly one result. Keep the original destination for each transition.
 
-Send `hub_handoff_step("7re","<destination>","claim","").` with `write_datalog`.
-The handoff keeps its circle, so do not add `in_circle`. A successful claim authorizes one send. A repeated or competing claim conflicts.
-The fourth argument is the provider receipt for `accepted`, then the distinct
-source reference for each of `delivered` and `acknowledged`. Retry those steps
-with the same program. The outbox and transition evidence commit
+Send `retract hub_queued("7re","<destination>").` with `write_datalog` to claim it.
+A successful claim authorizes one send. The handoff is then no longer queued, so a repeated or competing claim conflicts.
+Record each next step as a fact: `hub_accepted("7re","<destination>","<receipt>").` with the provider receipt, then
+`hub_delivered` and `hub_acknowledged` with a distinct source reference each. `read_datalog` shows the same facts.
+Retry a step with the same program. The handoff keeps its circle, so these facts take no `@`. The outbox and transition evidence commit
 together. Converted copies retain proof in the handoff journal. They do not
 create separate evidence nodes. This adapter covers dispatch of existing work
 through acknowledgement. Queue creation, completion and release still depend

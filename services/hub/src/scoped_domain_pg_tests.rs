@@ -370,7 +370,7 @@ async fn domain_routes_follow_circle_grants() {
     let edge = json!({"src": {"kind": "ticket", "key": agent}, "rel": "part_of", "dst": {"kind": "ticket", "key": human}});
     ok(&hub, "alice", "agent", "POST", "/api/edges", edge).await;
 
-    // Relations with account-wide cycle or cardinality checks stay closed to an actor who does not see every circle.
+    // The refusal of a cycle does not name its path to an actor who does not see every circle.
     let side = json!({"expected_revision": 1, "request_key": "side-circle", "policy": {
         "circles": [{"id": "side", "home": false}], "parents": [{"child": "side", "parent": "home"}]
     }});
@@ -380,7 +380,10 @@ async fn domain_routes_follow_circle_grants() {
     );
     let blocks = json!({"src": {"kind": "ticket", "key": human}, "rel": "blocks", "dst": {"kind": "ticket", "key": agent}});
     let (status, out) = call(&hub, "carol", "human", "POST", "/api/edges", blocks).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{out}");
+    assert_eq!(
+        (status, out),
+        (StatusCode::CONFLICT, json!({"error": "cycle", "path": []}))
+    );
 
     // An agent without agentWrite reads, but every write is refused. A human with the same membership writes.
     // The scope seed also created the root ticket of its example scope in the home circle.

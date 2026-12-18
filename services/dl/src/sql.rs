@@ -478,6 +478,7 @@ fn lay(vals: Vec<String>, layout: Option<(usize, usize)>) -> Vec<String> {
 fn to_sql(
     prog: &HashMap<String, Vec<Clause>>,
     q: &[Lit],
+    written: &[Lit],
     places: &HashMap<String, usize>,
     v: &Vocab,
     limit: usize,
@@ -623,6 +624,13 @@ fn to_sql(
             }
         }
     }
+    // Columns come in the order the query names them, not in the order its literals are joined.
+    vars.sort_by_key(|x| {
+        deep(written)
+            .iter()
+            .flat_map(|(l, _)| vars_of(l))
+            .position(|v| v == x)
+    });
     if let Some(message) = g.error {
         return Err(message.into());
     }
@@ -795,10 +803,10 @@ pub fn compile(
     }
     let rules = &split;
     let (prog, q) = magic(rules, body);
-    match to_sql(&prog, &q, &places, v, limit) {
+    match to_sql(&prog, &q, body, &places, v, limit) {
         Ok(s) => Ok(s),
         // Magic sets can break stratification the program had: then as written.
-        Err(_) => to_sql(rules, body, &places, v, limit),
+        Err(_) => to_sql(rules, body, body, &places, v, limit),
     }
 }
 
@@ -922,8 +930,20 @@ mod tests {
     }
 
     #[test]
+    fn columns_come_in_the_order_the_query_names_them() {
+        let q = sql(
+            "idle(P) :- person(P).",
+            "?- A = B, person(B), person(C), A = \"a\".",
+        );
+        assert_eq!(q.vars, ["A", "B", "C"]);
+    }
+
+    #[test]
     fn a_circle_is_read_from_a_stored_fact_and_through_a_renaming_rule() {
-        let q = sql("idle(P) :- person(P).", r#"?- person(P)@C, not team(P)@"ops"."#);
+        let q = sql(
+            "idle(P) :- person(P).",
+            r#"?- person(P)@C, not team(P)@"ops"."#,
+        );
         assert_eq!(q.vars, ["P", "C"]);
         assert!(q.text.contains("a0.private_owner is null"));
         assert!(q.text.contains("to_jsonb(b1.writer_circle) = $"));

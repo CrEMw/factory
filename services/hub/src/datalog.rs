@@ -3,6 +3,7 @@
 mod events;
 #[cfg(test)]
 mod meeting_pg_tests;
+mod objects;
 #[cfg(test)]
 mod pg_tests;
 mod program;

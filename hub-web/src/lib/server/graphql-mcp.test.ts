@@ -47,7 +47,7 @@ test('direct Datalog tools send only program inputs to Hub and preserve signed-i
     assert.deepEqual(Object.keys(writeTool.inputSchema.properties), ['program']);
     const run = async (name: string, args: object) => JSON.parse((await tool(name, args, 'alice')).result.content[0].text);
     assert.deepEqual(await run('read_datalog', { program }), readResult);
-    const write = { program: 'in_circle("a","home"). home_note("a").' };
+    const write = { program: 'home_note("a")@"home".' };
     assert.deepEqual(await run('write_datalog', write), writeResult);
     const client = 'test-client';
     assert.deepEqual(sent, [

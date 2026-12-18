@@ -32,43 +32,37 @@ Use `{ ticket { id } }` in GraphQL. A visible type with no instances returns no 
 A new type such as `flight_ticket` gets its own predicate on the next request.
 Each visible ontology relation is a predicate too: `?- blocks(X, Y).` returns the same rows as
 `?- hub_edge(X, "blocks", Y).`. A link is its two objects and the relation and has no ID.
-No new facts are stored. These predicates are read-only. Use `hub_kind` and `hub_edge` for names reserved by the language or Hub,
+No new facts are stored. Use `hub_kind` and `hub_edge` for names reserved by the language or Hub,
 or when an existing predicate or generated GraphQL name takes precedence.
 
 `write_datalog` takes only a program: facts, exact withdrawals, declarations and persistent rules.
-A fact without a circle is private to the signed-in user. `in_circle` shares it:
+A fact without a circle is private to the signed-in user. `@` names the circle that shares it:
 
 ```prolog
-in_circle("4r", "AI Team").
-discussed("4r", "6b", 29).
+discussed("4r", "6b", 29)@"AI Team".
 discussed("4s", "6b", 30).
 ```
 
-The first `discussed` fact goes to the circle of the team `AI Team`. The second stays private. The result is
+The first fact goes to the circle of the team `AI Team`. The second stays private. The result is
 `{"statements":2,"private":1}`. `statements` counts accepted statements, including replays, and
 `private` counts the facts that only their author can read.
 
-- `in_circle(object, "circle").` covers the facts and withdrawals whose first argument is that object.
-- For a new predicate or rule the object is its name: `in_circle("link", "home").` The facts still need
-  a circle of their own, otherwise they stay private.
-- Both arguments are values. A variable is refused.
-- It directs this write only. It is not stored, does not move an object and grants no access. A
-  program that names an object without a fact about it is refused. To see where a ticket belongs,
-  ask `?- in_circle(T, C).` with `read_datalog`.
-- Name a circle by its ID or by the name of its team. Results always show the ID. The circle of a team
-  or a person has the ID of that object, as in `"5a"`. An ambiguous name is refused.
-  Only a circle policy admin can rename a team.
-  `?- hub_edit_scope(C, N).` lists the circles where you can declare predicates.
+A query reads the circle in the same way, and a variable finds it: `?- discussed(T, M, _)@C.`
+A private fact has no circle, so it never matches a literal with `@`. A rule can use `@` in its body too.
+A rule computes its facts, so they have no circle of their own. Only a rule that renames one other
+predicate passes the circle on, as in `?- ticket(T)@C.`
 
-New predicates and rules are always shared, so each needs a circle:
+Name a circle by its ID or by the name of its team. Results always show the ID. The circle of a team
+or a person has the ID of that object, as in `"5a"`. An ambiguous name is refused.
+Only a circle policy admin can rename a team.
+`?- hub_edit_scope(C, N).` lists the circles where you can declare predicates.
+
+New predicates and rules are always shared, so a declaration or the head of a rule names the circle:
 
 ```prolog
-in_circle("link", "home").
-in_circle("meeting_ticket", "home").
-in_circle("a", "home").
-decl link(src: string, dst: string).
-link("a", "b").
-meeting_ticket(M, T) :- discussed(T, M, _).
+decl link(src: string, dst: string)@"home".
+link("a", "b")@"home".
+meeting_ticket(M, T)@"home" :- discussed(T, M, _).
 ```
 
 New short names get the namespace of their circle, here `home_link` and `home_meeting_ticket`.
@@ -76,20 +70,58 @@ An existing short name is looked up in the circle of the statement, then in the 
 `?- hub_edit_scope(C, N).` lists, then among object types and relations. If
 several have it, use the full name from the catalog. Object IDs are quoted Base32 strings, the same as in GraphQL: `"4r"`.
 
-A repeated program changes nothing. A fact exists once per circle and once per author among private
+A repeated fact changes nothing. A fact exists once per circle and once per author among private
 facts, whichever program wrote it. `retract` and the replacement of a `one` value act within that
 same audience: without a circle they reach your private facts only. Imported evidence never changes.
+
+A withdrawal must find its fact. Otherwise the program is refused with a conflict and nothing is
+written. So a program can change a value only if nobody else changed it first:
+
+```prolog
+retract state("job", "queued")@"home".
+state("job", "taken")@"home".
+```
+
+Of two such programs one succeeds. A program that repeats a finished withdrawal gets the conflict too.
 
 A write may end with one `?-` query. It runs after the write in the same transaction, under the
 caller's row access, and adds `columns`, `rows` (up to 100) and `truncated` to the result:
 
 ```prolog
-in_circle("b", "home").
-link("b", "c").
+link("b", "c")@"home".
 ?- link("b", Y).
 ```
 
 If the query is invalid or fails, nothing is written. Temporary rules are for `read_datalog` only. A rule in a write is stored.
+
+### Tickets and links
+
+A ticket and its links are written with the predicates that read them:
+
+```prolog
+ticket(T)@"AI Team".
+hub_title(T, "Fix login").
+hub_project(T, "portal").
+blocks(T, "6b").
+?- ticket(T).
+```
+
+- A variable in `ticket(T)@"circle"` is a new ticket. The same variable means that ticket in every fact and in
+  the final query of the program, so the query above returns its ID. The circle is required. A repeated
+  program creates another ticket.
+- `hub_title` and `hub_project` are required. `hub_status` is `open`, `doing`, `done` or `cancelled` and starts as `open`.
+  `hub_priority` is `p0` to `p3`. `hub_body` has the text and `hub_tag` takes many values.
+- A new value replaces the old one: `hub_status("4r", "done").` To take a ticket only if it is still open, name the
+  old value: `retract hub_status("4r", "open"). hub_status("4r", "doing").`
+- A ticket is never withdrawn. Set its status to `cancelled`.
+- `blocks("4r", "6b").` asserts a link and `retract blocks("4r", "6b").` withdraws it. The same goes for every relation
+  that the ontology lets you write. A program can withdraw one `part_of` and assert another.
+- Fields and links belong to the circles of their objects, so they take no `@`. Both objects must be visible to
+  you, and the write needs the right to write in the circle of the ticket or the link.
+- A link that closes a cycle is refused with `cycle`, also if a part of the cycle is hidden from you. The refusal does not
+  name that part, but it does show that there is one.
+- Some relations need a person to confirm them. An agent cannot assert those.
+- A converted copy keeps tickets and links read-only.
 
 ## GraphQL compatibility and subscriptions
 
@@ -104,12 +136,11 @@ Native GraphQL supports queries and subscriptions only. Send the contents of
 For example, submit these facts after the declarations.
 
 ```prolog
-in_circle("m", "home").
-home_segment("m","shared","first",0).
-home_segment("m","shared","second",0).
+home_segment("m","shared","first",0)@"home".
+home_segment("m","shared","second",0)@"home".
 ```
 
-Send `home_segment("m","personal","capture",0).` without `in_circle`, so
+Send `home_segment("m","personal","capture",0).` without `@`, so
 it stays private. Both parts count toward one shared transcript. The personal fact and
 its events also require the original signed-in actor. Never put personal content in shared
 declarations, rules or a shared assertion.
@@ -252,7 +283,7 @@ change feed. Query again after a grant or revocation. After conversion membershi
 protected internal facts, with no second roster. Reader rules cannot change RLS or grant
 permissions.
 
-Change a circle by writing the same facts with `write_datalog`. They name their circle, so they need no `in_circle`:
+Change a circle by writing the same facts with `write_datalog`. They name their circle, so they take no `@`:
 
 ```prolog
 hub_parent("design", "home").
@@ -273,7 +304,8 @@ hub_grant("user:bob", "design", "agent_read").
 
 All changes of a program commit together, new circles and additions first, so one program can hand a circle over.
 Add a member to a nested circle in a later program than to its parent. A
-repeated program changes nothing, but repeating an old grant after a withdrawal grants it again. If
+repeated grant changes nothing, but repeating an old one after a withdrawal grants it again. A withdrawal of
+a right or a member that is not there is a conflict. If
 someone else changes a circle at the same moment, the program is refused with a conflict: read and retry.
 Only a direct owner can change members, and a circle always keeps one owner. MCP also requires agent read
 and write on the target. Home, personal circles, roster bindings, topology and recovery remain installation controls.

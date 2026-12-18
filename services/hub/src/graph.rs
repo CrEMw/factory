@@ -77,8 +77,6 @@ const GENERIC_EDGE_LINKABLE: &str = "
         ('meeting', 'plans_sprint', 'jira_sprint'),
         ('meeting', 'reviews_sprint', 'jira_sprint')
     )
-    and (not graph.scoped() or not (r.single or r.acyclic
-        or r.rel in ('assigned_to', 'part_of', 'duplicates', 'component_of')))
     and not exists (
         select from graph.property_definition d
         where (d.account,d.rel,d.src_kind,d.dst_kind) = (r.account,r.rel,r.src_kind,r.dst_kind)
@@ -661,6 +659,77 @@ pub(crate) async fn write_edge_by_id(
         result["to_label"] = json!(dst.kind);
     }
     Ok((created, result))
+}
+
+/// Asserts or withdraws one link between two objects, as a fact of a program.
+pub(crate) async fn write_link(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &Actor,
+    src: i64,
+    relation: &str,
+    dst: i64,
+    assert: bool,
+) -> Result<(), AppError> {
+    let linkable = edge_linkable_catalog();
+    let find = format!(
+        "select e.id, graph.writable(e.circle_labels,e.writer_circle) and ({linkable})
+                and graph.meeting_knowledge_edge_writable(e.account,e.src,e.dst)
+         from graph.edge e join graph.rel_shape r using(account,rel,src_kind,dst_kind)
+         where e.account=public.instance_account() and (e.src,e.rel,e.dst)=($1,$2,$3)
+           and e.state='confirmed' and e.valid_to is null"
+    );
+    let live = async |tx: &mut Transaction<'_, Postgres>| -> Result<Vec<(i64, bool)>, AppError> {
+        Ok(sqlx::query_as(&find)
+            .bind(src)
+            .bind(relation)
+            .bind(dst)
+            .fetch_all(&mut **tx)
+            .await
+            .context("find link")?)
+    };
+    let found = live(tx).await?;
+    if !assert {
+        let missing = AppError::Client(StatusCode::CONFLICT, "nothing to withdraw");
+        if found.is_empty() {
+            return Err(missing);
+        }
+        for (id, writable) in found {
+            if !writable {
+                return Err(AppError::Client(
+                    StatusCode::FORBIDDEN,
+                    "the link is not writable",
+                ));
+            }
+            if !close_edge_row(tx, actor, id, "removed").await? {
+                return Err(missing);
+            }
+        }
+        return Ok(());
+    }
+    if !found.is_empty() {
+        return Ok(());
+    }
+    let new = NewEdgeById {
+        from: src.to_string(),
+        to: dst.to_string(),
+        label: relation.into(),
+        expected_from_label: None,
+        expected_to_label: None,
+        state: None,
+        name: None,
+        properties: None,
+        evidence: None,
+        expected_revision: None,
+    };
+    write_edge_by_id(tx, new, true).await?;
+    // Some relations only become proposals until a person confirms them, and a proposal is not a fact.
+    if live(tx).await?.is_empty() {
+        return Err(AppError::Client(
+            StatusCode::FORBIDDEN,
+            "only a person can assert this link",
+        ));
+    }
+    Ok(())
 }
 
 pub async fn confirm_edge(

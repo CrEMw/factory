@@ -2,6 +2,11 @@ decl hub_node(id: string).
 decl hub_kind(node: hub_node, kind: string) one.
 decl hub_edge(src: hub_node, relation: string, dst: hub_node).
 decl hub_ticket_circle(ticket: hub_node, circle: string) one.
+decl hub_title(ticket: hub_node, title: string) one.
+decl hub_project(ticket: hub_node, project: string) one.
+decl hub_body(ticket: hub_node, body: string) one.
+decl hub_priority(ticket: hub_node, priority: string) one.
+decl hub_tag(ticket: hub_node, tag: string).
 decl hub_status(ticket: hub_node, status: string) one.
 decl hub_dispatch(handoff: hub_node, state: string, destination: string, circle: string).
 decl hub_accepted(handoff: hub_node, destination: string, receipt: string).

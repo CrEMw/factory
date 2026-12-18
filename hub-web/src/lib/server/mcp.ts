@@ -50,8 +50,11 @@ function registerDatalogTools(server: McpServer, userId?: string, clientId?: str
   }, (input, ctx) => run('read', input, ctx.mcpReq.signal));
   server.registerTool('write_datalog', {
     description: 'Write facts, rules and declarations, or withdraw a fact with retract. A fact without a circle is private to the signed-in user, ' +
-      'and the result counts them in private. in_circle("object", "circle"). shares the facts whose first argument is that object. ' +
-      'A new predicate or rule needs in_circle("its_name", "circle"). A circle is its ID or the name of its team. IDs are quoted Base32 strings, as in GraphQL. ' +
+      'and the result counts them in private. note("a")@"circle". shares it, and ?- note(X)@C. reads its circle. ' +
+      'A new predicate or rule needs a circle: decl note(text: string)@"circle". A circle is its ID or the name of its team. IDs are quoted Base32 strings, as in GraphQL. ' +
+      'retract of a fact that is not there is a conflict, so retract hub_status("4r", "open"). hub_status("4r", "doing"). takes a ticket only once. ' +
+      'ticket(T)@"circle". hub_title(T, "Title"). hub_project(T, "project"). creates a ticket, and T is its ID in the whole program. ' +
+      'hub_body, hub_priority, hub_status and hub_tag set its other fields, blocks(T, "6b"). links it. These take no circle. ' +
       'An optional final ?- query reads the result of the write and adds columns, rows and truncated. If it fails, nothing is written. ' +
       'Circles take the facts that a read shows: hub_parent("new", "home"). creates a circle that you own, hub_member("user:ID", "circle"). adds a reader, ' +
       'hub_grant("user:ID", "circle", right). gives write, agent_read, agent_write, schema or owner. Use retract to withdraw a member or a right.',

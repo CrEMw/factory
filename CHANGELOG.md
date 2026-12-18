@@ -10,8 +10,11 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 - End a `write_datalog` program with one `?-` query to read the result in the same transaction.
   If the query fails, the write is rolled back.
-- Choose the circle of a write in Datalog: `in_circle("object", "circle").` shares the facts about one object.
-  For a new predicate or rule the object is its name. `?- in_circle(T, C).` reads the circle of a ticket.
+- Name the circle in the fact: `discussed("4r", "6b")@"AI Team".` shares it, and `?- discussed(X, Y)@C.` reads it.
+  A declaration and the head of a rule name their circle in the same way.
+- Create and change tickets, and assert or withdraw links, as the facts you read: `ticket(T)@"home". hub_title(T, "Fix login").
+  hub_project(T, "portal"). blocks(T, "6b").` A variable names a new ticket. Migration 1053.
+- Read the title, project, text, priority and tags of a ticket with `hub_title`, `hub_project`, `hub_body`, `hub_priority` and `hub_tag`.
 - Read each ontology relation as its own predicate, as in `?- blocks(X, Y).`
 - Read the members and rights of a circle you own with `hub_member(U, C)` and `hub_grant(U, C, Right)`. Migration 1052.
 
@@ -37,7 +40,13 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
   facts and rules, and stops if a rule uses the ID of a link.
 - **Breaking:** change circles with the facts you read: `hub_parent`, `hub_member` and `hub_grant`, or `retract`. The
   commands `hub_circle_create`, `hub_circle_member` and `hub_circle_revoke` and the predicate `hub_policy_revision` are gone.
-- `in_circle` accepts the name of a team as well as the circle ID. Only a circle policy admin can rename a team.
+- A circle in a program is its ID or the name of its team. Only a circle policy admin can rename a team.
+- **Breaking:** a withdrawal of a fact that is not there is a conflict, and nothing of the program is written. A program
+  can use it to change a value only if nobody else did.
+- **Breaking:** claim a handoff with `retract hub_queued(H, Destination).` and record its delivery with `hub_accepted`, `hub_delivered`
+  and `hub_acknowledged`. `hub_handoff_step` is gone.
+- Every writer may link what they can see, also with relations that allow no cycle or only one link, such as `blocks` and `part_of`.
+  Before, this needed sight of every circle. A refused cycle shows its path only to those who see every circle.
 
 ## [0.23.1] - 2026-12-17
 

@@ -203,7 +203,7 @@ async fn another_circle_does_not_change_the_visible_graph() {
 
     let schema = read(&hub, "alice", "/api/ontology").await;
     let shapes = schema["edge_types"].as_array().unwrap();
-    for (label, linkable) in [("ordered_after", false), ("related_record", true)] {
+    for (label, linkable) in [("ordered_after", true), ("related_record", true)] {
         let shape = shapes.iter().find(|r| r["label"] == label).unwrap();
         assert_eq!(shape["linkable"], linkable, "{label}");
     }
@@ -315,29 +315,21 @@ async fn another_circle_does_not_change_the_visible_graph() {
     assert_eq!(alice_changes["items"], json!([]));
     let (created, detail) = request(&hub, "alice", "POST", NODES, alice_record).await;
     assert_eq!(created, StatusCode::CREATED, "{detail}");
-    let acyclic = request(
-        &hub,
-        "alice",
-        "POST",
-        "/api/property-graph/edges",
-        json!({"from":first_alpha,"to":detail["id"],"label":"ordered_after"}),
-    )
-    .await;
-    assert_eq!(acyclic.0, StatusCode::FORBIDDEN, "{acyclic:?}");
-    let unsupported = request(
-        &hub,
-        "alice",
-        "POST",
-        "/api/property-graph/edges?representation=graph",
-        json!({"from":first_alpha,"to":detail["id"],"label":"ordered_after"}),
-    )
-    .await;
-    assert_eq!(
-        unsupported,
-        (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            json!({"error":"read_only_shape"})
+    let ordered = |from: &Value, to: &Value| {
+        request(
+            &hub,
+            "alice",
+            "POST",
+            "/api/property-graph/edges?representation=graph",
+            json!({"from":from,"to":to,"label":"ordered_after"}),
         )
+    };
+    let acyclic = ordered(&first_alpha, &detail["id"]).await;
+    assert_eq!(acyclic.0, StatusCode::CREATED, "{acyclic:?}");
+    // The refusal names the path only to an actor who sees every circle.
+    assert_eq!(
+        ordered(&detail["id"], &first_alpha).await,
+        (StatusCode::CONFLICT, json!({"error":"cycle","path":[]}))
     );
     let (status, typed) = request(
         &hub,
