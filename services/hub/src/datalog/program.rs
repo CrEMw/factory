@@ -26,15 +26,20 @@ impl std::fmt::Display for Error {
 }
 
 // Qualify parsed predicates only. Quoted business keys and variables are opaque.
-fn qualify(lits: &mut [dl::Lit], prefix: &str, visible: Option<&Vocab>) {
+fn qualify(lits: &mut [dl::Lit], prefix: &str, visible: &Vocab, writing: bool) {
     for lit in lits {
         if !dl::is_op(lit) && !lit.pred.starts_with("hub_") && !lit.pred.starts_with(prefix) {
             let name = format!("{prefix}{}", lit.pred);
-            if visible.is_none_or(|v| v.get(&lit.pred).is_none() && v.get(&name).is_some()) {
+            let local = if writing {
+                !visible.get(&lit.pred).is_some_and(|p| p.input)
+            } else {
+                visible.get(&lit.pred).is_none() && visible.get(&name).is_some()
+            };
+            if local {
                 lit.pred = name;
             }
         }
-        qualify(&mut lit.body, prefix, visible);
+        qualify(&mut lit.body, prefix, visible, writing);
     }
 }
 
@@ -49,7 +54,7 @@ pub(super) async fn ask(tx: &mut Tx, old: &Vocab, program: &str, limit: i64) -> 
         && let [scope] = scopes.clauses.as_slice()
         && let Some(ns) = tuple(&scope.head)?[1].as_str()
     {
-        qualify(body, &format!("{ns}_"), Some(old));
+        qualify(body, &format!("{ns}_"), old, false);
     }
     let vocab = dl::declared(&parsed, old);
     dl::check(&parsed, old, &vocab).map_err(|e| Error::new(e.show(program)))?;
@@ -126,10 +131,34 @@ pub(super) async fn catalog(tx: &mut Tx) -> anyhow::Result<Vocab> {
          select -5,'hub_belongs','[{"name":"principal","type":"string"},{"name":"circle","type":"string"}]'::jsonb,
                 false,null,false,true,array['hub_belongs(U,C) :- hub_member(U,C).',
                     'hub_belongs(U,P) :- hub_belongs(U,C), hub_parent(C,P).']
+         union all
+         select -5-row_number() over(order by k.kind), k.kind, '[{"name":"id","type":"string"}]'::jsonb,
+                false,null,false,true,array[format('%s(X) :- hub_kind(X,%s).',k.kind,to_json(k.kind))]
+         from graph.node_kind k
+         where k.account=public.instance_account() and graph.visible(k.circle_labels)
+           and exists(select from datalog.predicate where name='hub_kind' and managed)
          order by name"#
     ).fetch_all(&mut **tx).instrument(telemetry::db_span("read Datalog catalog")).await?;
     let mut vocab = Vocab::default();
+    // Stored names and built-ins have priority over ontology shorthand.
+    let mut names: HashSet<_> = rows
+        .iter()
+        .filter(|r| r.id >= -5)
+        .map(|r| r.name.replace('_', ""))
+        .chain(schema::reserved_names())
+        .collect();
     for row in rows {
+        if row.id < -5 {
+            let key = row.name.replace('_', "");
+            if row.name.starts_with("hub_")
+                || dl::reserved(&row.name)
+                || dl::TYPES.contains(&key.as_str())
+                || matches!(key.as_str(), "not" | "retract" | "decl" | "true" | "false")
+                || !names.insert(key)
+            {
+                continue;
+            }
+        }
         let places = row
             .places
             .as_array()
@@ -156,7 +185,7 @@ pub(super) async fn catalog(tx: &mut Tx) -> anyhow::Result<Vocab> {
         }
         // Write authority is checked against the selected fact audience by RLS at write time.
         vocab.0.push(Pred {
-            // Negative IDs are request-local policy inputs, never persisted facts.
+            // Negative IDs have no persisted facts.
             input: row.id < 0,
             id: row.id,
             name: row.name,
@@ -330,6 +359,7 @@ pub(super) async fn apply_program(
     if statements.is_empty() || statements.len() > 4096 {
         return Err(Error::new("Expected 1 to 4096 Datalog statements"));
     }
+    let mut local_prefix = None;
     let scopes;
     let generated;
     let (circle, source_key) = if let Some(key) = source_key {
@@ -354,7 +384,7 @@ pub(super) async fn apply_program(
                 "Specify one authorized circle with schema access",
             ));
         };
-        let prefix = format!("{ns}_");
+        local_prefix = Some(format!("{ns}_"));
         for stmt in &mut statements {
             let Stmt::Clause(c) = stmt else {
                 return Err(Error::new("Short form accepts facts and rules only"));
@@ -362,8 +392,6 @@ pub(super) async fn apply_program(
             if c.head.pred.starts_with("hub_") {
                 return Err(Error::new("Reserved Hub predicate"));
             }
-            qualify(std::slice::from_mut(&mut c.head), &prefix, None);
-            qualify(&mut c.body, &prefix, None);
         }
         generated = format!("program:{:x}", Sha256::digest(program.as_bytes()));
         (target.as_str(), generated.as_str())
@@ -431,6 +459,14 @@ pub(super) async fn apply_program(
         .await
         .map_err(|_| Error::new("Invalid catalog"))?;
 
+    if let Some(prefix) = local_prefix {
+        for stmt in &mut statements {
+            if let Stmt::Clause(c) = stmt {
+                qualify(std::slice::from_mut(&mut c.head), &prefix, &old, true);
+                qualify(&mut c.body, &prefix, &old, true);
+            }
+        }
+    }
     let mut vocab = dl::declared(&statements, &old);
     dl::check(&statements, &old, &vocab).map_err(|e| Error::new(e.show(program)))?;
     let mut dependencies = HashSet::new();
@@ -483,6 +519,8 @@ pub(super) async fn apply_program(
         let dependencies: Vec<&str> = dependencies.into_iter().collect();
         let unsafe_dependency: bool = sqlx::query_scalar(
             "select exists(select from datalog.predicate where name=any($1)
+             and not graph.label_covers(array[$2],circle_labels)
+             union all select from graph.node_kind where account=public.instance_account() and kind=any($1)
              and not graph.label_covers(array[$2],circle_labels))",
         )
         .bind(dependencies)

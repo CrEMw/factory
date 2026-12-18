@@ -25,6 +25,14 @@ The result is `{"columns":["Y"],"rows":[["b"],["c"]],"truncated":false}`. The te
 predicates never enter the catalog or journal. Each stored input is filtered for the caller.
 Declarations, retractions, constraints and overriding visible predicate names are rejected.
 
+When the managed graph catalog is enabled, each visible ontology node kind supplies
+a read-only unary predicate. For example, `?- ticket(T).` returns the same IDs as
+`?- hub_kind(T, "ticket").` with the same row restrictions and result limit.
+Use `{ ticket { id } }` in GraphQL. A visible type with no instances returns no rows.
+A new type such as `flight_ticket` gets its own predicate on the next request.
+No new facts are stored. Use `hub_kind` for names reserved by the language or Hub,
+or when an existing predicate or generated GraphQL name takes precedence.
+
 `write_datalog` takes a program of declarations, facts, persistent rules or exact withdrawals.
 For shared facts and rules you can send just `program` when you have exactly one writable
 schema scope. Otherwise select it with `circle`. For example:

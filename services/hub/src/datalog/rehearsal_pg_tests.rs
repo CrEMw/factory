@@ -125,6 +125,17 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
     .await?;
     assert_eq!(refresh(&mut tx).await?, 14); // three tickets and two confirmed edges
     assert_eq!(refresh(&mut tx).await?, 0);
+    sqlx::raw_sql(
+        "set local jit=off;
+         insert into graph.node_kind(kind,circle_labels,writer_circle) values
+            ('flight_ticket',array['team'],'team'), ('task',array['team'],'team'),
+            ('ask_datalog',array['home'],'home');
+         insert into graph.node(kind,key,circle_labels,writer_circle) values
+            ('flight_ticket','first',array['team'],'team');",
+    )
+    .execute(&mut *tx)
+    .await?;
+    refresh(&mut tx).await?;
     for (actor, paths) in [("user:alice", 3), ("user:bob", 1)] {
         sqlx::raw_sql("set local role hub; set local hub.actor_kind='human';")
             .execute(&mut *tx)
@@ -135,6 +146,30 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
             .await?;
         let vocab = program::catalog(&mut tx).await?;
         super::schema::build(vocab.clone()).unwrap();
+        assert!(vocab.get("ask_datalog").is_none());
+        let tickets = program::ask(&mut tx, &vocab, "?- ticket(T).", 100)
+            .await
+            .unwrap();
+        let kind = program::ask(&mut tx, &vocab, r#"?- hub_kind(T,"ticket")."#, 100)
+            .await
+            .unwrap();
+        assert_eq!(tickets, kind);
+        assert_eq!(
+            tickets["rows"].as_array().unwrap().len(),
+            if actor == "user:alice" { 3 } else { 2 }
+        );
+        assert!(dl::parse_check(r#"ticket("fake")."#, &vocab).is_err());
+        let sample = program::ask(&mut tx, &vocab, "?- flight_ticket(X).", 100).await;
+        if actor == "user:alice" {
+            assert_eq!(sample.unwrap()["rows"].as_array().unwrap().len(), 1);
+            let empty = program::ask(&mut tx, &vocab, "?- task(X).", 100)
+                .await
+                .unwrap();
+            assert_eq!(empty["rows"], serde_json::json!([]));
+        } else {
+            assert!(sample.is_err());
+            assert!(vocab.get("task").is_none());
+        }
         let result = program::ask(&mut tx, &vocab, "?- hub_precedes(X,Y).", 100)
             .await
             .unwrap();
@@ -319,6 +354,23 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
     tx.commit().await?;
     check_plan(&hub, &db, &owner).await?;
     for (user, total) in [("alice", 3), ("bob", 2)] {
+        let (status, result) = crate::scoped_domain_pg_tests::call(
+            &hub,
+            user,
+            "human",
+            "POST",
+            super::PATH,
+            serde_json::json!({"operation":"query","request":{"query":"{ticket{id}}"}}),
+        )
+        .await;
+        assert_eq!(status, 200, "{result}");
+        assert_eq!(
+            result["data"]["ticket"]
+                .as_array()
+                .expect("ticket list")
+                .len(),
+            total
+        );
         for path in [
             "/api/ticket-page",
             "/api/ticket-stats",
@@ -348,6 +400,32 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
         ).await;
         assert_eq!(status, 200, "{result}");
     }
+    for (program, ok) in [
+        (r#"ticket("fake")."#, false),
+        ("work(X) :- ticket(X).", true),
+    ] {
+        let (status, result) = crate::scoped_domain_pg_tests::call(
+            &hub,
+            "alice",
+            "agent",
+            "POST",
+            super::WRITE_PATH,
+            serde_json::json!({"circle":"home","program":program}),
+        )
+        .await;
+        assert_eq!(status.is_success(), ok, "{result}");
+    }
+    let (status, result) = crate::scoped_domain_pg_tests::call(
+        &hub,
+        "alice",
+        "agent",
+        "POST",
+        super::READ_PATH,
+        serde_json::json!({"program":"?- factory_work(X)."}),
+    )
+    .await;
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(result["rows"].as_array().unwrap().len(), 3);
     let (status, result) = crate::scoped_domain_pg_tests::call(
         &hub,"alice","agent","POST",super::PATH,
         serde_json::json!({"operation":"query","request":{"query":"{ changeCursor factoryNote { id } }"}})
