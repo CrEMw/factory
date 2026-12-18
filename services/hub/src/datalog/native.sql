@@ -145,6 +145,9 @@ DO $replace$
 DECLARE
     r record;
     condition text;
+    edge_view text := pg_get_viewdef('graph.edge_v'::regclass);
+    baseline_view text := pg_get_viewdef('plan.baseline_live'::regclass);
+    flow_view text := pg_get_viewdef('plan.flow_stream_live'::regclass);
 BEGIN
     -- Fail on any unrecognized dependency. Never cascade to client objects.
     DROP POLICY audience ON datalog.fact;
@@ -176,8 +179,22 @@ BEGIN
         END IF;
         EXECUTE format('GRANT SELECT ON %s TO hub',r.src);
     END LOOP;
+    EXECUTE 'CREATE VIEW graph.edge_v WITH (security_invoker=true) AS '||edge_view;
+    EXECUTE 'CREATE VIEW plan.baseline_live WITH (security_invoker=true) AS '||baseline_view;
+    EXECUTE 'CREATE VIEW plan.flow_stream_live AS '||flow_view;
+    REVOKE ALL ON plan.flow_stream_live FROM PUBLIC,hub,hub_web;
+    GRANT SELECT ON graph.edge_v,plan.baseline_live TO hub;
 END
 $replace$;
+
+CREATE FUNCTION graph.property_applies(definition graph.property_definition, target text[]) RETURNS boolean
+    LANGUAGE sql STABLE SET search_path TO 'pg_catalog', 'pg_temp' AS $$
+    SELECT graph.scope_applies(definition.circle_labels, target)
+        AND (NOT definition.delegated OR graph.scope_applies(target, definition.circle_labels))
+$$;
+
+REVOKE ALL ON FUNCTION graph.property_applies(graph.property_definition, text[]) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION graph.property_applies(graph.property_definition, text[]) TO hub;
 
 -- Evaluate each source policy once per statement, even for nested-loop joins.
 CREATE VIEW datalog.graph_input WITH (security_invoker = true) AS

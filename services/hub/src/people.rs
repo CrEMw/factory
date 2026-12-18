@@ -496,7 +496,7 @@ pub async fn list_people(
          left join graph.ticket gt on gt.node_id = e.src \
          left join tickets t on t.seq = gt.ticket_seq \
          where gp.account = (select public.instance_account()) \
-         group by gp.node_id, n.retired_at order by gp.handle",
+         group by gp.node_id, gp.handle, gp.name, gp.email, gp.aliases, gp.is_agent, n.retired_at order by gp.handle",
     )
     .fetch_all(&mut *tx)
     .instrument(telemetry::db_span("select people"))

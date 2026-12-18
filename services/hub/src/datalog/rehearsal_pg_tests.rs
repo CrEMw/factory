@@ -293,6 +293,29 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
     .await?;
     assert_eq!(internal, 0);
     tx.commit().await?;
+    for (user, total) in [("alice", 3), ("bob", 2)] {
+        for path in [
+            "/api/ticket-page",
+            "/api/ticket-stats",
+            "/api/projects",
+            "/api/people",
+            "/api/components",
+        ] {
+            let (status, result) = crate::scoped_domain_pg_tests::call(
+                &hub,
+                user,
+                "human",
+                "GET",
+                path,
+                serde_json::Value::Null,
+            )
+            .await;
+            assert_eq!(status, 200, "{path} {result}");
+            if path == "/api/ticket-page" {
+                assert_eq!(result["total"], total, "{user}");
+            }
+        }
+    }
     for _ in 0..2 {
         let (status,result) = crate::scoped_domain_pg_tests::call(
             &hub, "alice", "agent", "POST", super::WRITE_PATH,
