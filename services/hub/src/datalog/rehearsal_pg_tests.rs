@@ -355,3 +355,99 @@ pub(super) async fn refresh(tx: &mut Tx) -> anyhow::Result<u64> {
     assert!(identical);
     Ok(changed)
 }
+
+#[tokio::test]
+#[ignore = "needs Aspire PostgreSQL"]
+async fn owner_dispatch_survives_conversion() -> anyhow::Result<()> {
+    use crate::scoped_domain_pg_tests::{call, fixture};
+    use serde_json::json;
+    let (admin, database, owner, db, hub) = fixture("dispatch").await;
+    sqlx::raw_sql("begin; set local hub.actor='fixture'; set local hub.actor_kind='seed';
+        insert into public.tickets(code,project,summary,status) values ('a','demo','Design','doing');
+        insert into graph.circle values ('home',true);
+        insert into graph.circle_member(circle,principal,can_write,agent_read,agent_write) values
+          ('home','user:alice',true,true,true),('home','user:bob',true,true,true);
+        update graph.node set circle_labels=array['home'],writer_circle='home' where kind='ticket';
+        commit;").execute(&owner).await?;
+    let actor = crate::tx::Actor {
+        id: "user:alice".into(),
+        kind: "agent".into(),
+        meta: Some(json!({"claim":{"why":"delivery test"}})),
+    };
+    let request = json!({"request_key":"test","ticket_code":"a","source_session":"from","destination_session":"to",
+        "message_at":"2026-01-01T00:00:00Z","message_ref":"request","message_text":"test"});
+    crate::handoffs::queue(&db, &actor, "Test", request.as_object().unwrap().clone())
+        .await
+        .unwrap();
+    let mut tx = owner.begin().await?;
+    sqlx::raw_sql("set local hub.actor='fixture';set local hub.actor_kind='seed'")
+        .execute(&mut *tx)
+        .await?;
+    refresh(&mut tx).await?;
+    tx.commit().await?;
+    let read = |who| {
+        call(
+            &hub,
+            who,
+            "agent",
+            "POST",
+            super::READ_PATH,
+            json!({"program":"?- hub_dispatch(H,S,D,C)."}),
+        )
+    };
+    let (status, result) = read("alice").await;
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(result["rows"][0][1], "queued", "{result}");
+    let id = result["rows"][0][0].as_str().unwrap();
+    let write = |who, step: &str, key: &str, dest: &str, proof: &str| {
+        call(
+            &hub,
+            who,
+            "agent",
+            "POST",
+            super::WRITE_PATH,
+            json!({
+        "program":format!(r#"hub_handoff_step("{id}","{dest}","{step}","{proof}")."#),
+        "circle":"home","private":true,"sourceKey":key}),
+        )
+    };
+    assert_eq!(read("bob").await.1["rows"], json!([]));
+    assert_eq!(write("bob", "claim", "bad", "to", "").await.0, 409);
+    assert_eq!(write("alice", "claim", "bad", "other", "").await.0, 409);
+    let (a, b) = tokio::join!(
+        write("alice", "claim", "one", "to", ""),
+        write("alice", "claim", "two", "to", "")
+    );
+    let mut codes = [a.0.as_u16(), b.0.as_u16()];
+    codes.sort();
+    assert_eq!(codes, [200, 409], "{a:?} {b:?}");
+    assert_eq!(read("alice").await.1["rows"][0][1], "dispatching");
+    let mut tx = owner.begin().await?;
+    sqlx::raw_sql("set local hub.native_copy='isolated';set local hub.actor='fixture';set local hub.actor_kind='seed'").execute(&mut *tx).await?;
+    sqlx::raw_sql(include_str!("native.sql"))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    assert_eq!(write("alice", "claim", "three", "to", "").await.0, 409);
+    for step in ["accepted", "delivered", "acknowledged"] {
+        for _ in 0..2 {
+            let (status, result) = write("alice", step, step, "to", "proof").await;
+            assert_eq!(status, 200, "{step} {result}");
+        }
+        let current = read("alice").await.1;
+        assert_eq!(current["rows"][0][1], step, "{current}");
+        assert_eq!(read("bob").await.1["rows"], json!([]));
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from graph.handoff_event")
+            .fetch_one(&owner)
+            .await?,
+        5
+    );
+    db.close().await;
+    owner.close().await;
+    sqlx::query(&format!("drop database {database} with (force)"))
+        .execute(&admin)
+        .await?;
+    Ok(())
+}

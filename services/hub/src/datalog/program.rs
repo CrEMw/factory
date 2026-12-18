@@ -341,6 +341,22 @@ pub(super) async fn apply_program(
         .execute(&mut **tx)
         .await
         .map_err(db_error)?;
+    if let [Stmt::Clause(c)] = statements.as_slice()
+        && c.body.is_empty()
+        && c.head.pred == "hub_handoff_step"
+    {
+        if !private {
+            return Err(Error::new("Dispatch requires a private assertion"));
+        }
+        let args = tuple(&c.head)?;
+        crate::handoffs::dispatch(tx, actor, circle, source_key, args.as_array().unwrap())
+            .await
+            .map_err(|e| match e {
+                crate::AppError::Client(status, msg) => Error(status, msg.into()),
+                _ => Error(StatusCode::INTERNAL_SERVER_ERROR, "Dispatch failed".into()),
+            })?;
+        return Ok(json!({"sourceKey":source_key,"statements":1}));
+    }
     let old = catalog(tx)
         .await
         .map_err(|_| Error::new("Invalid catalog"))?;

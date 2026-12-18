@@ -236,23 +236,21 @@ circle-aware native planning before these project declarations can be enabled th
 
 #### Cross-session handoffs
 
-Use the existing `createNode` mutation with the `handoff` label and a caller-stable `requestKey`. Supply the existing
-ticket code, source and destination session references, and the requesting message's reference, timestamp and text.
-Historical records may supply a verified `messageSha256` in place of text retained in its source.
-Include the source author when verified. The Hub separately records the signed-in submitting identity. An optional
-decision with its source reference links to the project, ticket and requesting message. The handoff and delivery
-outbox commit together. Submitting the same request returns the same handoff.
+For an existing queued handoff, the initiating user can read
+`?- hub_dispatch("7re",State,Destination,Circle).` through `read_datalog`. The
+projection checks the ticket, both endpoints and the destination edge. Require
+exactly one result. Keep the original destination and circle for each transition.
 
-Use `edges(node: ...)` to read the handoff's work, sessions, request and evidence. The ticket's scope and the submitting
-identity apply to the handoff, its related source records, and change events. The legacy ticket history excludes these
-private edges. The Hub requires a write reason from the MCP claim or the authenticated graph input.
-
-A dispatcher uses `updateNode` with the handoff ID, a distinct `eventKey` and the transition. A successful `claim` on
-a queued record grants one dispatch attempt. A replayed claim returns a conflict. Record the provider's receipt as
-`accepted`. Record `delivered` only with evidence from the destination, followed by `acknowledged` with a separate
-source reference. Record `completed` and `released` with evidence. Use `attach_evidence` to link source artifacts
-without advancing delivery. Verification and deployment evidence require the exact revision. An optional
-`observedAt` preserves the original event time when backfilling.
+Send `hub_handoff_step("7re","<destination>","claim","").` with `write_datalog`,
+the returned circle, `private: true`, a claim reason and a unique source key.
+A successful claim authorizes one send. A repeated or competing claim conflicts.
+The fourth argument is the provider receipt for `accepted`, then the distinct
+source reference for each of `delivered` and `acknowledged`. Retry those steps
+with the same key and payload. The outbox and transition evidence commit
+together. Converted copies retain proof in the handoff journal. They do not
+create separate evidence nodes. This adapter covers dispatch of existing work
+through acknowledgement. Queue creation, completion and release still depend
+on the original domain writer.
 
 After an uncertain send, check the destination for the handoff marker before changing state. A confirmed match can
 record delivery even when the provider's acceptance response was lost. Keep an unconfirmed attempt in `dispatching`.

@@ -58,7 +58,7 @@ function registerDatalogTools(server: McpServer, userId?: string, clientId?: str
   }, (input, ctx) => run('read', input, ctx.mcpReq.signal));
   server.registerTool('write_datalog', {
     description: 'Persist a Datalog program in a circle. Supply claim.why and reuse the sourceKey on retries. ' +
-      'Private programs may only change facts for the signed-in user. For circle policy send one fact with ontology.circlePolicyRevision: ' +
+      'Private programs may only change facts for the signed-in user. For circle policy send one fact with the result of ?- hub_policy_revision(R).: ' +
       'hub_circle_create(rev,home), hub_circle_member(rev,userId,canWrite,agentRead,agentWrite,canSchema,isOwner) or hub_circle_revoke(rev,userId).',
     annotations: { readOnlyHint: false },
     inputSchema: writeInput

@@ -1,6 +1,6 @@
 DO $guard$
 BEGIN
-    IF (current_database() !~ '^hub_(rehearsal|captures|owners)_[0-9]+$' AND current_database() !~ '_native$')
+    IF (current_database() !~ '^hub_(rehearsal|captures|owners|dispatch)_[0-9]+$' AND current_database() !~ '_native$')
        OR current_setting('hub.native_copy', true) IS DISTINCT FROM 'isolated' THEN
         RAISE EXCEPTION 'native cutover requires an isolated database copy';
     END IF;
@@ -145,6 +145,7 @@ DO $replace$
 DECLARE
     r record;
     condition text;
+    dispatch_view text := pg_get_viewdef('datalog.dispatch_rows'::regclass);
     edge_view text := pg_get_viewdef('graph.edge_v'::regclass);
     baseline_view text := pg_get_viewdef('plan.baseline_live'::regclass);
     flow_view text := pg_get_viewdef('plan.flow_stream_live'::regclass);
@@ -152,7 +153,7 @@ BEGIN
     -- Fail on any unrecognized dependency. Never cascade to client objects.
     DROP POLICY audience ON datalog.fact;
     DROP POLICY read ON datalog.event;
-    DROP VIEW datalog.graph_rows, datalog.graph_input, graph.edge_v, plan.baseline_live, plan.flow_stream_live;
+    DROP VIEW datalog.graph_rows, datalog.dispatch_rows, datalog.graph_input, graph.edge_v, plan.baseline_live, plan.flow_stream_live;
     ALTER TABLE datalog.fact DROP CONSTRAINT fact_writer_circle_fkey;
     ALTER TABLE datalog.predicate DROP CONSTRAINT predicate_writer_circle_fkey;
     DROP FUNCTION graph.check_property(graph.property_definition,jsonb),
@@ -179,6 +180,9 @@ BEGIN
         END IF;
         EXECUTE format('GRANT SELECT ON %s TO hub',r.src);
     END LOOP;
+    EXECUTE 'CREATE VIEW datalog.dispatch_rows WITH (security_invoker=true) AS '||dispatch_view;
+    REVOKE ALL ON datalog.dispatch_rows FROM PUBLIC,hub_web;
+    GRANT SELECT ON datalog.dispatch_rows TO hub;
     EXECUTE 'CREATE VIEW graph.edge_v WITH (security_invoker=true) AS '||edge_view;
     EXECUTE 'CREATE VIEW plan.baseline_live WITH (security_invoker=true) AS '||baseline_view;
     EXECUTE 'CREATE VIEW plan.flow_stream_live AS '||flow_view;
@@ -258,7 +262,8 @@ WHERE e.account=public.instance_account() AND e.segment_index >= 0 AND e.segment
 -- source access hides old data and old journal payloads before the next refresh.
 CREATE VIEW datalog.graph_rows WITH (security_invoker = true) AS
 SELECT p.id AS predicate,i.args,i.labels AS circle_labels,i.writer_circle,i.private_owner,i.source_key
-FROM datalog.graph_input i JOIN datalog.predicate p ON p.name=i.name AND p.managed;
+FROM datalog.graph_input i JOIN datalog.predicate p ON p.name=i.name AND p.managed
+UNION ALL TABLE datalog.dispatch_rows;
 REVOKE ALL ON datalog.graph_input,datalog.graph_rows FROM PUBLIC,hub_web;
 GRANT SELECT ON datalog.graph_input,datalog.graph_rows TO hub;
 
@@ -274,7 +279,7 @@ BEGIN
 END
 $policies$;
 
--- Only the signed-in circle owner path can mutate these system facts.
+-- Only domain functions may mutate their system facts.
 -- Serialize policy changes before looking up the revision or a replay.
 CREATE FUNCTION datalog.set_control_fact(relation_name text, identity_fields text[], terms text[])
 RETURNS integer LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
@@ -296,7 +301,7 @@ BEGIN
     END IF;
     IF next_args IS NOT DISTINCT FROM prior.args THEN RETURN 0; END IF;
     IF prior.id IS NOT NULL THEN
-        IF relation_name NOT IN ('circle_member','circle_policy_state') THEN
+        IF relation_name NOT IN ('circle_member','circle_policy_state','handoff_outbox','node') THEN
             RAISE EXCEPTION 'immutable control fact' USING ERRCODE='GRCFL';
         END IF;
         DELETE FROM datalog.fact WHERE id=prior.id;
@@ -427,3 +432,65 @@ BEGIN
     RETURN jsonb_build_object('revision',revision);
 END
 $$;
+
+-- Serialize the compare-and-set with receipt uniqueness. The transition
+-- evidence and its owner stay on the original journal relation.
+CREATE FUNCTION datalog.advance_dispatch(h bigint, dest text, target text, action text, p_input jsonb)
+RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+DECLARE
+    n graph.node;
+    o graph.handoff_outbox;
+    src text;
+    next_state text;
+    proof text := p_input->'evidence'->0->>'source_ref';
+    terms text[];
+BEGIN
+    PERFORM pg_advisory_xact_lock(hashtext('datalog.dispatch'),0);
+    SELECT * INTO STRICT n FROM graph.node WHERE id=h;
+    SELECT * INTO STRICT o FROM graph.handoff_outbox WHERE node_id=h;
+    src := 'legacy:graph:dispatch:'||n.scope_id;
+    IF NOT coalesce(n.work_owner=graph.work_principal() AND n.writer_circle=target
+       AND graph.work_ticket_readable(n.account,n.work_ticket)
+       AND graph.writable(n.circle_labels,n.writer_circle)
+       AND (SELECT count(*)=1 AND bool_and(args->>2=dest AND graph.fact_visible(circle_labels))
+            FROM datalog.dispatch_rows WHERE source_key=src),false) THEN
+        RAISE EXCEPTION 'dispatch unavailable' USING ERRCODE='GRDEN';
+    END IF;
+    next_state := CASE
+        WHEN action='claim' AND o.state='queued' THEN 'dispatching'
+        WHEN action='accepted' AND o.state='dispatching' AND length(p_input->>'receipt') BETWEEN 1 AND 512 THEN 'accepted'
+        WHEN action='delivered' AND o.state IN ('dispatching','accepted') AND length(proof)>0
+            AND p_input->'evidence'->0->>'kind'='delivery' THEN 'delivered'
+        WHEN action='acknowledged' AND o.state='delivered' AND length(proof)>0
+            AND p_input->'evidence'->0->>'kind'='acknowledgement' THEN 'acknowledged'
+    END;
+    IF next_state IS NULL OR action IS DISTINCT FROM p_input->>'transition'
+       OR nullif(p_input->>'event_key','') IS NULL OR EXISTS (
+           SELECT FROM graph.handoff_event WHERE node_id=h AND event_key=p_input->>'event_key'
+       ) THEN RAISE EXCEPTION 'dispatch conflict' USING ERRCODE='GRCFL'; END IF;
+    IF action='accepted' THEN
+        o.receipt := p_input->>'receipt';
+        IF EXISTS (SELECT FROM graph.handoff_outbox b WHERE b.receipt=o.receipt) THEN
+            RAISE EXCEPTION 'dispatch conflict' USING ERRCODE='GRCFL';
+        END IF;
+        n.properties := n.properties || jsonb_build_object('receipt',o.receipt);
+    END IF;
+    n.properties := n.properties || jsonb_build_object('delivery_state',next_state);
+    SELECT array_agg(CASE WHEN s->>'name'='properties' THEN n.properties::text
+                          WHEN f.args->>(i::int-1)<>'0' THEN substr(f.args->>(i::int-1),2) END ORDER BY i)
+    INTO terms FROM datalog.predicate p JOIN datalog.fact f ON f.predicate=p.id
+    CROSS JOIN LATERAL jsonb_array_elements(p.places) WITH ORDINALITY AS slots(s,i)
+    WHERE p.name='internal_graph_node' AND p.internal AND f.args->>0='1'||h::text;
+    IF terms IS NULL THEN RAISE EXCEPTION 'missing handoff'; END IF;
+    PERFORM datalog.set_control_fact('node',ARRAY[h::text],terms);
+    PERFORM datalog.set_control_fact('handoff_outbox',ARRAY[h::text],ARRAY[h::text,next_state,o.receipt]);
+    PERFORM datalog.set_control_fact('handoff_event',ARRAY[h::text,p_input->>'event_key'],
+        ARRAY[h::text,p_input->>'event_key',action,p_input::text,n.work_owner,clock_timestamp()::text,
+              nullif(current_setting('hub.actor_meta',true),'')]);
+    DELETE FROM datalog.fact WHERE source_key=src;
+    INSERT INTO datalog.fact(predicate,args,circle_labels,writer_circle,private_owner,source_key)
+        SELECT * FROM datalog.dispatch_rows WHERE source_key=src;
+END
+$$;
+REVOKE ALL ON FUNCTION datalog.advance_dispatch(bigint,text,text,text,jsonb) FROM PUBLIC,hub_web;
+GRANT EXECUTE ON FUNCTION datalog.advance_dispatch(bigint,text,text,text,jsonb) TO hub;
