@@ -6,6 +6,11 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+### Added
+
+- End a `write_datalog` program with one `?-` query to read the result in the same transaction.
+  If the query fails, the write is rolled back.
+
 ### Changed
 
 - Number tickets and all other graph objects from one counter. A ticket and its node now have the same number.

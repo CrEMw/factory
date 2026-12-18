@@ -43,6 +43,17 @@ fn qualify(lits: &mut [dl::Lit], prefix: &str, visible: &Vocab, writing: bool) {
     }
 }
 
+// Short names resolve in the caller's only editable namespace.
+fn sole_prefix(visible: &Vocab) -> Result<Option<String>> {
+    let Some(scopes) = visible.get("hub_edit_scope") else {
+        return Ok(None);
+    };
+    let [scope] = scopes.clauses.as_slice() else {
+        return Ok(None);
+    };
+    Ok(tuple(&scope.head)?[1].as_str().map(|ns| format!("{ns}_")))
+}
+
 #[tracing::instrument(name = "datalog.ask", skip_all)]
 pub(super) async fn ask(tx: &mut Tx, old: &Vocab, program: &str, limit: i64) -> Result<Value> {
     if program.len() > 32_000 || !(1..=MAX_LIMIT).contains(&limit) {
@@ -50,11 +61,9 @@ pub(super) async fn ask(tx: &mut Tx, old: &Vocab, program: &str, limit: i64) -> 
     }
     let mut parsed = dl::parse(program).map_err(|e| Error::new(e.show(program)))?;
     if let [Stmt::Ask { body, .. }] = parsed.as_mut_slice()
-        && let Some(scopes) = old.get("hub_edit_scope")
-        && let [scope] = scopes.clauses.as_slice()
-        && let Some(ns) = tuple(&scope.head)?[1].as_str()
+        && let Some(prefix) = sole_prefix(old)?
     {
-        qualify(body, &format!("{ns}_"), old, false);
+        qualify(body, &prefix, old, false);
     }
     let vocab = dl::declared(&parsed, old);
     dl::check(&parsed, old, &vocab).map_err(|e| Error::new(e.show(program)))?;
@@ -83,8 +92,11 @@ pub(super) async fn ask(tx: &mut Tx, old: &Vocab, program: &str, limit: i64) -> 
         rules.entry(name.clone()).or_default().push(clause.clone());
     }
 
-    let limit = limit as usize;
-    let sql = dl::sql::compile(&rules, body, &vocab, limit).map_err(Error::new)?;
+    let sql = dl::sql::compile(&rules, body, &vocab, limit as usize).map_err(Error::new)?;
+    answer(tx, sql, limit as usize).await
+}
+
+async fn answer(tx: &mut Tx, sql: dl::Sql, limit: usize) -> Result<Value> {
     let (columns, mut rows) = super::run(tx, sql).await?;
     let truncated = rows.len() > limit;
     rows.truncate(limit);
@@ -356,10 +368,76 @@ pub(super) async fn apply_program(
         return Err(Error::new("Invalid program size"));
     }
     let mut statements = dl::parse(program).map_err(|e| Error::new(e.show(program)))?;
+    let question = statements.pop_if(|s| matches!(s, Stmt::Ask { .. }));
+    if statements.iter().any(|s| matches!(s, Stmt::Ask { .. })) {
+        return Err(Error::new("End a write with at most one ?- query"));
+    }
+    // The generated source key covers the write alone, so adding a query replays the same facts.
+    let source = question
+        .as_ref()
+        .map_or(program, |q| before(program, q.pos()))
+        .trim_end();
+    let mut prefix = None;
+    let mut result = write_program(
+        tx,
+        actor,
+        source,
+        statements,
+        circle,
+        private,
+        source_key,
+        &mut prefix,
+    )
+    .await?;
+    if let Some(Stmt::Ask { mut body, pos }) = question {
+        let vocab = catalog(tx)
+            .await
+            .map_err(|_| Error::new("Invalid catalog"))?;
+        if let Some(prefix) = prefix.map_or_else(|| sole_prefix(&vocab), |p| Ok(Some(p)))? {
+            qualify(&mut body, &prefix, &vocab, false);
+        }
+        let ask = [Stmt::Ask { body, pos }];
+        dl::check(&ask, &vocab, &vocab).map_err(|e| Error::new(e.show(program)))?;
+        let [Stmt::Ask { body, .. }] = &ask else {
+            unreachable!()
+        };
+        let limit = super::DEFAULT_LIMIT as usize;
+        let sql = dl::sql::compile(&vocab.rules_map(), body, &vocab, limit).map_err(Error::new)?;
+        let Value::Object(rows) = answer(tx, sql, limit).await? else {
+            unreachable!()
+        };
+        result.as_object_mut().expect("write result").extend(rows);
+    }
+    Ok(result)
+}
+
+fn before(program: &str, pos: dl::Pos) -> &str {
+    let start: usize = program
+        .split_inclusive('\n')
+        .take(pos.line - 1)
+        .map(str::len)
+        .sum();
+    let end = program[start..]
+        .char_indices()
+        .nth(pos.col - 1)
+        .map_or(program.len(), |(i, _)| start + i);
+    &program[..end]
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_program(
+    tx: &mut Tx,
+    actor: &Actor,
+    program: &str,
+    mut statements: Vec<Stmt>,
+    circle: Option<&str>,
+    private: bool,
+    source_key: Option<&str>,
+    local_prefix: &mut Option<String>,
+) -> Result<Value> {
     if statements.is_empty() || statements.len() > 4096 {
         return Err(Error::new("Expected 1 to 4096 Datalog statements"));
     }
-    let mut local_prefix = None;
     let scopes;
     let generated;
     let (circle, source_key) = if let Some(key) = source_key {
@@ -384,7 +462,7 @@ pub(super) async fn apply_program(
                 "Specify one authorized circle with schema access",
             ));
         };
-        local_prefix = Some(format!("{ns}_"));
+        *local_prefix = Some(format!("{ns}_"));
         for stmt in &mut statements {
             let Stmt::Clause(c) = stmt else {
                 return Err(Error::new("Short form accepts facts and rules only"));
@@ -462,8 +540,8 @@ pub(super) async fn apply_program(
     if let Some(prefix) = local_prefix {
         for stmt in &mut statements {
             if let Stmt::Clause(c) = stmt {
-                qualify(std::slice::from_mut(&mut c.head), &prefix, &old, true);
-                qualify(&mut c.body, &prefix, &old, true);
+                qualify(std::slice::from_mut(&mut c.head), prefix, &old, true);
+                qualify(&mut c.body, prefix, &old, true);
             }
         }
     }
@@ -623,4 +701,19 @@ pub(crate) async fn refresh_graph(tx: &mut Tx) -> anyhow::Result<u64> {
         .fetch_one(&mut **tx)
         .await?;
     Ok(changes.try_into()?)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_final_query_is_cut_at_its_position() {
+        for (write, ask) in [
+            ("a(1).", " ?- a(X)."),
+            ("a(\"é\").\n  b(2).", "\n  ?- b(X)."),
+        ] {
+            let program = format!("{write}{ask}");
+            let pos = dl::parse(&program).unwrap().last().unwrap().pos();
+            assert_eq!(super::before(&program, pos).trim_end(), write);
+        }
+    }
 }

@@ -42,6 +42,7 @@ test('direct Datalog tools send only program inputs to Hub and preserve signed-i
     const writeTool = tools.find((t: { name: string }) => t.name === 'write_datalog');
     assert.equal(readTool.annotations.readOnlyHint, true);
     assert.equal(writeTool.annotations.readOnlyHint, false);
+    assert.match(writeTool.description, /optional final \?- query/);
     assert.match(readTool.description, /fresh predicate names.*declarations or retractions/);
     assert.deepEqual(Object.keys(readTool.inputSchema.properties).sort(), ['limit', 'program']);
     assert.deepEqual(Object.keys(writeTool.inputSchema.properties).sort(), ['circle', 'claim', 'private', 'program', 'sourceKey']);
