@@ -207,6 +207,28 @@ No calculated score is stored. The planning forms still edit the inputs.
 
 ## Circle ownership
 
+Migration 1049 lets a signed-in reader join their own membership and visible hierarchy
+with authorized graph data. Use the same `read_datalog` tool. For example, find tickets
+whose responsible circle is one of your effective circles:
+
+```prolog
+mine(T, C) :- hub_belongs(_, C), hub_ticket_circle(T, C).
+?- mine(T, C).
+```
+
+- `hub_member(Principal, Circle)` is direct membership for the current identity only.
+  It includes eligible team rosters, personal-circle ownership and agent read restrictions.
+- `hub_parent(Child, Parent)` requires visibility of both endpoints.
+- `hub_belongs(Principal, Circle)` follows the parent relation recursively from direct
+  membership. A parent has no implicit read access to a child.
+- `hub_ticket_circle(Ticket, Circle)` identifies the writer circle. The ticket's labels,
+  owner and source checks still apply. The writer circle alone grants no permission.
+
+The first three predicates are request-local. They are read-only and have no independent
+change feed. Query again after a grant or revocation. After conversion membership lives in
+protected internal facts, with no second roster. Reader rules cannot change RLS or grant
+permissions. Submit a policy change separately with the previous revision.
+
 Read `?- hub_policy_revision(R).` with MCP `read_datalog`. Send one ground fact per
 `write_datalog` call with a non-private target `circle`, a reason in `claim.why` and a unique
 `sourceKey` (1–128 characters, starting with a letter or digit, then letters, digits or `._:-`).

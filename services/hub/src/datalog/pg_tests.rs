@@ -543,6 +543,50 @@ async fn check_team_ownership(native: bool) {
             )
         );
     }
+    let read = |user: &'static str, program: &str| {
+        call(
+            &hub,
+            user,
+            "agent",
+            "POST",
+            super::READ_PATH,
+            json!({"program":program}),
+        )
+    };
+    let parent = "?- hub_parent(C,P).";
+    let team = r#"?- hub_member(U,"team")."#;
+    let (status, mine) = read("alice", team).await;
+    assert_eq!(status, StatusCode::OK, "{mine}");
+    assert_eq!(mine["rows"], json!([["user:alice"]]));
+    assert_eq!(
+        read("alice", parent).await.1["rows"],
+        json!([["team", "home"]])
+    );
+    assert_eq!(read("bob", parent).await.1["rows"], json!([]));
+    let gql = send(
+        &hub,
+        "alice",
+        "query",
+        json!({"query":"{hubBelongs(circle: \"team\") { principal circle }}"}),
+    )
+    .await;
+    assert_eq!(
+        gql["data"]["hubBelongs"],
+        json!([{"principal":"user:alice","circle":"team"}]),
+        "{gql}"
+    );
+    for forged in [
+        r#"hub_member("user:bob","team")."#,
+        "hub_belongs(U,C) :- hub_member(U,C).",
+        r#"hub_parent("home","team")."#,
+    ] {
+        assert!(
+            write("alice", "team", "forged", forged)
+                .await
+                .0
+                .is_client_error()
+        );
+    }
     let grant = r#"hub_circle_member(1,"bob",true,true,false,true,true)."#;
     for (user, circle, fact) in [
         ("bob", "team", grant),
@@ -601,6 +645,7 @@ async fn check_team_ownership(native: bool) {
         write("alice", "team", "promote", owner_grant).await.0,
         StatusCode::OK
     );
+    assert_eq!(read("bob", team).await.1["rows"], json!([["user:bob"]]));
     let transfer = r#"hub_circle_revoke(4,"alice")."#;
     assert_eq!(
         write("bob", "team", "handoff", transfer).await.0,
@@ -617,6 +662,8 @@ async fn check_team_ownership(native: bool) {
         .0,
         StatusCode::FORBIDDEN
     );
+    assert_eq!(read("alice", team).await.1["rows"], json!([]));
+    assert_eq!(read("alice", parent).await.1["rows"], json!([]));
     let (status, current) = call(
         &hub,
         "bob",

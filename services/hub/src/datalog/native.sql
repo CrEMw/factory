@@ -293,8 +293,11 @@ WHERE e.account=public.instance_account() AND e.segment_index >= 0 AND e.segment
 -- Compare the complete tuple, not just its UUID. A changed value or revoked
 -- source access hides old data and old journal payloads before the next refresh.
 CREATE VIEW datalog.graph_rows WITH (security_invoker = true) AS
-SELECT p.id AS predicate,i.args,i.labels AS circle_labels,i.writer_circle,i.private_owner,i.source_key
-FROM datalog.graph_input i JOIN datalog.predicate p ON p.name=i.name AND p.managed
+SELECT p.id AS predicate,v.args,i.labels AS circle_labels,i.writer_circle,i.private_owner,i.source_key
+FROM datalog.graph_input i CROSS JOIN LATERAL (
+    SELECT i.name,i.args
+    UNION ALL SELECT 'hub_ticket_circle',jsonb_build_array(i.args->0,i.writer_circle) WHERE i.name='hub_status'
+) v JOIN datalog.predicate p ON p.name=v.name AND p.managed
 UNION ALL TABLE datalog.dispatch_rows
 UNION ALL TABLE datalog.plan_rows;
 REVOKE ALL ON datalog.graph_input,datalog.graph_rows FROM PUBLIC,hub_web;

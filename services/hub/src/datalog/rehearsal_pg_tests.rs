@@ -123,7 +123,7 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
     )
     .execute(&mut *tx)
     .await?;
-    assert_eq!(refresh(&mut tx).await?, 11); // three tickets and two confirmed edges
+    assert_eq!(refresh(&mut tx).await?, 14); // three tickets and two confirmed edges
     assert_eq!(refresh(&mut tx).await?, 0);
     for (actor, paths) in [("user:alice", 3), ("user:bob", 1)] {
         sqlx::raw_sql("set local role hub; set local hub.actor_kind='human';")
@@ -141,6 +141,21 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
         assert_eq!(result["rows"].as_array().unwrap().len(), paths);
         assert!(dl::parse_check(r#"hub_kind("fake","ticket")."#, &vocab).is_err());
     }
+    sqlx::raw_sql(
+        "reset role; set local hub.actor='fixture'; set local hub.actor_kind='seed';
+         insert into graph.circle_member(circle,principal,agent_read) values ('team','user:child',true);
+         set local role hub; set local hub.actor='user:child'; set local hub.actor_kind='agent';
+         set local jit=off; set local statement_timeout='5s';",
+    ).execute(&mut *tx).await?;
+    let child = program::catalog(&mut tx).await?;
+    let direct = program::ask(&mut tx, &child, "?- hub_member(U,C).", 100)
+        .await
+        .unwrap();
+    assert_eq!(direct["rows"], serde_json::json!([["user:child", "team"]]));
+    let inherited = program::ask(&mut tx, &child, r#"?- hub_belongs(U,"home")."#, 100)
+        .await
+        .unwrap();
+    assert_eq!(inherited["rows"], serde_json::json!([["user:child"]]));
     sqlx::raw_sql(
         "reset role; set local hub.actor='fixture'; set local hub.actor_kind='seed';
          update public.tickets set status='doing' where code='b';
@@ -278,7 +293,7 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
     sqlx::raw_sql(include_str!("native.sql"))
         .execute(&mut *tx)
         .await?;
-    sqlx::raw_sql("set local role hub; set local hub.actor='user:alice'; set local hub.actor_kind='agent';set local search_path=pg_catalog,datalog,pg_temp")
+    sqlx::raw_sql("set local role hub; set local hub.actor='user:alice'; set local hub.actor_kind='agent';set local jit=off;set local statement_timeout='5s';set local search_path=pg_catalog,datalog,pg_temp")
         .execute(&mut *tx).await?;
     let vocab = program::catalog(&mut tx).await?;
     assert!(!vocab.0.iter().any(|p| p.name.starts_with("internal_")));
@@ -286,6 +301,15 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
         .await
         .unwrap();
     assert_eq!(live["rows"].as_array().unwrap().len(), 3);
+    let mine = program::ask(
+        &mut tx,
+        &vocab,
+        "mine(T) :- hub_belongs(_,C), hub_ticket_circle(T,C). ?- mine(T).",
+        100,
+    )
+    .await
+    .unwrap();
+    assert_eq!(mine["rows"].as_array().unwrap().len(), 3);
     let internal: i64 = sqlx::query_scalar(
         "select count(*) from datalog.fact where starts_with(source_key,'legacy:internal:')",
     )

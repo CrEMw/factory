@@ -100,7 +100,8 @@ struct Definition {
 
 pub(super) async fn catalog(tx: &mut Tx) -> anyhow::Result<Vocab> {
     let rows = sqlx::query_as::<_, Definition>(
-        r#"select p.id, p.name, p.places, p.one, p.inverse, p.managed, datalog.can_declare(p.writer_circle) as mine,
+        r#"with circles as materialized (select * from datalog.my_circles())
+         select p.id, p.name, p.places, p.one, p.inverse, p.managed, datalog.can_declare(p.writer_circle) as mine,
            array(select c.text from datalog.clause c where c.predicate = p.id order by position) as clauses
          from datalog.predicate p
          union all
@@ -112,6 +113,19 @@ pub(super) async fn catalog(tx: &mut Tx) -> anyhow::Result<Vocab> {
                 false,null,false,true,array(select format('hub_edit_scope(%s,%s).',s->'circle',s->'namespace')
                      from jsonb_array_elements(graph.ontology_edit_scopes()) s
                      where datalog.can_declare(s->>'circle'))
+         union all
+         select -3,'hub_member','[{"name":"principal","type":"string"},{"name":"circle","type":"string"}]'::jsonb,
+                false,null,false,true,array(select format('hub_member(%s,%s).',
+                    to_json(current_setting('hub.actor',true)),to_json(c))
+                    from circles,unnest(member_of) c)
+         union all
+         select -4,'hub_parent','[{"name":"child","type":"string"},{"name":"parent","type":"string"}]'::jsonb,
+                false,null,false,true,array(select format('hub_parent(%s,%s).',pair->0,pair->1)
+                    from circles,jsonb_array_elements(parents) pair)
+         union all
+         select -5,'hub_belongs','[{"name":"principal","type":"string"},{"name":"circle","type":"string"}]'::jsonb,
+                false,null,false,true,array['hub_belongs(U,C) :- hub_member(U,C).',
+                    'hub_belongs(U,P) :- hub_belongs(U,C), hub_parent(C,P).']
          order by name"#
     ).fetch_all(&mut **tx).instrument(telemetry::db_span("read Datalog catalog")).await?;
     let mut vocab = Vocab::default();
