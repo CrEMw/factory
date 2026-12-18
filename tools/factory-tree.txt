@@ -302,6 +302,7 @@ services/hub/baseline/1047_dispatch.sql
 services/hub/baseline/1048_plan_facts.sql
 services/hub/baseline/1049_circle_facts.sql
 services/hub/baseline/1051_shared_object_numbers.sql
+services/hub/baseline/1052_circle_grants.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/examples/transcripts.dl

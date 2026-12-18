@@ -31,12 +31,13 @@ $$;
 REVOKE ALL ON FUNCTION graph.short_id(bigint) FROM PUBLIC, hub_web;
 GRANT EXECUTE ON FUNCTION graph.short_id(bigint) TO hub;
 
--- Old spellings of every node and edge, to rewrite stored references below.
+-- Old spellings of every node and edge, to rewrite stored references below. A link has no public ID any more,
+-- so its old spelling stays an opaque string and never becomes the ID of another object.
 CREATE TEMP TABLE refs (ref text PRIMARY KEY, scope_id text NOT NULL UNIQUE, id bigint NOT NULL, public_id text NOT NULL) ON COMMIT DROP;
 INSERT INTO refs
 SELECT datalog.public_id(n.scope_id), n.scope_id, i.id, graph.short_id(i.id)
 FROM graph.node n LEFT JOIN moved m ON m.old = n.id CROSS JOIN LATERAL (SELECT coalesce(m.new, n.id)) i(id)
-UNION ALL SELECT datalog.public_id(e.scope_id), e.scope_id, e.id, upper(graph.short_id(e.id)) FROM graph.edge e;
+UNION ALL SELECT datalog.public_id(e.scope_id), e.scope_id, e.id, datalog.public_id(e.scope_id) FROM graph.edge e;
 ANALYZE refs;
 
 -- A circle of a node takes the ID of that node.
@@ -325,7 +326,7 @@ FROM nodes n CROSS JOIN LATERAL (VALUES
     ('hub_kind',jsonb_build_array(n.ref,n.kind))
 ) f(name,args)
 UNION ALL
-SELECT 'hub_edge',jsonb_build_array(upper(graph.short_id(e.id)),a.ref,e.rel,b.ref),
+SELECT 'hub_edge',jsonb_build_array(a.ref,e.rel,b.ref),
        graph.canonical_edge_labels(e.circle_labels || e.writer_circle || a.labels || b.labels),
        e.writer_circle,coalesce(a.owner,b.owner),'legacy:graph:edge:' || e.id
 FROM graph.edge e JOIN nodes a ON a.id=e.src JOIN nodes b ON b.id=e.dst
@@ -388,6 +389,20 @@ ALTER TABLE graph.node DROP COLUMN scope_id;
 ALTER TABLE graph.edge DROP COLUMN scope_id;
 DROP FUNCTION datalog.public_id(uuid), graph.circle_node_uuid(text), graph.circle_node_ref(uuid);
 
+-- A link is its two objects and the relation, so a fact about it has no ID.
+DO $$
+BEGIN
+    IF EXISTS (SELECT FROM datalog.clause WHERE replace(text, 'hub_edge(_, ', '') ~ '\mhub_edge\(') THEN
+        RAISE EXCEPTION 'a rule uses the ID of a link, which goes away';
+    END IF;
+END
+$$;
+UPDATE datalog.predicate SET places = places - 0 WHERE name = 'hub_edge' AND managed AND jsonb_array_length(places) = 4;
+UPDATE datalog.clause SET text = replace(text, 'hub_edge(_, ', 'hub_edge(') WHERE strpos(text, 'hub_edge(_, ') > 0;
+UPDATE datalog.fact f SET args = args - 0 FROM datalog.predicate p WHERE p.id = f.predicate AND p.name = 'hub_edge' AND p.managed;
+UPDATE datalog.event e SET payload = payload - 0 FROM datalog.predicate p
+WHERE p.id = e.predicate AND p.name = 'hub_edge' AND p.managed AND e.kind = 'fact';
+
 -- In place: the facts stay the same statements, so the journal gets no new entries.
 CREATE FUNCTION pg_temp.renamed(args jsonb) RETURNS jsonb LANGUAGE sql STABLE AS $$
     SELECT jsonb_agg(CASE WHEN r.id IS NULL THEN a.value ELSE to_jsonb(r.public_id) END ORDER BY a.n)
@@ -407,8 +422,9 @@ FROM (SELECT c.predicate, c.position, string_agg(coalesce('"' || r.public_id || 
 WHERE (n.predicate, n.position) = (c.predicate, c.position) AND n.text <> c.text;
 
 -- The journal keeps a copy of every declaration and rule.
-UPDATE datalog.event e SET payload = e.payload || jsonb_build_object('circle_labels', p.circle_labels, 'writer_circle', p.writer_circle)
-FROM datalog.predicate p WHERE e.kind = 'predicate' AND p.id = e.predicate AND e.payload->>'writer_circle' <> p.writer_circle;
+UPDATE datalog.event e SET payload = e.payload || jsonb_build_object('circle_labels', p.circle_labels, 'writer_circle', p.writer_circle, 'places', p.places)
+FROM datalog.predicate p WHERE e.kind = 'predicate' AND p.id = e.predicate
+    AND (e.payload->>'writer_circle', e.payload->'places') IS DISTINCT FROM (p.writer_circle, p.places);
 UPDATE datalog.event e SET payload = e.payload || jsonb_build_object('text', c.text)
 FROM datalog.clause c WHERE e.kind = 'clause' AND (c.predicate, c.position) = (e.predicate, (e.payload->>'position')::integer)
     AND e.payload->>'text' <> c.text;

@@ -19,7 +19,7 @@ function boundedText(bytes: number) {
 const readInput = z.strictObject({ program: boundedText(32_000) });
 const writeInput = z.strictObject({ program: boundedText(256 * 1024) });
 const readResult = z.object({ columns: z.array(z.string()), rows: z.array(z.array(z.unknown())), truncated: z.boolean() });
-const writeResult = z.object({ statements: z.number().int(), private: z.number().int().optional(), revision: z.number().int().optional(),
+const writeResult = z.object({ statements: z.number().int(), private: z.number().int(),
   ...readResult.partial().shape });
 const rejection = z.object({ error: z.string() });
 
@@ -50,11 +50,11 @@ function registerDatalogTools(server: McpServer, userId?: string, clientId?: str
   }, (input, ctx) => run('read', input, ctx.mcpReq.signal));
   server.registerTool('write_datalog', {
     description: 'Write facts, rules and declarations, or withdraw a fact with retract. A fact without a circle is private to the signed-in user, ' +
-      'and the result counts them in private. in_circle(object, "circle"). shares the facts whose first argument is that object. ' +
-      'in_circle(_, "circle"). shares the whole program. A circle is its ID or the name of its team. IDs are quoted Base32 strings, as in GraphQL. New predicates and rules need one circle. ' +
+      'and the result counts them in private. in_circle("object", "circle"). shares the facts whose first argument is that object. ' +
+      'A new predicate or rule needs in_circle("its_name", "circle"). A circle is its ID or the name of its team. IDs are quoted Base32 strings, as in GraphQL. ' +
       'An optional final ?- query reads the result of the write and adds columns, rows and truncated. If it fails, nothing is written. ' +
-      'For circle policy send in_circle(_, "circle"). and one fact with the result of ?- hub_policy_revision(R).: ' +
-      'hub_circle_create(rev,home), hub_circle_member(rev,userId,canWrite,agentRead,agentWrite,canSchema,isOwner) or hub_circle_revoke(rev,userId).',
+      'Circles take the facts that a read shows: hub_parent("new", "home"). creates a circle that you own, hub_member("user:ID", "circle"). adds a reader, ' +
+      'hub_grant("user:ID", "circle", right). gives write, agent_read, agent_write, schema or owner. Use retract to withdraw a member or a right.',
     annotations: { readOnlyHint: false },
     inputSchema: writeInput
   }, (input, ctx) => run('write', input, ctx.mcpReq.signal, { why: 'Write with write_datalog' }));

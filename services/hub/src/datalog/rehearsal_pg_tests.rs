@@ -396,13 +396,18 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
     for _ in 0..2 {
         let (status,result) = crate::scoped_domain_pg_tests::call(
             &hub, "alice", "agent", "POST", super::WRITE_PATH,
-            serde_json::json!({"program":r#"in_circle(_,"home"). decl note(key:string). note("new")."#}),
+            serde_json::json!({"program":super::pg_tests::shared("home", r#"decl note(key:string). note("new")."#)}),
         ).await;
         assert_eq!(status, 200, "{result}");
     }
     for (program, ok) in [
-        (r#"ticket("fake")."#, false),
-        ("work(X) :- ticket(X).", true),
+        (r#"in_circle("fake","home"). ticket("fake")."#, false),
+        (r#"in_circle("work","home"). work(X) :- ticket(X)."#, true),
+        // A circle can use the name of a relation for its own predicate.
+        (
+            r#"in_circle("about","home"). decl about(topic: string, weight: number). about("x",1)."#,
+            true,
+        ),
     ] {
         let (status, result) = crate::scoped_domain_pg_tests::call(
             &hub,
@@ -410,7 +415,7 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
             "agent",
             "POST",
             super::WRITE_PATH,
-            serde_json::json!({"program":format!(r#"in_circle(_,"home"). {program}"#)}),
+            serde_json::json!({"program":program}),
         )
         .await;
         assert_eq!(status.is_success(), ok, "{result}");

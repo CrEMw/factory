@@ -83,6 +83,7 @@ async fn one_counter_numbers_every_object() -> anyhow::Result<()> {
             ('acme_topic','[{"name":"id","type":"string"}]',false,array['home'],'home'),
             ('acme_about','[{"name":"topic","type":"acme_topic"},{"name":"weight","type":"number"}]',false,array['home'],'home'),
             ('acme_mixed','[{"name":"text","type":"string"}]',false,array['home'],'home'),
+            ('acme_blocked','[{"name":"ticket","type":"hub_node"}]',false,array['home'],'home'),
             ('acme_first','[{"name":"ticket","type":"hub_node"}]',false,array['home'],'home');
          insert into datalog.fact(predicate,args,circle_labels,writer_circle,source_key)
             select p.id,case p.name when 'acme_owner' then jsonb_build_array(r.ref,'alice')
@@ -94,6 +95,8 @@ async fn one_counter_numbers_every_object() -> anyhow::Result<()> {
          insert into datalog.clause select p.id,0,format('acme_first(X) :- hub_status(X,_), X = "%s".',
                 (select datalog.public_id(scope_id) from graph.node where kind='ticket' and key='1'))
             from datalog.predicate p where p.name='acme_first';
+         insert into datalog.clause select id,0,'acme_blocked(Y) :- hub_edge(_, X, "blocks", Y), hub_status(X, _).'
+            from datalog.predicate where name='acme_blocked';
          insert into graph.node(kind,key,name,circle_labels,writer_circle) values ('virtual_team','crew','Crew Team',array['home'],'home');
          insert into graph.circle select graph.circle_node_ref(scope_id),false from graph.node where key='crew';
          insert into graph.circle_parent select graph.circle_node_ref(scope_id),'home' from graph.node where key='crew';
@@ -266,6 +269,19 @@ async fn one_counter_numbers_every_object() -> anyhow::Result<()> {
     }
     let notes = ask("?- crew_note(X).").await.1;
     assert_eq!(notes["rows"].as_array().unwrap().len(), 3, "{notes}");
+
+    // A link has no ID. Its relation reads as a predicate, and a stored rule over links still works.
+    let (_, links) = ask("?- blocks(X,Y).").await;
+    let (_, edges) = ask("?- hub_edge(X,\"blocks\",Y).").await;
+    assert_eq!(links["rows"], edges["rows"], "{links}");
+    let total = links["rows"].as_array().unwrap().len();
+    assert!(total > 0, "{links}");
+    let (_, blocked) = ask("?- acme_blocked(Y).").await;
+    assert_eq!(
+        blocked["rows"].as_array().unwrap().len(),
+        total,
+        "{blocked}"
+    );
 
     // The same source session in a new handoff is found under its new key.
     crate::handoffs::queue(&db, &actor, "Again", handoff("two", "second"))

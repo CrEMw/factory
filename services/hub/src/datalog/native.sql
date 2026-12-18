@@ -266,7 +266,7 @@ FROM nodes n CROSS JOIN LATERAL (VALUES
     ('hub_kind',jsonb_build_array(n.ref,n.kind))
 ) f(name,args)
 UNION ALL
-SELECT 'hub_edge',jsonb_build_array(upper(graph.short_id(e.id)),a.ref,e.rel,b.ref),
+SELECT 'hub_edge',jsonb_build_array(a.ref,e.rel,b.ref),
        graph.canonical_edge_labels(e.circle_labels || e.writer_circle || a.labels || b.labels),
        e.writer_circle,coalesce(a.owner,b.owner),'legacy:graph:edge:' || e.id
 FROM visible_edge e JOIN nodes a ON a.id=e.src JOIN nodes b ON b.id=e.dst

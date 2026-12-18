@@ -30,7 +30,9 @@ a read-only unary predicate. For example, `?- ticket(T).` returns the same IDs a
 `?- hub_kind(T, "ticket").` with the same row restrictions and result limit.
 Use `{ ticket { id } }` in GraphQL. A visible type with no instances returns no rows.
 A new type such as `flight_ticket` gets its own predicate on the next request.
-No new facts are stored. Use `hub_kind` for names reserved by the language or Hub,
+Each visible ontology relation is a predicate too: `?- blocks(X, Y).` returns the same rows as
+`?- hub_edge(X, "blocks", Y).`. A link is its two objects and the relation and has no ID.
+No new facts are stored. These predicates are read-only. Use `hub_kind` and `hub_edge` for names reserved by the language or Hub,
 or when an existing predicate or generated GraphQL name takes precedence.
 
 `write_datalog` takes only a program: facts, exact withdrawals, declarations and persistent rules.
@@ -47,7 +49,9 @@ The first `discussed` fact goes to the circle of the team `AI Team`. The second 
 `private` counts the facts that only their author can read.
 
 - `in_circle(object, "circle").` covers the facts and withdrawals whose first argument is that object.
-- `in_circle(_, "circle").` covers the whole program.
+- For a new predicate or rule the object is its name: `in_circle("link", "home").` The facts still need
+  a circle of their own, otherwise they stay private.
+- Both arguments are values. A variable is refused.
 - It directs this write only. It is not stored, does not move an object and grants no access. A
   program that names an object without a fact about it is refused. To see where a ticket belongs,
   ask `?- in_circle(T, C).` with `read_datalog`.
@@ -56,17 +60,20 @@ The first `discussed` fact goes to the circle of the team `AI Team`. The second 
   Only a circle policy admin can rename a team.
   `?- hub_edit_scope(C, N).` lists the circles where you can declare predicates.
 
-New predicates and rules are always shared, so they need exactly one circle:
+New predicates and rules are always shared, so each needs a circle:
 
 ```prolog
-in_circle(_, "home").
+in_circle("link", "home").
+in_circle("meeting_ticket", "home").
+in_circle("a", "home").
 decl link(src: string, dst: string).
 link("a", "b").
 meeting_ticket(M, T) :- discussed(T, M, _).
 ```
 
-Short names get the namespace of the named circle, here `home_link` and `home_meeting_ticket`.
-Without a circle a short name finds the only one of your circles that has it. If
+New short names get the namespace of their circle, here `home_link` and `home_meeting_ticket`.
+An existing short name is looked up in the circle of the statement, then in the other circles that
+`?- hub_edit_scope(C, N).` lists, then among object types and relations. If
 several have it, use the full name from the catalog. Object IDs are quoted Base32 strings, the same as in GraphQL: `"4r"`.
 
 A repeated program changes nothing. A fact exists once per circle and once per author among private
@@ -77,7 +84,7 @@ A write may end with one `?-` query. It runs after the write in the same transac
 caller's row access, and adds `columns`, `rows` (up to 100) and `truncated` to the result:
 
 ```prolog
-in_circle(_, "home").
+in_circle("b", "home").
 link("b", "c").
 ?- link("b", Y).
 ```
@@ -92,13 +99,12 @@ budget. Hub checks the operation kind, caller, actor and permissions, then runs 
 with `async-graphql`.
 
 Native GraphQL supports queries and subscriptions only. Send the contents of
-[transcripts.dl](../services/hub/examples/transcripts.dl) to `write_datalog` as `program`
-after the line `in_circle(_, "home").`
+[transcripts.dl](../services/hub/examples/transcripts.dl) to `write_datalog` as `program`.
 
 For example, submit these facts after the declarations.
 
 ```prolog
-in_circle(_, "home").
+in_circle("m", "home").
 home_segment("m","shared","first",0).
 home_segment("m","shared","second",0).
 ```
@@ -150,7 +156,7 @@ up to 20 seconds for one event.
   read instead of silently picking a winner.
 - Hub limits writes to 256 KiB, reads to 32,000 UTF-8 bytes and programs to 4096 statements.
   Recursive steps cannot concatenate strings. IDs are strings. Graph objects use the short
-  Crockford Base32 ID, lowercase for nodes and uppercase for edges.
+  Crockford Base32 ID.
 
 ## Existing installations
 
@@ -230,32 +236,44 @@ mine(T, C) :- hub_belongs(_, C), hub_ticket_circle(T, C).
 ?- mine(T, C).
 ```
 
-- `hub_member(Principal, Circle)` is direct membership for the current identity only.
-  It includes eligible team rosters, personal-circle ownership and agent read restrictions.
+- `hub_member(Principal, Circle)` is direct membership: your own, and everyone's in a circle you own.
+  Your own includes eligible team rosters, personal-circle ownership and agent read restrictions.
+- `hub_grant(Principal, Circle, Right)` has the rights of the same direct members: `write`, `agent_read`,
+  `agent_write`, `schema` and `owner`. A member without rights reads as a human.
+  Rights from a team roster are listed under the `person:` principal.
 - `hub_parent(Child, Parent)` requires visibility of both endpoints.
 - `hub_belongs(Principal, Circle)` follows the parent relation recursively from direct
   membership. A parent has no implicit read access to a child.
 - `hub_ticket_circle(Ticket, Circle)` identifies the writer circle. The ticket's labels,
   owner and source checks still apply. The writer circle alone grants no permission.
 
-The first three predicates are request-local. They are read-only and have no independent
+The predicates about members, rights and parents are request-local and have no independent
 change feed. Query again after a grant or revocation. After conversion membership lives in
 protected internal facts, with no second roster. Reader rules cannot change RLS or grant
-permissions. Submit a policy change separately with the previous revision.
+permissions.
 
-Read `?- hub_policy_revision(R).` with MCP `read_datalog`. Send one ground fact per
-`write_datalog` call after `in_circle(_, "circle").` with the target circle. For example, for
-`in_circle(_, "design").` in an installation whose home is `home`:
+Change a circle by writing the same facts with `write_datalog`. They name their circle, so they need no `in_circle`:
 
-- `hub_circle_create(19,"home").` creates a fresh unanchored circle under home. The verified
-  creator owns it and may write, delegate agent access and declare predicates in its
-  namespace (see `?- hub_edit_scope(C,N).`). No existing records are reclassified.
-- `hub_circle_member(20,"bob",true,true,false,true,false).` replaces Bob's direct grant.
-  Flags are canWrite, agentRead, agentWrite, canSchema, isOwner, in that order. Use the Hub
-  login ID. The recipient must already have the corresponding read access to ancestors.
-- `hub_circle_revoke(21,"bob").` removes the direct grant. Other memberships still apply.
+```prolog
+hub_parent("design", "home").
+hub_grant("user:bob", "design", "write").
+hub_grant("user:bob", "design", "agent_read").
+```
 
-Use the returned revision for the next change. Replay the same program on an uncertain
-outcome. On conflict read the current revision and review the change before submitting again.
-Only a direct owner can change grants. MCP also requires agent read and write on the target.
-Home, personal circles, roster bindings, topology and recovery remain installation controls.
+- `hub_parent("design", "home").` creates a circle under home. Its author owns it with every right and
+  may declare predicates in its namespace (see `?- hub_edit_scope(C,N).`). The same program can already
+  write into the new circle. No existing records are reclassified. A parent link cannot be withdrawn.
+- `hub_member("user:bob", "design").` adds a member who only reads. A right adds the membership too.
+- `owner` needs `write`, and `agent_write` needs `agent_read`.
+- `retract hub_grant("user:bob", "design", "write").` withdraws one right.
+  `retract hub_member("user:bob", "design").` withdraws the direct membership with all its rights.
+  Other memberships still apply.
+- Name a member by the Hub login ID after `user:`. The recipient must already have the corresponding
+  read access to ancestors. `person:` rows of a team roster are read-only here.
+
+All changes of a program commit together, new circles and additions first, so one program can hand a circle over.
+Add a member to a nested circle in a later program than to its parent. A
+repeated program changes nothing, but repeating an old grant after a withdrawal grants it again. If
+someone else changes a circle at the same moment, the program is refused with a conflict: read and retry.
+Only a direct owner can change members, and a circle always keeps one owner. MCP also requires agent read
+and write on the target. Home, personal circles, roster bindings, topology and recovery remain installation controls.

@@ -27,6 +27,29 @@ async fn send(hub: &Router, user: &str, operation: &str, request: Value) -> Valu
     result
 }
 
+/// Places every predicate and every object of a program in one circle.
+pub(super) fn shared(circle: &str, program: &str) -> String {
+    let mut objects = std::collections::BTreeSet::new();
+    for statement in dl::parse(program).unwrap_or_default() {
+        match statement {
+            dl::Stmt::Decl(d) => {
+                objects.insert(json!(d.name).to_string());
+            }
+            dl::Stmt::Clause(dl::Clause { head: lit, .. }) | dl::Stmt::RetractFact(lit) => {
+                objects.insert(json!(lit.pred).to_string());
+                if let Some(dl::Term::Val(v)) = lit.args.first() {
+                    objects.insert(v.to_json().to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    let circles = objects
+        .iter()
+        .map(|o| format!("in_circle({o}, \"{circle}\"). "));
+    circles.collect::<String>() + program
+}
+
 async fn apply(hub: &Router, user: &str, program: &str, private: bool) -> (StatusCode, Value) {
     call(
         hub,
@@ -35,7 +58,7 @@ async fn apply(hub: &Router, user: &str, program: &str, private: bool) -> (Statu
         "POST",
         super::WRITE_PATH,
         json!({
-            "program":if private { program.into() } else { format!(r#"in_circle(_,"home"). {program}"#) }
+            "program":if private { program.into() } else { shared("home", program) }
         }),
     )
     .await
@@ -71,7 +94,7 @@ async fn default_audience(hub: &Router, owner: &sqlx::PgPool) {
     };
     let notes = |user| post(user, super::READ_PATH, "?- home_note(X,T).");
     let write = |program| post("alice", super::WRITE_PATH, program);
-    let made = write(r#"in_circle(_,"home"). decl note(about:string, text:string)."#).await;
+    let made = write(r#"in_circle("note","home"). decl note(about:string, text:string)."#).await;
     assert_eq!(made.0, StatusCode::OK, "{made:?}");
     // One program: "a" is shared, "b" stays with its author.
     let program = r#"in_circle("a","home"). note("a","shared"). note("b","mine")."#;
@@ -91,6 +114,14 @@ async fn default_audience(hub: &Router, owner: &sqlx::PgPool) {
             StatusCode::BAD_REQUEST,
         ),
         ("same(X) :- note(X,_).", StatusCode::BAD_REQUEST),
+        (
+            r#"in_circle("a","home"). fresh("a")."#,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            r#"in_circle(_,"home"). note("a","x")."#,
+            StatusCode::BAD_REQUEST,
+        ),
         (
             r#"in_circle("a","home"). in_circle("a","x"). note("a","x")."#,
             StatusCode::BAD_REQUEST,
@@ -118,7 +149,7 @@ async fn default_audience(hub: &Router, owner: &sqlx::PgPool) {
         .unwrap();
     for (program, rows) in [
         (
-            r#"in_circle(_,"home"). note("a","shared"). ?- note(X,_)."#,
+            r#"in_circle("a","home"). note("a","shared"). ?- note(X,_)."#,
             json!([["a"]]),
         ),
         (
@@ -137,18 +168,11 @@ async fn default_audience(hub: &Router, owner: &sqlx::PgPool) {
 }
 
 async fn plain_programs(hub: &Router, owner: &sqlx::PgPool) {
-    let write = |program: &str, private: bool| {
-        let circle = if private {
-            ""
-        } else {
-            r#"in_circle(_,"home"). "#
-        };
-        json!({"program":format!("{circle}{program}")})
-    };
-    let shared = r#"decl home_link(src:string,dst:string).
+    let write = |program: &str, private: bool| json!({"program":if private { program.into() } else { shared("home", program) }});
+    let links = r#"decl home_link(src:string,dst:string).
         home_link("a","b"). home_link("b","c")."#;
     for _ in 0..2 {
-        for (program, private, count) in [(shared, false, 3), (r#"home_link("c","d")."#, true, 1)] {
+        for (program, private, count) in [(links, false, 3), (r#"home_link("c","d")."#, true, 1)] {
             let (status, result) = call(
                 hub,
                 "alice",
@@ -310,7 +334,7 @@ async fn native_programs_use_the_readers_facts_even_for_rules_and_events() {
     );
     let declarations = include_str!("../../examples/transcripts.dl");
     for _ in 0..2 {
-        let result = apply(&hub, "alice", declarations, false).await;
+        let result = apply(&hub, "alice", declarations, true).await;
         assert_eq!(result.0, StatusCode::OK, "{:?}", result.1);
     }
     for (user, program) in [
@@ -498,9 +522,9 @@ async fn native_programs_use_the_readers_facts_even_for_rules_and_events() {
     assert_eq!(count, 4);
     plain_programs(&hub, &owner).await;
     default_audience(&hub, &owner).await;
-    let short = json!({"program":r#"in_circle(_, "home"). discussed("AIM-1057", "5VE", 29).
+    let short = json!({"program":self::shared("home", r#"discussed("AIM-1057", "5VE", 29).
         discussed("AIM-1119", "5VE", 30).
-        meeting_ticket(M, T) :- discussed(T, M, _)."#});
+        meeting_ticket(M, T) :- discussed(T, M, _)."#)});
     for user in ["bob", "carol", "alice", "alice"] {
         let (status, result) = call(
             &hub,
@@ -597,22 +621,23 @@ async fn check_team_ownership(native: bool) {
             .unwrap();
         tx.commit().await.unwrap();
     }
-    let write = |user: &'static str, circle: &str, program: &str| {
+    let write = |user: &'static str, program: &str| {
         call(
             &hub,
             user,
             "agent",
             "POST",
             super::WRITE_PATH,
-            json!({"program":format!(r#"in_circle(_,"{circle}"). {program}"#)}),
+            json!({"program":program}),
         )
     };
-    let create = r#"hub_circle_create(0,"home")."#;
+    // A repeated program changes nothing, so it adds no revision.
+    let create = r#"hub_parent("team","home")."#;
     for _ in 0..2 {
-        let result = write("alice", "team", create).await;
+        let result = write("alice", create).await;
         assert_eq!(
             result,
-            (StatusCode::OK, json!({"revision":1,"statements":1}))
+            (StatusCode::OK, json!({"private":0,"statements":1}))
         );
     }
     let read = |user: &'static str, program: &str| {
@@ -647,95 +672,152 @@ async fn check_team_ownership(native: bool) {
         json!([{"principal":"user:alice","circle":"team"}]),
         "{gql}"
     );
-    for forged in [
-        r#"hub_member("user:bob","team")."#,
+    let grants = r#"?- hub_grant(U,"team",R)."#;
+    assert_eq!(
+        read("alice", grants).await.1["rows"],
+        json!(["agent_read", "agent_write", "owner", "schema", "write"].map(|r| ["user:alice", r]))
+    );
+    let grant =
+        r#"hub_grant("user:bob","team","write"). hub_grant("user:bob","team","agent_read")."#;
+    let refused = |user, program: String, expected| {
+        let sent = write(user, &program);
+        async move {
+            let result = sent.await;
+            assert_eq!(result.0, expected, "{program}: {result:?}");
+        }
+    };
+    for program in [
         "hub_belongs(U,C) :- hub_member(U,C).",
-        r#"hub_parent("home","team")."#,
+        "hub_member(U,C) :- hub_parent(C,U).",
+        r#"hub_grant("user:bob","team","admin")."#,
+        r#"hub_grant("user:bob","team","owner")."#,
+        r#"hub_grant("user:bob","team","agent_write")."#,
+        r#"hub_member("bob","team")."#,
+        r#"hub_member("user:bob","team",5)."#,
+        r#"retract hub_member("user:bob","team"). hub_grant("user:bob","team","write")."#,
+        r#"retract hub_parent("team","home")."#,
     ] {
-        assert!(write("alice", "team", forged).await.0.is_client_error());
+        refused("alice", program.into(), StatusCode::BAD_REQUEST).await;
     }
-    let grant = r#"hub_circle_member(1,"bob",true,true,false,true,true)."#;
-    for (user, circle, fact) in [
-        ("bob", "team", grant),
-        (
-            "alice",
-            "team",
-            r#"hub_circle_member(1,"mallory",true,true,true,true,true)."#,
-        ),
-        ("alice", "home", grant),
-        ("bob", "team", r#"hub_circle_create(1,"home")."#),
-        ("alice", "team", r#"hub_circle_revoke(1,"alice")."#),
-        ("alice", "new", r#"hub_circle_create(1,"team")."#),
+    for (user, program) in [
+        ("bob", grant),
+        ("alice", r#"hub_member("user:mallory","team")."#),
+        ("alice", r#"hub_member("user:bob","home")."#),
+        ("alice", r#"hub_parent("home","team")."#),
+        ("bob", r#"hub_parent("team","home")."#),
+        ("alice", r#"retract hub_member("user:alice","team")."#),
+        ("alice", r#"hub_parent("new","team")."#),
     ] {
-        let result = write(user, circle, fact).await;
-        assert_eq!(result.0, StatusCode::FORBIDDEN, "{fact}: {result:?}");
+        refused(user, program.into(), StatusCode::FORBIDDEN).await;
     }
     let ns: String =
         sqlx::query_scalar("select namespace from graph.circle_ontology where circle='team'")
             .fetch_one(&owner)
             .await
             .unwrap();
-    let result = write("alice", "team", &format!("decl {ns}_note(x: string).")).await;
-    assert_eq!(result.0, StatusCode::OK, "{result:?}");
-    let result = write("alice", "team", grant).await;
-    assert_eq!(
-        result,
-        (StatusCode::OK, json!({"revision":2,"statements":1}))
-    );
-    assert_eq!(
-        write(
-            "alice",
-            "team",
-            r#"hub_circle_member(1,"bob",true,true,true,true,true)."#
-        )
-        .await
-        .0,
-        StatusCode::CONFLICT
-    );
-    assert_eq!(
-        write("bob", "team", r#"hub_circle_revoke(2,"alice")."#)
-            .await
-            .0,
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        write("alice", "team", r#"hub_circle_revoke(2,"bob")."#)
-            .await
-            .0,
-        StatusCode::OK
-    );
-    let owner_grant = r#"hub_circle_member(3,"bob",true,true,true,true,true)."#;
-    assert_eq!(write("alice", "team", owner_grant).await.0, StatusCode::OK);
-    assert_eq!(read("bob", team).await.1["rows"], json!([["user:bob"]]));
-    let transfer = r#"hub_circle_revoke(4,"alice")."#;
-    assert_eq!(write("bob", "team", transfer).await.0, StatusCode::OK);
-    assert_eq!(
-        write("alice", "team", r#"hub_circle_revoke(5,"bob")."#)
-            .await
-            .0,
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(read("alice", team).await.1["rows"], json!([]));
-    assert_eq!(read("alice", parent).await.1["rows"], json!([]));
-    let (status, current) = call(
-        &hub,
-        "bob",
-        "agent",
-        "POST",
-        super::READ_PATH,
-        json!({"program":"?- hub_policy_revision(R)."}),
+    let result = write(
+        "alice",
+        &shared("team", &format!("decl {ns}_note(x: string).")),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{current}");
-    assert_eq!(current["rows"], json!([[5]]));
-    let (status, catalog) = call(&hub, "bob", "agent", "GET", "/api/ontology", Value::Null).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(catalog["member_policy_revision"], 5);
-    assert!(catalog["circle_policy_revision"].is_null());
-    let create = r#"hub_circle_create(5,"home"). ?- hub_policy_revision(R)."#;
-    let created = write("bob", "other", create).await;
+    assert_eq!(result.0, StatusCode::OK, "{result:?}");
+    // The owner reads the whole roster as it was written. A member reads only their own part.
+    let (status, result) = write("alice", &format!("{grant} {grants}")).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let rows = result["rows"].as_array().unwrap();
+    assert!(rows.contains(&json!(["user:bob", "write"])), "{result}");
+    assert_eq!(rows.len(), 7, "{result}");
+    let both = json!([["user:alice"], ["user:bob"]]);
+    assert_eq!(read("alice", team).await.1["rows"], both);
+    assert_eq!(read("bob", team).await.1["rows"], json!([["user:bob"]]));
+    assert_eq!(
+        read("bob", grants).await.1["rows"],
+        json!([["user:bob", "agent_read"], ["user:bob", "write"]])
+    );
+    refused(
+        "bob",
+        r#"retract hub_member("user:alice","team")."#.into(),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    // One right goes, the rest stay. Without the membership all of them go.
+    for (program, rows) in [
+        (
+            r#"retract hub_grant("user:bob","team","write"). ?- hub_grant("user:bob","team",R)."#,
+            json!([["agent_read"]]),
+        ),
+        (
+            r#"retract hub_member("user:bob","team"). ?- hub_member("user:bob",C)."#,
+            json!([]),
+        ),
+    ] {
+        let (status, result) = write("alice", program).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["rows"], rows, "{program} {result}");
+    }
+    // One program hands the circle over, whatever the order of its facts.
+    let transfer = format!(
+        r#"retract hub_member("user:alice","team"). {grant} hub_grant("user:bob","team","owner").
+           hub_grant("user:bob","team","agent_write"). hub_grant("user:bob","team","schema")."#
+    );
+    assert_eq!(write("alice", &transfer).await.0, StatusCode::OK);
+    refused(
+        "alice",
+        r#"retract hub_member("user:bob","team")."#.into(),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert_eq!(read("alice", team).await.1["rows"], json!([]));
+    assert_eq!(read("alice", parent).await.1["rows"], json!([]));
+    // A program can create a circle and write into it.
+    let created = write(
+        "bob",
+        r#"hub_member("user:alice","other"). hub_parent("other","home"). in_circle("memo","other"). in_circle("a","other"). memo("a"). ?- memo(X)."#,
+    )
+    .await;
     assert_eq!(created.0, StatusCode::OK, "{created:?}");
-    assert_eq!(created.1["rows"], json!([[6]]), "{created:?}");
+    assert_eq!(created.1["rows"], json!([["a"]]), "{created:?}");
+    assert_eq!(created.1["private"], 0, "{created:?}");
+    // A rule that others read cannot mention a predicate that the same program hides from them.
+    let leak = write(
+        "bob",
+        r#"in_circle("secret","team"). in_circle("leak","other"). decl secret(x: string). leak(X) :- secret(X)."#,
+    )
+    .await;
+    assert!(leak.1.to_string().contains("Hidden dependency"), "{leak:?}");
+    if !native {
+        // A converted copy has a view here. An agent does not see the roster of a circle that its owner closed to agents.
+        sqlx::query("update graph.circle_member set is_owner=true,can_write=true,agent_read=false where circle='home' and principal='user:bob'")
+        .execute(&owner)
+        .await
+        .unwrap();
+        let home = r#"?- hub_member(U,"home")."#;
+        assert_eq!(read("bob", home).await.1["rows"], json!([]));
+        let human = call(
+            &hub,
+            "bob",
+            "human",
+            "POST",
+            super::READ_PATH,
+            json!({"program":home}),
+        )
+        .await;
+        assert_eq!(
+            human.1["rows"],
+            json!([["user:alice"], ["user:bob"]]),
+            "{human:?}"
+        );
+    }
+    let write = |user, circle: &str, program: &str| {
+        call(
+            &hub,
+            user,
+            "agent",
+            "POST",
+            super::WRITE_PATH,
+            json!({"program":shared(circle, program)}),
+        )
+    };
     let direct = |program: &str| {
         call(
             &hub,

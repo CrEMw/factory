@@ -1,3 +1,6 @@
+in_circle("home_segment", "home").
+in_circle("home_has_transcript", "home").
+in_circle("home_total", "home").
 decl home_segment(meeting: string, transcript: string, part: string, idx: number).
 decl home_has_transcript(meeting: string, transcript: string).
 decl home_total(meeting: string, transcript: string, segments: number).

@@ -1,6 +1,6 @@
 decl hub_node(id: string).
 decl hub_kind(node: hub_node, kind: string) one.
-decl hub_edge(id: string, src: hub_node, relation: string, dst: hub_node).
+decl hub_edge(src: hub_node, relation: string, dst: hub_node).
 decl hub_ticket_circle(ticket: hub_node, circle: string) one.
 decl hub_status(ticket: hub_node, status: string) one.
 decl hub_dispatch(handoff: hub_node, state: string, destination: string, circle: string).
@@ -9,8 +9,8 @@ decl hub_segment(part: hub_node, idx: number, start_ms: number, end_ms: number).
 decl hub_evidence(ticket: hub_node, part: hub_node, idx: number, relation: string).
 
 decl hub_precedes(before: hub_node, after: hub_node) inverse hub_follows.
-hub_precedes(X,Y) :- hub_edge(_,X,"blocks",Y).
-hub_precedes(X,Z) :- hub_precedes(X,Y), hub_edge(_,Y,"blocks",Z).
+hub_precedes(X,Y) :- hub_edge(X,"blocks",Y).
+hub_precedes(X,Z) :- hub_precedes(X,Y), hub_edge(Y,"blocks",Z).
 
 decl hub_teams_total(meeting: hub_node, segments: number) one.
 hub_teams_total(M,N) :- hub_capture(M,_,"teams",_), N = count{P,I : hub_capture(M,P,"teams",_), hub_segment(P,I,_,_)}.

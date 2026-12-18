@@ -53,7 +53,7 @@ takes only `program`. A fact is private to its author unless `in_circle` names a
 `mutate` are unavailable regardless of environment settings. The historical examples
 below that use the old graph API apply only to earlier releases.
 
-Datalog graph predicates show nodes and edges with the same Base32 IDs as GraphQL, as in `hub_status("4r",S)`.
+Datalog graph predicates show nodes with the same Base32 IDs as GraphQL, as in `hub_status("4r",S)`.
 Local assertions can also use business keys as literal strings. Datalog compares strings exactly, so use the
 spelling that GraphQL or Datalog returns.
 
