@@ -483,17 +483,8 @@ pub(crate) async fn refresh_graph(tx: &mut Tx) -> anyhow::Result<u64> {
     schema::build(catalog(tx).await?)
         .map_err(|_| anyhow::anyhow!("invalid generated graph schema"))?;
 
-    // Delete replacements before inserting functional values. Both see one repeatable snapshot.
-    let removed = sqlx::query(
-        "delete from datalog.fact f where starts_with(f.source_key,'legacy:graph:')
-          and not exists(select from datalog.graph_rows r where r.predicate=f.predicate and r.source_key=f.source_key
-          and r.args=f.args and r.circle_labels=f.circle_labels and r.writer_circle=f.writer_circle
-          and r.private_owner is not distinct from f.private_owner)")
-        .execute(&mut **tx).await?.rows_affected();
-    let inserted = sqlx::query(
-        "insert into datalog.fact(predicate,args,circle_labels,writer_circle,private_owner,source_key)
-        table datalog.graph_rows except select predicate,args,circle_labels,writer_circle,private_owner,source_key
-        from datalog.fact where starts_with(source_key,'legacy:graph:')")
-        .execute(&mut **tx).await?.rows_affected();
-    Ok(removed + inserted)
+    let changes: i64 = sqlx::query_scalar("select datalog.reconcile_graph()")
+        .fetch_one(&mut **tx)
+        .await?;
+    Ok(changes.try_into()?)
 }

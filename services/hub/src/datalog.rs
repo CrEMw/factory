@@ -21,7 +21,7 @@ use axum::{
     Extension, Json,
     body::Body,
     extract::State,
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use dl::{Lit, Pos, Term, Val, Vocab};
@@ -79,12 +79,72 @@ impl From<Error> for AppError {
     }
 }
 
+// Keep JSON clients on Axum's normal extractor. Plain programs carry routing
+// metadata separately, never inferred from caller-supplied Datalog terms.
+async fn input<T: serde::de::DeserializeOwned>(
+    request: axum::extract::Request,
+    plain: impl FnOnce(String, &HeaderMap) -> Result<T, AppError>,
+) -> Result<T, AppError> {
+    use axum::extract::FromRequest;
+    let headers = request.headers();
+    if headers.get_all(header::CONTENT_TYPE).iter().count() != 1 {
+        return Err(crate::bad("Expected one Content-Type"));
+    }
+    if headers[header::CONTENT_TYPE]
+        .to_str()
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .eq_ignore_ascii_case("text/plain")
+    {
+        let headers = headers.clone();
+        let program = String::from_request(request, &())
+            .await
+            .map_err(|e| AppError::Client(e.status(), "Expected a UTF-8 program"))?;
+        return plain(program, &headers);
+    }
+    Json::<T>::from_request(request, &())
+        .await
+        .map(|Json(value)| value)
+        .map_err(|e| AppError::Json(e.status(), json!({"error": e.body_text()})))
+}
+
+fn write_text(program: String, headers: &HeaderMap) -> Result<Write, AppError> {
+    let required = |key: &'static str| {
+        let mut values = headers.get_all(key).iter();
+        let value = values
+            .next()
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| !v.trim().is_empty());
+        value
+            .filter(|_| values.next().is_none())
+            .ok_or_else(|| crate::bad(key))
+    };
+    Ok(Write {
+        program,
+        circle: required("x-hub-circle")?.into(),
+        source_key: required("x-hub-source-key")?.into(),
+        private: required("x-hub-private")?
+            .parse()
+            .map_err(|_| crate::bad("Expected true or false"))?,
+    })
+}
+
 pub(crate) async fn read(
     State(db): State<PgPool>,
     Extension(caller): Extension<Caller>,
     actor: Actor,
-    Json(input): Json<Read>,
+    request: axum::extract::Request,
 ) -> Result<Json<Value>, AppError> {
+    let input = input(request, |program, _| {
+        Ok(Read {
+            program,
+            limit: None,
+        })
+    })
+    .await?;
     let mut tx = begin(&db, &caller, &actor, false).await?;
     let vocab = program::catalog(&mut tx).await?;
     let result = program::ask(
@@ -102,8 +162,9 @@ pub(crate) async fn write(
     State(db): State<PgPool>,
     Extension(caller): Extension<Caller>,
     actor: Actor,
-    Json(input): Json<Write>,
+    request: axum::extract::Request,
 ) -> Result<Json<Value>, AppError> {
+    let input = input(request, write_text).await?;
     let mut tx = begin(&db, &caller, &actor, true).await?;
     let result = program::apply_program(
         &mut tx,

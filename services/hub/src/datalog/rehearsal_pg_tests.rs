@@ -149,14 +149,16 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
     .execute(&mut *tx)
     .await?;
     let vocab = program::catalog(&mut tx).await?;
-    let stale = program::ask(&mut tx, &vocab, "?- hub_status(X,Y).", 100)
+    let live = program::ask(&mut tx, &vocab, "?- hub_status(X,Y).", 100)
         .await
         .unwrap();
-    assert_eq!(stale["rows"].as_array().unwrap().len(), 2);
+    let rows = live["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.iter().filter(|row| row[1] == "doing").count(), 2);
     sqlx::raw_sql("reset role; set local hub.actor='fixture'; set local hub.actor_kind='seed';")
         .execute(&mut *tx)
         .await?;
-    assert_eq!(refresh(&mut tx).await?, 2);
+
     assert_eq!(refresh(&mut tx).await?, 0);
     tx.rollback().await?;
     // Exercise the real seed hook and committed journal through the authenticated reader.
@@ -179,6 +181,69 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
         assert_eq!(status, 200, "{result}");
         assert_eq!(result["rows"].as_array().unwrap().len(), 1);
     }
+    // A committed source change reaches the authenticated reader without re-seeding.
+    let before = previous.unwrap().0;
+    for _ in 0..2 {
+        sqlx::raw_sql(
+            "begin; set local hub.actor='fixture'; set local hub.actor_kind='seed';
+             update public.tickets set status='doing' where code='b';
+             commit;",
+        )
+        .execute(&owner)
+        .await?;
+        let (status, result) = crate::scoped_domain_pg_tests::call(
+            &hub,
+            "alice",
+            "agent",
+            "POST",
+            super::READ_PATH,
+            serde_json::json!({"program":r#"?- hub_status(X,"doing")."#}),
+        )
+        .await;
+        assert_eq!(status, 200, "{result}");
+        assert_eq!(result["rows"].as_array().unwrap().len(), 2);
+        let count: i64 = sqlx::query_scalar("select count(*) from datalog.event")
+            .fetch_one(&owner)
+            .await?;
+        assert_eq!(count, before + 2);
+    }
+    // A transient value must never reach the journal, even on a committed batch.
+    sqlx::raw_sql(
+        "begin; set local hub.actor='fixture'; set local hub.actor_kind='seed';
+         update public.tickets set status='open' where code='b';
+         update public.tickets set status='doing' where code='b';
+         commit;
+         begin; set local hub.actor='fixture'; set local hub.actor_kind='seed';
+         update public.tickets set status='open' where code='b';
+         rollback;",
+    )
+    .execute(&owner)
+    .await?;
+    let count: i64 = sqlx::query_scalar("select count(*) from datalog.event")
+        .fetch_one(&owner)
+        .await?;
+    assert_eq!(count, before + 2);
+
+    // Independent source writers must not erase one another's committed changes.
+    let pool = &owner;
+    let change = |code: &'static str| async move {
+        let mut tx = pool.begin().await?;
+        sqlx::raw_sql("set local hub.actor='fixture'; set local hub.actor_kind='seed'")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("update public.tickets set status='open' where code=$1")
+            .bind(code)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await
+    };
+    tokio::try_join!(change("a"), change("b"))?;
+    let mut tx = owner.begin().await?;
+    sqlx::raw_sql("set local hub.actor='fixture'; set local hub.actor_kind='seed'")
+        .execute(&mut *tx)
+        .await?;
+    assert_eq!(refresh(&mut tx).await?, 0);
+    tx.rollback().await?;
     // A verified delivery edge is still immutable when the operator classifies it.
     sqlx::raw_sql(r#"begin;
         set local hub.actor='seed:delivery'; set local hub.actor_kind='seed';

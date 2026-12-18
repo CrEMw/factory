@@ -44,6 +44,15 @@ predicate. The owner comes from the signed-in user. Query the stored relation in
 `read_datalog` call with `{"program":"?- home_link(X,Y)."}`. A write containing a query fails
 as a whole.
 
+## Plain UTF-8 requests on the internal Hub API
+
+Authenticated Hub callers can POST a program as `Content-Type: text/plain` to
+`/api/datalog/read` (default limit) or `/api/datalog/write`. For a write supply
+exactly one each of `X-Hub-Circle`, `X-Hub-Source-Key` and `X-Hub-Private`
+(`true` or `false`). The caller, signed actor, agent claim, limits and RLS are
+the same as for JSON. Responses remain JSON. This does not expose a new public
+endpoint or change the MCP JSON-RPC envelope.
+
 ## GraphQL compatibility and subscriptions
 
 Select the native catalog with the operation directive `@datalog`. The same syntax works on
@@ -146,13 +155,19 @@ vectors, properties, aliases and historical revisions stay with the source. Grap
 publishes the same declarations under `@datalog`. Source facts and rules are immutable
 to MCP writers. Use separately named native rules to extend them.
 
-Each refresh removes obsolete tuples before inserting differences. An identical replay
-emits no new events. The database checks the current source tuple under reader RLS
-for facts and event payloads, including private captures and both edge endpoints.
-Revocation and source changes can hide old tuples immediately. New values appear on
-the next refresh. A withdrawn or invisible tuple cannot deliver a delete notification
-through this filter. Requery after a refresh or policy change. This is snapshot import,
-not continuous change capture. Removing the seed stops refreshes and retains imported facts.
+With migration 1046 a managed catalog also follows source writes at commit.
+The source transaction and its fact and journal changes succeed or fail together.
+Multiple statements normally reconcile once, using the final state. A replay
+emits no new events. The database still verifies the complete source tuple under
+reader RLS for both facts and events, including private captures and edge endpoints.
+A revoked or withdrawn tuple cannot deliver a delete payload through this filter.
+Requery after a policy change. Removing the seed does not turn off an existing
+managed catalog. Installations without managed predicates skip reconciliation.
+
+Reconciliation compares the classified graph with its managed facts under a
+single writer lock. Large graphs increase commit time. A stale repeatable-read
+writer may receive SQLSTATE 40001 and must retry the entire transaction.
+Native predicates do not participate in this comparison.
 
 Before switching an existing domain, reconcile both directions on an authorized snapshot and
 its subsequent changes. Check IDs, aliases, evidence, vectors, subscriptions and the results

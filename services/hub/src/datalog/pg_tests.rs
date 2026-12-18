@@ -91,6 +91,33 @@ async fn plain_programs(hub: &Router, owner: &sqlx::PgPool) {
             );
         }
     }
+    let text = |user, path| {
+        Request::post(path)
+            .header("authorization", format!("Bearer {WEB}"))
+            .header(callers::CALLER_HEADER, "hub-web")
+            .header(tx::ACTOR_HEADER, format!("user:{user}"))
+            .header(tx::ACTOR_KIND_HEADER, "agent")
+            .header(
+                tx::ACTOR_META_HEADER,
+                r#"{"claim":{"why":"Text transport test"}}"#,
+            )
+            .header("content-type", "text/plain; charset=utf-8")
+    };
+    for (who, private, expected) in [
+        ("alice", None, StatusCode::BAD_REQUEST),
+        ("bob", Some("false"), StatusCode::FORBIDDEN),
+        ("alice", Some("true"), StatusCode::OK),
+    ] {
+        let mut req = text(who, super::WRITE_PATH)
+            .header("x-hub-circle", "home")
+            .header("x-hub-source-key", "sample:links");
+        if let Some(flag) = private {
+            req = req.header("x-hub-private", flag);
+        }
+        let req = req.body(Body::from(r#"home_link("c","d")."#)).unwrap();
+        let (status, result) = crate::scoped_domain_pg_tests::send(hub, req).await;
+        assert_eq!(status, expected, "{result}");
+    }
     let denied = call(
         hub,
         "bob",
@@ -139,6 +166,13 @@ async fn plain_programs(hub: &Router, owner: &sqlx::PgPool) {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{result}");
+        if !truncated {
+            let req = text(actor, super::READ_PATH)
+                .body(Body::from(program))
+                .unwrap();
+            let plain = crate::scoped_domain_pg_tests::send(hub, req).await;
+            assert_eq!(plain, (status, result.clone()));
+        }
         assert_eq!(
             result,
             json!({"columns":["X","Y"],"rows":rows,"truncated":truncated})

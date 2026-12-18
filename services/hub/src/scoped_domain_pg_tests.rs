@@ -22,7 +22,7 @@ const TENANT: &str = "aa000000-0000-4000-8000-000000000001";
 const DORA: &str = "bb000000-0000-4000-8000-000000000001";
 const ERIN: &str = "bb000000-0000-4000-8000-000000000002";
 
-async fn send(hub: &Router, request: Request<Body>) -> (StatusCode, Value) {
+pub(crate) async fn send(hub: &Router, request: Request<Body>) -> (StatusCode, Value) {
     let response = hub.clone().oneshot(request).await.unwrap();
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
