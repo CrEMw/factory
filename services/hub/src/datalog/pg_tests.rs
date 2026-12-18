@@ -35,7 +35,7 @@ async fn apply(hub: &Router, user: &str, program: &str, private: bool) -> (Statu
         "POST",
         super::WRITE_PATH,
         json!({
-            "program":program,"circle":"home","sourceKey":"import","private":private
+            "program":if private { program.into() } else { format!(r#"in_circle(_,"home"). {program}"#) }
         }),
     )
     .await
@@ -65,11 +65,85 @@ async fn first_change(hub: &Router, user: &str, cursor: &Value) -> Value {
     serde_json::from_slice(&bytes).unwrap()
 }
 
+async fn default_audience(hub: &Router, owner: &sqlx::PgPool) {
+    let post = |user: &'static str, path, program: &str| {
+        call(hub, user, "agent", "POST", path, json!({"program":program}))
+    };
+    let notes = |user| post(user, super::READ_PATH, "?- home_note(X,T).");
+    let write = |program| post("alice", super::WRITE_PATH, program);
+    let made = write(r#"in_circle(_,"home"). decl note(about:string, text:string)."#).await;
+    assert_eq!(made.0, StatusCode::OK, "{made:?}");
+    // One program: "a" is shared, "b" stays with its author.
+    let program = r#"in_circle("a","home"). note("a","shared"). note("b","mine")."#;
+    for _ in 0..2 {
+        let (status, result) = write(program).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result, json!({"statements":2,"private":1}));
+    }
+    let both = json!([["a", "shared"], ["b", "mine"]]);
+    assert_eq!(notes("alice").await.1["rows"], both);
+    assert_eq!(notes("bob").await.1["rows"], json!([["a", "shared"]]));
+    for (program, expected) in [
+        // Nothing to move, no object for a rule, two circles for one object, an unseen circle.
+        (r#"in_circle("a","home")."#, StatusCode::BAD_REQUEST),
+        (
+            r#"in_circle("c","home"). note("a","x")."#,
+            StatusCode::BAD_REQUEST,
+        ),
+        ("same(X) :- note(X,_).", StatusCode::BAD_REQUEST),
+        (
+            r#"in_circle("a","home"). in_circle("a","x"). note("a","x")."#,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            r#"in_circle("a",C). note("a","x")."#,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            r#"in_circle("a","x"). note("a","x")."#,
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let result = write(program).await;
+        assert_eq!(result.0, expected, "{program} {result:?}");
+    }
+    // Without a circle a withdrawal reaches private facts only.
+    let (_, result) =
+        write(r#"retract note("a","shared"). retract note("b","mine"). ?- note(X,_)."#).await;
+    assert_eq!(result["rows"], json!([["a"]]), "{result}");
+    // In the circle it applies whatever source first recorded the fact, with no duplicates before that.
+    sqlx::query("update datalog.fact set source_key='import' where args='[\"a\",\"shared\"]'")
+        .execute(owner)
+        .await
+        .unwrap();
+    for (program, rows) in [
+        (
+            r#"in_circle(_,"home"). note("a","shared"). ?- note(X,_)."#,
+            json!([["a"]]),
+        ),
+        (
+            r#"in_circle("a","home"). retract note("a","shared"). ?- note(X,_)."#,
+            json!([]),
+        ),
+    ] {
+        let (_, result) = write(program).await;
+        assert_eq!(result["rows"], rows, "{result}");
+    }
+    let count: i64 = sqlx::query_scalar("select count(*) from datalog.fact where args->>0 in ('a','b') and args->>1 in ('shared','mine')")
+        .fetch_one(owner)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
 async fn plain_programs(hub: &Router, owner: &sqlx::PgPool) {
     let write = |program: &str, private: bool| {
-        json!({
-            "program":program,"circle":"home","sourceKey":"sample:links","private":private
-        })
+        let circle = if private {
+            ""
+        } else {
+            r#"in_circle(_,"home"). "#
+        };
+        json!({"program":format!("{circle}{program}")})
     };
     let shared = r#"decl home_link(src:string,dst:string).
         home_link("a","b"). home_link("b","c")."#;
@@ -87,36 +161,9 @@ async fn plain_programs(hub: &Router, owner: &sqlx::PgPool) {
             assert_eq!(status, StatusCode::OK, "{result}");
             assert_eq!(
                 result,
-                json!({"sourceKey":"sample:links","statements":count})
+                json!({"statements":count,"private":u8::from(private)})
             );
         }
-    }
-    let text = |user, path| {
-        Request::post(path)
-            .header("authorization", format!("Bearer {WEB}"))
-            .header(callers::CALLER_HEADER, "hub-web")
-            .header(tx::ACTOR_HEADER, format!("user:{user}"))
-            .header(tx::ACTOR_KIND_HEADER, "agent")
-            .header(
-                tx::ACTOR_META_HEADER,
-                r#"{"claim":{"why":"Text transport test"}}"#,
-            )
-            .header("content-type", "text/plain; charset=utf-8")
-    };
-    for (who, private, expected) in [
-        ("alice", None, StatusCode::BAD_REQUEST),
-        ("bob", Some("false"), StatusCode::FORBIDDEN),
-        ("alice", Some("true"), StatusCode::OK),
-    ] {
-        let mut req = text(who, super::WRITE_PATH)
-            .header("x-hub-circle", "home")
-            .header("x-hub-source-key", "sample:links");
-        if let Some(flag) = private {
-            req = req.header("x-hub-private", flag);
-        }
-        let req = req.body(Body::from(r#"home_link("c","d")."#)).unwrap();
-        let (status, result) = crate::scoped_domain_pg_tests::send(hub, req).await;
-        assert_eq!(status, expected, "{result}");
     }
     let denied = call(
         hub,
@@ -158,7 +205,7 @@ async fn plain_programs(hub: &Router, owner: &sqlx::PgPool) {
     assert_eq!(status, StatusCode::OK, "{result}");
     assert_eq!(
         result,
-        json!({"sourceKey":"sample:links","statements":1,"columns":["Y"],"rows":[["d"]],"truncated":false})
+        json!({"statements":1,"private":1,"columns":["Y"],"rows":[["d"]],"truncated":false})
     );
     let before: i64 = sqlx::query_scalar("select count(*) from datalog.event")
         .fetch_one(owner)
@@ -168,15 +215,9 @@ async fn plain_programs(hub: &Router, owner: &sqlx::PgPool) {
         reach(X,Y) :- home_link(X,Y).
         reach(X,Z) :- reach(X,Y), home_link(Y,Z).
         ?- start(X), reach(X,Y)."#;
-    for (actor, limit, truncated, rows) in [
-        (
-            "alice",
-            10,
-            false,
-            json!([["a", "b"], ["a", "c"], ["a", "d"]]),
-        ),
-        ("bob", 10, false, json!([["a", "b"], ["a", "c"]])),
-        ("bob", 1, true, json!([["a", "b"]])),
+    for (actor, rows) in [
+        ("alice", json!([["a", "b"], ["a", "c"], ["a", "d"]])),
+        ("bob", json!([["a", "b"], ["a", "c"]])),
     ] {
         let (status, result) = call(
             hub,
@@ -184,22 +225,27 @@ async fn plain_programs(hub: &Router, owner: &sqlx::PgPool) {
             "agent",
             "POST",
             super::READ_PATH,
-            json!({"program":program,"limit":limit}),
+            json!({"program":program}),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{result}");
-        if !truncated {
-            let req = text(actor, super::READ_PATH)
-                .body(Body::from(program))
-                .unwrap();
-            let plain = crate::scoped_domain_pg_tests::send(hub, req).await;
-            assert_eq!(plain, (status, result.clone()));
-        }
         assert_eq!(
             result,
-            json!({"columns":["X","Y"],"rows":rows,"truncated":truncated})
+            json!({"columns":["X","Y"],"rows":rows,"truncated":false})
         );
     }
+    let many: String = (0..101).map(|i| format!("n({i}). ")).collect();
+    let (_, result) = call(
+        hub,
+        "bob",
+        "agent",
+        "POST",
+        super::READ_PATH,
+        json!({"program":format!("{many} ?- n(X).")}),
+    )
+    .await;
+    assert_eq!(result["rows"].as_array().unwrap().len(), 100);
+    assert_eq!(result["truncated"], true);
     for program in [
         "?- reach(X,Y).",
         "?- start(X).",
@@ -224,7 +270,7 @@ async fn plain_programs(hub: &Router, owner: &sqlx::PgPool) {
     let counts: (i64, i64, i64) = sqlx::query_as(
         "select (select count(*) from datalog.event),
            (select count(*) from datalog.predicate where name in ('start','reach')),
-           (select count(*) from datalog.event where source_key='sample:links' and kind='fact'
+           (select count(*) from datalog.event where payload->>0 in ('a','b','c') and source_key='program' and kind='fact'
                 and actor='user:alice' and actor_meta #>> '{claim,why}' is not null)",
     )
     .fetch_one(owner)
@@ -269,7 +315,6 @@ async fn native_programs_use_the_readers_facts_even_for_rules_and_events() {
     }
     for (user, program) in [
         ("carol", "decl home_rogue(x: string)."),
-        ("alice", "decl foreign_rogue(x: string)."),
         ("bob", r#"home_segment("m","t","p",0)."#),
         ("alice", r#"home_total("m","forged",123)."#),
         (
@@ -324,10 +369,12 @@ async fn native_programs_use_the_readers_facts_even_for_rules_and_events() {
         .await
         .unwrap()
     );
-    let reserved = call(&hub,"alice","agent","POST",super::WRITE_PATH,json!({
-        "program":r#"home_segment("m","early","p",0)."#,"circle":"home","sourceKey":"legacy:ticket:bad"
-    })).await;
-    assert_eq!(reserved.0, StatusCode::BAD_REQUEST);
+    for field in ["circle", "sourceKey", "private", "claim", "limit"] {
+        let mut old = json!({"program":r#"home_segment("m","early","p",0)."#});
+        old[field] = json!("home");
+        let refused = call(&hub, "alice", "agent", "POST", super::WRITE_PATH, old).await;
+        assert!(refused.0.is_client_error(), "{field}");
+    }
     let ask = json!({"query":"{ changeCursor homeHasTranscript { meeting transcript } homeTotal { meeting transcript segments } }"});
     let before = send(&hub, "bob", "query", ask.clone()).await;
     assert_eq!(before["data"]["homeTotal"], json!([]), "{before}");
@@ -450,7 +497,8 @@ async fn native_programs_use_the_readers_facts_even_for_rules_and_events() {
     let count:i64=sqlx::query_scalar("select count(*) from datalog.event where kind='fact' and predicate=(select id from datalog.predicate where name='home_name')").fetch_one(&owner).await.unwrap();
     assert_eq!(count, 4);
     plain_programs(&hub, &owner).await;
-    let short = json!({"program":r#"discussed("AIM-1057", "5VE", 29).
+    default_audience(&hub, &owner).await;
+    let short = json!({"program":r#"in_circle(_, "home"). discussed("AIM-1057", "5VE", 29).
         discussed("AIM-1119", "5VE", 30).
         meeting_ticket(M, T) :- discussed(T, M, _)."#});
     for user in ["bob", "carol", "alice", "alice"] {
@@ -469,12 +517,6 @@ async fn native_programs_use_the_readers_facts_even_for_rules_and_events() {
         }
         assert_eq!(status, StatusCode::OK, "{result}");
         assert_eq!(result["statements"], 3);
-        assert!(
-            result["sourceKey"]
-                .as_str()
-                .unwrap()
-                .starts_with("program:")
-        );
     }
     let question = r#"?- meeting_ticket("5VE",T)."#;
     let (_, result) = call(
@@ -488,7 +530,7 @@ async fn native_programs_use_the_readers_facts_even_for_rules_and_events() {
     .await;
     let tickets = json!([["AIM-1057"], ["AIM-1119"]]);
     assert_eq!(result["rows"], tickets, "{result}");
-    // The same facts with a final query replay under the same key. The event count below stays at 2.
+    // The same facts with a final query replay. The event count below stays at 2.
     let (status, result) = call(
         &hub,
         "alice",
@@ -555,25 +597,22 @@ async fn check_team_ownership(native: bool) {
             .unwrap();
         tx.commit().await.unwrap();
     }
-    let write = |user: &'static str, circle: &str, key: &str, program: &str| {
+    let write = |user: &'static str, circle: &str, program: &str| {
         call(
             &hub,
             user,
             "agent",
             "POST",
             super::WRITE_PATH,
-            json!({"program":program,"circle":circle,"sourceKey":key}),
+            json!({"program":format!(r#"in_circle(_,"{circle}"). {program}"#)}),
         )
     };
     let create = r#"hub_circle_create(0,"home")."#;
     for _ in 0..2 {
-        let result = write("alice", "team", "create", create).await;
+        let result = write("alice", "team", create).await;
         assert_eq!(
             result,
-            (
-                StatusCode::OK,
-                json!({"revision":1,"sourceKey":"create","statements":1})
-            )
+            (StatusCode::OK, json!({"revision":1,"statements":1}))
         );
     }
     let read = |user: &'static str, program: &str| {
@@ -613,12 +652,7 @@ async fn check_team_ownership(native: bool) {
         "hub_belongs(U,C) :- hub_member(U,C).",
         r#"hub_parent("home","team")."#,
     ] {
-        assert!(
-            write("alice", "team", "forged", forged)
-                .await
-                .0
-                .is_client_error()
-        );
+        assert!(write("alice", "team", forged).await.0.is_client_error());
     }
     let grant = r#"hub_circle_member(1,"bob",true,true,false,true,true)."#;
     for (user, circle, fact) in [
@@ -633,7 +667,7 @@ async fn check_team_ownership(native: bool) {
         ("alice", "team", r#"hub_circle_revoke(1,"alice")."#),
         ("alice", "new", r#"hub_circle_create(1,"team")."#),
     ] {
-        let result = write(user, circle, "deny", fact).await;
+        let result = write(user, circle, fact).await;
         assert_eq!(result.0, StatusCode::FORBIDDEN, "{fact}: {result:?}");
     }
     let ns: String =
@@ -641,58 +675,44 @@ async fn check_team_ownership(native: bool) {
             .fetch_one(&owner)
             .await
             .unwrap();
-    let result = write(
-        "alice",
-        "team",
-        "schema",
-        &format!("decl {ns}_note(x: string)."),
-    )
-    .await;
+    let result = write("alice", "team", &format!("decl {ns}_note(x: string).")).await;
     assert_eq!(result.0, StatusCode::OK, "{result:?}");
-    let result = write("alice", "team", "grant", grant).await;
+    let result = write("alice", "team", grant).await;
     assert_eq!(
         result,
-        (
-            StatusCode::OK,
-            json!({"revision":2,"sourceKey":"grant","statements":1})
-        )
-    );
-    assert_eq!(
-        write("alice", "team", "stale", grant).await.0,
-        StatusCode::CONFLICT
-    );
-    assert_eq!(
-        write("bob", "team", "remove", r#"hub_circle_revoke(2,"alice")."#)
-            .await
-            .0,
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        write("alice", "team", "remove", r#"hub_circle_revoke(2,"bob")."#)
-            .await
-            .0,
-        StatusCode::OK
-    );
-    let owner_grant = r#"hub_circle_member(3,"bob",true,true,true,true,true)."#;
-    assert_eq!(
-        write("alice", "team", "promote", owner_grant).await.0,
-        StatusCode::OK
-    );
-    assert_eq!(read("bob", team).await.1["rows"], json!([["user:bob"]]));
-    let transfer = r#"hub_circle_revoke(4,"alice")."#;
-    assert_eq!(
-        write("bob", "team", "handoff", transfer).await.0,
-        StatusCode::OK
+        (StatusCode::OK, json!({"revision":2,"statements":1}))
     );
     assert_eq!(
         write(
             "alice",
             "team",
-            "takeback",
-            r#"hub_circle_revoke(5,"bob")."#
+            r#"hub_circle_member(1,"bob",true,true,true,true,true)."#
         )
         .await
         .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        write("bob", "team", r#"hub_circle_revoke(2,"alice")."#)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        write("alice", "team", r#"hub_circle_revoke(2,"bob")."#)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let owner_grant = r#"hub_circle_member(3,"bob",true,true,true,true,true)."#;
+    assert_eq!(write("alice", "team", owner_grant).await.0, StatusCode::OK);
+    assert_eq!(read("bob", team).await.1["rows"], json!([["user:bob"]]));
+    let transfer = r#"hub_circle_revoke(4,"alice")."#;
+    assert_eq!(write("bob", "team", transfer).await.0, StatusCode::OK);
+    assert_eq!(
+        write("alice", "team", r#"hub_circle_revoke(5,"bob")."#)
+            .await
+            .0,
         StatusCode::FORBIDDEN
     );
     assert_eq!(read("alice", team).await.1["rows"], json!([]));
@@ -713,28 +733,43 @@ async fn check_team_ownership(native: bool) {
     assert_eq!(catalog["member_policy_revision"], 5);
     assert!(catalog["circle_policy_revision"].is_null());
     let create = r#"hub_circle_create(5,"home"). ?- hub_policy_revision(R)."#;
-    let created = write("bob", "other", "second", create).await;
+    let created = write("bob", "other", create).await;
     assert_eq!(created.0, StatusCode::OK, "{created:?}");
     assert_eq!(created.1["rows"], json!([[6]]), "{created:?}");
-    let mut input = json!({"program":r#"discussed("AIM-1057","5VE",29)."#});
-    for (circle, expected) in [
-        (None, StatusCode::BAD_REQUEST),
-        (Some("team"), StatusCode::OK),
-    ] {
-        if let Some(target) = circle {
-            input["circle"] = json!(target);
-        }
-        let result = call(
+    let direct = |program: &str| {
+        call(
             &hub,
             "bob",
             "agent",
             "POST",
             super::WRITE_PATH,
-            input.clone(),
+            json!({"program":program}),
         )
-        .await;
-        assert_eq!(result.0, expected, "{result:?}");
+    };
+    let fact = r#"discussed("AIM-1057","5VE",29)."#;
+    assert_eq!(direct(fact).await.0, StatusCode::BAD_REQUEST);
+    for circle in ["team", "other"] {
+        let result = write("bob", circle, fact).await;
+        assert_eq!(result.0, StatusCode::OK, "{circle} {result:?}");
     }
+    // Both circles now have the short name. The named circle decides, otherwise it is ambiguous.
+    let (status, result) = direct(fact).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(result.to_string().contains("full name"), "{result}");
+    let only = write(
+        "bob",
+        "other",
+        r#"retract discussed("AIM-1057","5VE",29). ?- discussed(T,_,_)."#,
+    )
+    .await;
+    assert_eq!(only.1["rows"], json!([]), "{only:?}");
+    let kept = write(
+        "bob",
+        "team",
+        r#"discussed("AIM-1","5VE",1). ?- discussed(T,_,_)."#,
+    )
+    .await;
+    assert_eq!(kept.1["rows"], json!([["AIM-1"], ["AIM-1057"]]), "{kept:?}");
     db.close().await;
     owner.close().await;
     sqlx::query(&format!("drop database {database} with (force)"))

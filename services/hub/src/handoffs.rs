@@ -345,8 +345,6 @@ pub(crate) async fn advance(
 pub(crate) async fn dispatch(
     tx: &mut Tx<'_>,
     actor: &Actor,
-    circle: &str,
-    key: &str,
     args: &[Value],
 ) -> Result<(), AppError> {
     let [
@@ -357,6 +355,15 @@ pub(crate) async fn dispatch(
     ] = args
     else {
         return Err(bad("expected handoff, destination, transition and proof"));
+    };
+    // Every claim is a new attempt, also after a proven unsent retry. The other steps replay by content.
+    let key: String = if action == "claim" {
+        sqlx::query_scalar("select 'claim:'||gen_random_uuid()")
+            .fetch_one(&mut **tx)
+            .await?
+    } else {
+        use sha2::Digest;
+        format!("{action}:{:x}", sha2::Sha256::digest(detail))
     };
     let mut input = json!({"transition":action,"event_key":key});
     match action.as_str() {
@@ -370,23 +377,26 @@ pub(crate) async fn dispatch(
     sqlx::query("select set_config('hub.handoff_write','on',true)")
         .execute(&mut **tx)
         .await?;
-    let ids: Vec<String> = sqlx::query_scalar(
-        "select n.id::text from datalog.dispatch_rows r join graph.node n
+    let found: Vec<(String, String)> = sqlx::query_as(
+        "select n.id::text, r.writer_circle from datalog.dispatch_rows r join graph.node n
          on r.source_key='legacy:graph:dispatch:'||n.id
-         where r.args->>0=$1 and r.private_owner=$2 and r.writer_circle=$3
-           and r.args->>2=$4 and graph.writable(n.circle_labels,n.writer_circle)
+         where r.args->>0=$1 and r.private_owner=$2
+           and r.args->>2=$3 and graph.writable(n.circle_labels,n.writer_circle)
            and graph.fact_visible(r.circle_labels)
            and (select count(*) from datalog.dispatch_rows x where x.source_key=r.source_key)=1",
     )
     .bind(id.to_string())
     .bind(&actor.id)
-    .bind(circle)
     .bind(destination)
     .fetch_all(&mut **tx)
     .await?;
-    let [id] = ids.as_slice() else {
+    let [(id, circle)] = found.as_slice() else {
         return Err(conflict("handoff destination unavailable"));
     };
+    sqlx::query("select pg_advisory_xact_lock(hashtext('datalog.write'),hashtext($1))")
+        .bind(circle)
+        .execute(&mut **tx)
+        .await?;
     let native:bool=sqlx::query_scalar("select to_regprocedure('datalog.advance_dispatch(bigint,text,text,text,jsonb)') is not null").fetch_one(&mut **tx).await?;
     advance_in(
         tx,

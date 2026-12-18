@@ -339,7 +339,7 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
     let mine = program::ask(
         &mut tx,
         &vocab,
-        "mine(T) :- hub_belongs(_,C), hub_ticket_circle(T,C). ?- mine(T).",
+        "mine(T) :- hub_belongs(_,C), in_circle(T,C). ?- mine(T).",
         100,
     )
     .await
@@ -396,7 +396,7 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
     for _ in 0..2 {
         let (status,result) = crate::scoped_domain_pg_tests::call(
             &hub, "alice", "agent", "POST", super::WRITE_PATH,
-            serde_json::json!({"program":r#"decl factory_note(key:string). factory_note("new")."#,"circle":"home","sourceKey":"test:native"}),
+            serde_json::json!({"program":r#"in_circle(_,"home"). decl note(key:string). note("new")."#}),
         ).await;
         assert_eq!(status, 200, "{result}");
     }
@@ -410,7 +410,7 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
             "agent",
             "POST",
             super::WRITE_PATH,
-            serde_json::json!({"circle":"home","program":program}),
+            serde_json::json!({"program":format!(r#"in_circle(_,"home"). {program}"#)}),
         )
         .await;
         assert_eq!(status.is_success(), ok, "{result}");
@@ -502,7 +502,7 @@ async fn owner_dispatch_survives_conversion() -> anyhow::Result<()> {
     assert_eq!(status, 200, "{result}");
     assert_eq!(result["rows"][0][1], "queued", "{result}");
     let id = result["rows"][0][0].as_i64().unwrap();
-    let write = |who, step: &str, key: &str, dest: &str, proof: &str| {
+    let write = |who, step: &str, dest: &str, proof: &str| {
         call(
             &hub,
             who,
@@ -510,16 +510,15 @@ async fn owner_dispatch_survives_conversion() -> anyhow::Result<()> {
             "POST",
             super::WRITE_PATH,
             json!({
-        "program":format!(r#"hub_handoff_step({id},"{dest}","{step}","{proof}")."#),
-        "circle":"home","private":true,"sourceKey":key}),
+        "program":format!(r#"hub_handoff_step({id},"{dest}","{step}","{proof}")."#)}),
         )
     };
     assert_eq!(read("bob").await.1["rows"], json!([]));
-    assert_eq!(write("bob", "claim", "bad", "to", "").await.0, 409);
-    assert_eq!(write("alice", "claim", "bad", "other", "").await.0, 409);
+    assert_eq!(write("bob", "claim", "to", "").await.0, 409);
+    assert_eq!(write("alice", "claim", "other", "").await.0, 409);
     let (a, b) = tokio::join!(
-        write("alice", "claim", "one", "to", ""),
-        write("alice", "claim", "two", "to", "")
+        write("alice", "claim", "to", ""),
+        write("alice", "claim", "to", "")
     );
     let mut codes = [a.0.as_u16(), b.0.as_u16()];
     codes.sort();
@@ -531,10 +530,10 @@ async fn owner_dispatch_survives_conversion() -> anyhow::Result<()> {
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    assert_eq!(write("alice", "claim", "three", "to", "").await.0, 409);
+    assert_eq!(write("alice", "claim", "to", "").await.0, 409);
     for step in ["accepted", "delivered", "acknowledged"] {
         for _ in 0..2 {
-            let (status, result) = write("alice", step, step, "to", "proof").await;
+            let (status, result) = write("alice", step, "to", "proof").await;
             assert_eq!(status, 200, "{step} {result}");
         }
         let current = read("alice").await.1;
