@@ -22,10 +22,10 @@ const readInput = z.strictObject({
 });
 const writeInput = z.strictObject({
   program: boundedText(256 * 1024),
-  circle: z.string().min(1).regex(/\S/),
-  sourceKey: boundedText(512),
+  circle: z.string().min(1).regex(/\S/).optional(),
+  sourceKey: boundedText(512).optional(),
   private: z.boolean().default(false),
-  claim: claim.strict().extend({ why: claim.shape.why.regex(/\S/) })
+  claim: claim.strict().extend({ why: claim.shape.why.regex(/\S/) }).optional()
 });
 const readResult = z.object({ columns: z.array(z.string()), rows: z.array(z.array(z.unknown())), truncated: z.boolean() });
 const writeResult = z.object({ sourceKey: z.string(), statements: z.number().int(), revision: z.number().int().optional() });
@@ -57,12 +57,17 @@ function registerDatalogTools(server: McpServer, userId?: string, clientId?: str
     inputSchema: readInput
   }, (input, ctx) => run('read', input, ctx.mcpReq.signal));
   server.registerTool('write_datalog', {
-    description: 'Persist a Datalog program in a circle. Supply claim.why and reuse the sourceKey on retries. ' +
+    description: 'Send program alone for shared local facts and rules in your sole editable circle. Specify circle if ambiguous. For explicit writes supply circle, claim.why and a stable sourceKey. ' +
       'Private programs may only change facts for the signed-in user. For circle policy send one fact with the result of ?- hub_policy_revision(R).: ' +
       'hub_circle_create(rev,home), hub_circle_member(rev,userId,canWrite,agentRead,agentWrite,canSchema,isOwner) or hub_circle_revoke(rev,userId).',
     annotations: { readOnlyHint: false },
     inputSchema: writeInput
-  }, ({ claim: provenance, ...input }, ctx) => run('write', input, ctx.mcpReq.signal, provenance));
+  }, ({ claim: provenance, ...input }, ctx) => {
+    if ((input.sourceKey || input.private) && !(input.circle && input.sourceKey && provenance)) {
+      return output({ error: 'Supply circle, sourceKey and claim for explicit writes' }, true);
+    }
+    return run('write', input, ctx.mcpReq.signal, provenance ?? { why: 'Persist circle facts and rules via write_datalog' });
+  });
 }
 
 export function mcpServerName(env: Record<string, string | undefined> = process.env): string {

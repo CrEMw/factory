@@ -26,6 +26,23 @@ predicates never enter the catalog or journal. Each stored input is filtered for
 Declarations, retractions, constraints and overriding visible predicate names are rejected.
 
 `write_datalog` takes a program of declarations, facts, persistent rules or exact withdrawals.
+For shared facts and rules you can send just `program` when you have exactly one writable
+schema scope. Otherwise select it with `circle`. For example:
+
+```prolog
+discussed("AIM-1057", "5VE", 29).
+discussed("AIM-1119", "5VE", 30).
+meeting_ticket(M, T) :- discussed(T, M, _).
+```
+
+With a single editable scope, read back with `?- meeting_ticket("5VE", T).`.
+With multiple scopes use the full predicate name from the catalog. Local names are qualified
+with the selected namespace. Quoted IDs are string values. This creates circle assertions,
+without changing imported evidence or resolving a segment to a capture. Replay the same text
+in the same circle for the same SHA-256 source key. MCP supplies a default journal reason.
+Use the explicit form for private data, declarations, retractions, policy changes, and
+stable source identity across edits.
+
 For a circle `home` with namespace `home`, send the following arguments to create a predicate
 and assert one fact. Reuse the source key on retries.
 

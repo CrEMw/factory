@@ -25,12 +25,34 @@ impl std::fmt::Display for Error {
     }
 }
 
+// Qualify parsed predicates only. Quoted business keys and variables are opaque.
+fn qualify(lits: &mut [dl::Lit], prefix: &str, visible: Option<&Vocab>) {
+    for lit in lits {
+        if !dl::is_op(lit) && !lit.pred.starts_with("hub_") && !lit.pred.starts_with(prefix) {
+            let name = format!("{prefix}{}", lit.pred);
+            if visible.is_none_or(|v| v.get(&lit.pred).is_none() && v.get(&name).is_some()) {
+                lit.pred = name;
+            }
+        }
+        qualify(&mut lit.body, prefix, visible);
+    }
+}
+
 #[tracing::instrument(name = "datalog.ask", skip_all)]
 pub(super) async fn ask(tx: &mut Tx, old: &Vocab, program: &str, limit: i64) -> Result<Value> {
     if program.len() > 32_000 || !(1..=MAX_LIMIT).contains(&limit) {
         return Err(Error::new("Invalid query length or row limit"));
     }
-    let parsed = dl::parse_check(program, old).map_err(|e| Error::new(e.show(program)))?;
+    let mut parsed = dl::parse(program).map_err(|e| Error::new(e.show(program)))?;
+    if let [Stmt::Ask { body, .. }] = parsed.as_mut_slice()
+        && let Some(scopes) = old.get("hub_edit_scope")
+        && let [scope] = scopes.clauses.as_slice()
+        && let Some(ns) = tuple(&scope.head)?[1].as_str()
+    {
+        qualify(body, &format!("{ns}_"), Some(old));
+    }
+    let vocab = dl::declared(&parsed, old);
+    dl::check(&parsed, old, &vocab).map_err(|e| Error::new(e.show(program)))?;
     let [prefix @ .., Stmt::Ask { body, .. }] = parsed.as_slice() else {
         return Err(Error::new("End a read with one ?- query"));
     };
@@ -55,7 +77,7 @@ pub(super) async fn ask(tx: &mut Tx, old: &Vocab, program: &str, limit: i64) -> 
         // Local predicates consist entirely of these clauses. They have no stored fact branch.
         rules.entry(name.clone()).or_default().push(clause.clone());
     }
-    let vocab = dl::declared(prefix, old);
+
     let limit = limit as usize;
     let sql = dl::sql::compile(&rules, body, &vocab, limit).map_err(Error::new)?;
     let (columns, mut rows) = super::run(tx, sql).await?;
@@ -283,21 +305,55 @@ pub(super) async fn apply_program(
     tx: &mut Tx,
     actor: &Actor,
     program: &str,
-    circle: &str,
+    circle: Option<&str>,
     private: bool,
-    source_key: &str,
+    source_key: Option<&str>,
 ) -> Result<Value> {
-    if source_key.trim().is_empty()
-        || source_key.starts_with("legacy:")
-        || source_key.len() > 512
-        || program.len() > 256 * 1024
-    {
-        return Err(Error::new("Invalid source key or program size"));
+    if program.len() > 256 * 1024 {
+        return Err(Error::new("Invalid program size"));
     }
-    let statements = dl::parse(program).map_err(|e| Error::new(e.show(program)))?;
+    let mut statements = dl::parse(program).map_err(|e| Error::new(e.show(program)))?;
     if statements.is_empty() || statements.len() > 4096 {
         return Err(Error::new("Expected 1 to 4096 Datalog statements"));
     }
+    let scopes;
+    let generated;
+    let (circle, source_key) = if let Some(key) = source_key {
+        if key.trim().is_empty() || key.starts_with("legacy:") || key.len() > 512 {
+            return Err(Error::new("Invalid source key"));
+        }
+        (
+            circle.ok_or_else(|| Error::new("Specify circle with sourceKey"))?,
+            key,
+        )
+    } else {
+        use sha2::{Digest, Sha256};
+        if private {
+            return Err(Error::new("Private writes require circle and sourceKey"));
+        }
+        scopes = sqlx::query_as::<_,(String,String)>(
+            "select s->>'circle',s->>'namespace' from jsonb_array_elements(graph.ontology_edit_scopes()) s
+             where ($1::text is null or s->>'circle'=$1) and datalog.can_declare(s->>'circle')"
+        ).bind(circle).fetch_all(&mut **tx).await.map_err(db_error)?;
+        let [(target, ns)] = scopes.as_slice() else {
+            return Err(Error::new(
+                "Specify one authorized circle with schema access",
+            ));
+        };
+        let prefix = format!("{ns}_");
+        for stmt in &mut statements {
+            let Stmt::Clause(c) = stmt else {
+                return Err(Error::new("Short form accepts facts and rules only"));
+            };
+            if c.head.pred.starts_with("hub_") {
+                return Err(Error::new("Reserved Hub predicate"));
+            }
+            qualify(std::slice::from_mut(&mut c.head), &prefix, None);
+            qualify(&mut c.body, &prefix, None);
+        }
+        generated = format!("program:{:x}", Sha256::digest(program.as_bytes()));
+        (target.as_str(), generated.as_str())
+    };
     if let [Stmt::Clause(c)] = statements.as_slice()
         && c.body.is_empty()
         && matches!(

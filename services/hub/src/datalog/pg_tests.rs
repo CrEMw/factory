@@ -428,6 +428,48 @@ async fn native_programs_use_the_readers_facts_even_for_rules_and_events() {
     let count:i64=sqlx::query_scalar("select count(*) from datalog.event where kind='fact' and predicate=(select id from datalog.predicate where name='home_name')").fetch_one(&owner).await.unwrap();
     assert_eq!(count, 4);
     plain_programs(&hub, &owner).await;
+    let short = json!({"program":r#"discussed("AIM-1057", "5VE", 29).
+        discussed("AIM-1119", "5VE", 30).
+        meeting_ticket(M, T) :- discussed(T, M, _)."#});
+    for user in ["bob", "carol", "alice", "alice"] {
+        let (status, result) = call(
+            &hub,
+            user,
+            "agent",
+            "POST",
+            super::WRITE_PATH,
+            short.clone(),
+        )
+        .await;
+        if user != "alice" {
+            assert!(status.is_client_error());
+            continue;
+        }
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["statements"], 3);
+        assert!(
+            result["sourceKey"]
+                .as_str()
+                .unwrap()
+                .starts_with("program:")
+        );
+    }
+    let (_, result) = call(
+        &hub,
+        "alice",
+        "agent",
+        "POST",
+        super::READ_PATH,
+        json!({"program":r#"?- meeting_ticket("5VE",T)."#}),
+    )
+    .await;
+    assert_eq!(
+        result["rows"],
+        json!([["AIM-1057"], ["AIM-1119"]]),
+        "{result}"
+    );
+    let count:i64=sqlx::query_scalar("select count(*) from datalog.event where kind='fact' and predicate=(select id from datalog.predicate where name='home_discussed')").fetch_one(&owner).await.unwrap();
+    assert_eq!(count, 2);
     let denied = first_change(&hub, "alice", cursor).await;
     assert!(denied["errors"].is_array(), "{denied}");
     sqlx::query("delete from graph.circle_member where principal='user:bob'")
@@ -590,6 +632,27 @@ async fn check_team_ownership(native: bool) {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(catalog["member_policy_revision"], 5);
     assert!(catalog["circle_policy_revision"].is_null());
+    let created = write("bob", "other", "second", r#"hub_circle_create(5,"home")."#).await;
+    assert_eq!(created.0, StatusCode::OK, "{created:?}");
+    let mut input = json!({"program":r#"discussed("AIM-1057","5VE",29)."#});
+    for (circle, expected) in [
+        (None, StatusCode::BAD_REQUEST),
+        (Some("team"), StatusCode::OK),
+    ] {
+        if let Some(target) = circle {
+            input["circle"] = json!(target);
+        }
+        let result = call(
+            &hub,
+            "bob",
+            "agent",
+            "POST",
+            super::WRITE_PATH,
+            input.clone(),
+        )
+        .await;
+        assert_eq!(result.0, expected, "{result:?}");
+    }
     db.close().await;
     owner.close().await;
     sqlx::query(&format!("drop database {database} with (force)"))

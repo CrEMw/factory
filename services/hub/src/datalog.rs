@@ -67,8 +67,8 @@ pub(crate) struct Read {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Write {
     program: String,
-    circle: String,
-    source_key: String,
+    circle: Option<String>,
+    source_key: Option<String>,
     #[serde(default)]
     private: bool,
 }
@@ -124,8 +124,8 @@ fn write_text(program: String, headers: &HeaderMap) -> Result<Write, AppError> {
     };
     Ok(Write {
         program,
-        circle: required("x-hub-circle")?.into(),
-        source_key: required("x-hub-source-key")?.into(),
+        circle: Some(required("x-hub-circle")?.into()),
+        source_key: Some(required("x-hub-source-key")?.into()),
         private: required("x-hub-private")?
             .parse()
             .map_err(|_| crate::bad("Expected true or false"))?,
@@ -170,9 +170,9 @@ pub(crate) async fn write(
         &mut tx,
         &actor,
         &input.program,
-        &input.circle,
+        input.circle.as_deref(),
         input.private,
-        &input.source_key,
+        input.source_key.as_deref(),
     )
     .await?;
     tx.commit().await?;

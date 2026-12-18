@@ -50,12 +50,16 @@ test('direct Datalog tools send only program inputs to Hub and preserve signed-i
     assert.deepEqual(await run('read_datalog', { program, limit: 1 }), readResult);
     assert.deepEqual(await run('write_datalog', { ...write, claim }), writeResult);
     assert.deepEqual(await run('write_datalog', { ...write, private: true, claim }), writeResult);
+    const short = { program: 'discussed("AIM-1057","5VE",29).' };
+    assert.deepEqual(await run('write_datalog', short), writeResult);
     const client = 'test-client';
     assert.deepEqual(sent, [
       { path: '/api/datalog/read', body: { program, limit: 100 }, meta: { client } },
       { path: '/api/datalog/read', body: { program, limit: 1 }, meta: { client } },
       { path: '/api/datalog/write', body: { ...write, private: false }, meta: { client, claim } },
-      { path: '/api/datalog/write', body: { ...write, private: true }, meta: { client, claim } }
+      { path: '/api/datalog/write', body: { ...write, private: true }, meta: { client, claim } },
+      { path: '/api/datalog/write', body: { ...short, private: false },
+        meta: { client, claim: { why: 'Persist circle facts and rules via write_datalog' } } }
     ]);
   } finally {
     fetchMock.mock.restore();

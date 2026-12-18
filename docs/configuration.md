@@ -48,12 +48,18 @@ The optional `@datalog` operation directive remains valid. Unknown fields never 
 to the old graph. Discover fields with `__schema`, `__type` or
 `{ predicates { name declaration rules } }`. Use the Datalog change cursor for subscriptions.
 
-Use `read_datalog` for temporary rules and one final query. Use `write_datalog` with
-a stable source key and a write claim to persist a program. GraphQL mutations and MCP
+Use `read_datalog` for temporary rules and one final query. For shared local facts and rules,
+send `program` to `write_datalog` and select `circle` if multiple schema scopes are editable.
+Use an explicit circle, stable source key and write claim for private or managed operations. GraphQL mutations and MCP
 `mutate` are unavailable regardless of environment settings. The historical examples
 below that use the old graph API apply only to earlier releases.
 
-GraphQL and MCP publish node IDs in lowercase positional Crockford Base32 (`0123456789abcdefghjkmnpqrstvwxyz`).
+Datalog graph predicates expose stable scope UUIDs in Crockford Base32. Local assertions
+can use business keys as literal strings. They do not resolve legacy IDs automatically.
+
+### Legacy graph references
+
+Earlier versions of GraphQL and MCP published node IDs in lowercase positional Crockford Base32 (`0123456789abcdefghjkmnpqrstvwxyz`).
 For example, the integer key `5998` is published as `5ve`. The same format applies to edge endpoints,
 node IDs in mutation results and `GraphChange.nodeId`. Edge IDs use uppercase Crockford Base32.
 Treat these IDs as opaque strings. Reuse them in `node`, `edges`, `updateNode`, `connectNodes` and
