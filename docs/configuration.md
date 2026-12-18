@@ -53,9 +53,9 @@ takes only `program`. A fact is private to its author unless `in_circle` names a
 `mutate` are unavailable regardless of environment settings. The historical examples
 below that use the old graph API apply only to earlier releases.
 
-Datalog graph predicates identify nodes and edges by number, as in `hub_status(152,S)`. GraphQL shows
-the same number in short Base32. Local assertions can use business keys as literal strings. Datalog
-does not resolve the Base32 spelling.
+Datalog graph predicates show nodes and edges with the same Base32 IDs as GraphQL, as in `hub_status("4r",S)`.
+Local assertions can also use business keys as literal strings. Datalog compares strings exactly, so use the
+spelling that GraphQL or Datalog returns.
 
 ### Graph references
 
@@ -241,11 +241,10 @@ circle-aware native planning before these project declarations can be enabled th
 #### Cross-session handoffs
 
 For an existing queued handoff, the initiating user can read
-`?- hub_dispatch(7950,State,Destination,Circle).` through `read_datalog`. The
-projection checks the ticket, both endpoints and the destination edge. The number 7950 is
-`7re` in GraphQL. Require exactly one result. Keep the original destination for each transition.
+`?- hub_dispatch("7re",State,Destination,Circle).` through `read_datalog`. The
+projection checks the ticket, both endpoints and the destination edge. Require exactly one result. Keep the original destination for each transition.
 
-Send `hub_handoff_step(7950,"<destination>","claim","").` with `write_datalog`.
+Send `hub_handoff_step("7re","<destination>","claim","").` with `write_datalog`.
 The handoff keeps its circle, so do not add `in_circle`. A successful claim authorizes one send. A repeated or competing claim conflicts.
 The fourth argument is the provider receipt for `accepted`, then the distinct
 source reference for each of `delivered` and `acknowledged`. Retry those steps
@@ -302,8 +301,9 @@ circle, as the human does. It requires `canWrite: true` in the same entry. Witho
 requests stay equal to their retries.
 
 A personal scope is anchored to the existing `person` node. A team scope is anchored to a `virtual_team` node.
-Use `node-` followed by the GraphQL ID of that node in the existing circle `id` and scope references. A circle that
-already exists keeps its name. The policy validates the anchor against the active graph node in the current installation. The personal
+Use the ID of that node as the circle `id` and in scope references, for example `7re`. Migration 1051 renames existing
+anchored circles to it. An ordinary circle keeps its name. It cannot start with a digit or
+`node-`, or be the ID of another object. The policy validates the anchor against the active graph node in the current installation. The personal
 scope is available to the verified login bound to its person. MCP also requires an explicit `agentRead` grant for
 that login. Personal scopes are leaves. Team access uses explicit memberships, with no automatic grant on account
 creation. Original source and ownership checks still apply to every protected fact.

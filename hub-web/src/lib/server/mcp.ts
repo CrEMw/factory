@@ -51,7 +51,7 @@ function registerDatalogTools(server: McpServer, userId?: string, clientId?: str
   server.registerTool('write_datalog', {
     description: 'Write facts, rules and declarations, or withdraw a fact with retract. A fact without a circle is private to the signed-in user, ' +
       'and the result counts them in private. in_circle(object, "circle"). shares the facts whose first argument is that object. ' +
-      'in_circle(_, "circle"). shares the whole program. New predicates and rules need one circle. ' +
+      'in_circle(_, "circle"). shares the whole program. A circle is its ID or the name of its team. IDs are quoted Base32 strings, as in GraphQL. New predicates and rules need one circle. ' +
       'An optional final ?- query reads the result of the write and adds columns, rows and truncated. If it fails, nothing is written. ' +
       'For circle policy send in_circle(_, "circle"). and one fact with the result of ?- hub_policy_revision(R).: ' +
       'hub_circle_create(rev,home), hub_circle_member(rev,userId,canWrite,agentRead,agentWrite,canSchema,isOwner) or hub_circle_revoke(rev,userId).',

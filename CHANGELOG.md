@@ -26,9 +26,12 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 - **Breaking:** the number is the only ID of a node or an edge. GraphQL shows it in short Base32 and accepts no other
   spelling: decimal, RFC 4648 and UUID inputs are refused. Migration 1051 drops the UUIDs. An older Hub cannot run on
   the migrated database and the image cannot be rolled back. Back up the database first, stop the old Hub, migrate,
-  then start the new one. Existing node-anchored circles keep their names, and roster entries move to the number.
-- Identify graph objects in Datalog by number, as in `hub_status(152,S)`. The migration rewrites existing facts and
-  rules, and stops if a text place mixes object references with other text.
+  then start the new one. The circle of a team or a person
+  takes the ID of that object, without the `node-` prefix. Migration 1051 renames it in the database. Replace `node-` circle IDs
+  in `circle-policy.json` in the same rollout, the old form is refused.
+- Use the same short Base32 ID in Datalog as in GraphQL, as in `hub_status("4r",S)`. The migration rewrites existing
+  facts and rules.
+- `in_circle` accepts the name of a team as well as the circle ID. Only a circle policy admin can rename a team.
 
 ## [0.23.1] - 2026-12-17
 

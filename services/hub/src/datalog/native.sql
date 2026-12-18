@@ -242,7 +242,7 @@ visible_ticket AS MATERIALIZED (TABLE graph.ticket),
 visible_tickets AS MATERIALIZED (TABLE public.tickets),
 visible_edge AS MATERIALIZED (TABLE graph.edge),
 nodes AS MATERIALIZED (
-    SELECT n.id, n.account, n.kind, n.writer_circle, n.id AS ref,
+    SELECT n.id, n.account, n.kind, n.writer_circle, graph.short_id(n.id) AS ref,
            graph.canonical_edge_labels(n.circle_labels || n.writer_circle) AS labels,
            coalesce(n.work_owner,c.private_owner) AS owner
     FROM graph.node n LEFT JOIN visible_meeting_capture c ON (n.account,n.id)=(c.account,c.node_id)
@@ -266,7 +266,7 @@ FROM nodes n CROSS JOIN LATERAL (VALUES
     ('hub_kind',jsonb_build_array(n.ref,n.kind))
 ) f(name,args)
 UNION ALL
-SELECT 'hub_edge',jsonb_build_array(e.id,a.ref,e.rel,b.ref),
+SELECT 'hub_edge',jsonb_build_array(upper(graph.short_id(e.id)),a.ref,e.rel,b.ref),
        graph.canonical_edge_labels(e.circle_labels || e.writer_circle || a.labels || b.labels),
        e.writer_circle,coalesce(a.owner,b.owner),'legacy:graph:edge:' || e.id
 FROM visible_edge e JOIN nodes a ON a.id=e.src JOIN nodes b ON b.id=e.dst
@@ -403,7 +403,7 @@ BEGIN
 
     IF jsonb_array_length(policy->'circles') > 0 THEN
             -- Only a fresh, unanchored sibling under the home. No joining existing teams by name.
-            IF starts_with(target, 'node-') OR EXISTS (SELECT FROM graph.circle WHERE id = target)
+            IF target ~ '^([0-9]|node-)' OR EXISTS (SELECT FROM graph.node n WHERE graph.short_id(n.id) = target) OR EXISTS (SELECT FROM graph.circle WHERE id = target)
                 OR NOT EXISTS (SELECT FROM graph.circle c WHERE c.home AND c.id = ANY(graph.visible_circles())
                   AND policy = graph.canonical_circle_policy(jsonb_build_object(
                     'circles', jsonb_build_array(jsonb_build_object('id', target, 'home', false)),

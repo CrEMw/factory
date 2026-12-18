@@ -54,8 +54,8 @@ DO $$ BEGIN
 END $$;
 
 DO $$ DECLARE
-    personal constant text := 'node-7r8';
-    team constant text := 'node-7r9';
+    personal constant text := '7r8';
+    team constant text := '7r9';
     policy jsonb := jsonb_build_object(
         'circles', jsonb_build_array(jsonb_build_object('id', personal, 'home', false), jsonb_build_object('id', team, 'home', false)),
         'parents', jsonb_build_array(jsonb_build_object('child', personal, 'parent', 'pilot'),
@@ -84,8 +84,8 @@ BEGIN
     END;
     BEGIN
         PERFORM graph.apply_circle_policy(2, 'anchor-fixture-invalid-kind',
-            '{"circles":[{"id":"node-7ra","home":false}],
-              "parents":[{"child":"node-7ra","parent":"home"}]}');
+            '{"circles":[{"id":"7ra","home":false}],
+              "parents":[{"child":"7ra","parent":"home"}]}');
         RAISE EXCEPTION 'a regular data node could anchor a circle';
     EXCEPTION WHEN SQLSTATE 'GRCIR' THEN NULL;
     END;
@@ -101,7 +101,7 @@ END $$;
 
 SELECT set_config('hub.actor', 'user:anchor-owner', true);
 DO $$ BEGIN
-    IF NOT (ARRAY['home', 'pilot', 'node-7r8'] <@ graph.visible_circles())
+    IF NOT (ARRAY['home', 'pilot', '7r8'] <@ graph.visible_circles())
         OR (SELECT count(*) FROM graph.node WHERE kind = 'anchor_fixture') <> 2
         OR (SELECT count(*) FROM graph.edge WHERE rel = 'anchor_relation') <> 1
         OR EXISTS (SELECT FROM graph.node WHERE kind = 'virtual_team') THEN
@@ -111,7 +111,7 @@ END $$;
 
 SELECT set_config('hub.actor', 'user:anchor-team-member', true);
 DO $$ BEGIN
-    IF NOT ('node-7r9' = ANY(graph.visible_circles()))
+    IF NOT ('7r9' = ANY(graph.visible_circles()))
         OR NOT EXISTS (SELECT FROM graph.node WHERE kind = 'virtual_team')
         OR EXISTS (SELECT FROM graph.node WHERE kind = 'anchor_fixture')
         OR EXISTS (SELECT FROM graph.edge WHERE rel = 'anchor_relation') THEN
@@ -140,7 +140,7 @@ INSERT INTO graph.person_login (user_id, handle) VALUES ('anchor-roster-login', 
 SET LOCAL ROLE hub;
 SELECT set_config('hub.actor_kind', 'agent', true);
 DO $$ BEGIN
-    IF NOT ('node-7r9' = ANY(graph.visible_circles()))
+    IF NOT ('7r9' = ANY(graph.visible_circles()))
         OR NOT EXISTS (SELECT FROM graph.node WHERE kind = 'virtual_team')
         OR EXISTS (SELECT FROM graph.node WHERE kind = 'anchor_fixture') THEN
         RAISE EXCEPTION 'the verified login of a frozen roster person did not get exactly team access';
@@ -150,13 +150,13 @@ END $$;
 SELECT set_config('hub.actor', 'user:anchor-operator', true);
 DO $$ DECLARE other text; BEGIN
     IF graph.apply_circle_policy(2, 'anchor-fixture-revoke-roster', '{"revokeMemberships":[
-        {"circle":"node-7r9","userId":"person-7rd"}]}'::jsonb)
+        {"circle":"7r9","userId":"person-7rd"}]}'::jsonb)
         IS DISTINCT FROM '{"revision":3}'::jsonb THEN
         RAISE EXCEPTION 'roster revocation failed';
     END IF;
     IF graph.apply_circle_policy(3, 'anchor-fixture-numbers', '{
-        "circles":[{"id":"node-7re","home":false}],"parents":[{"child":"node-7re","parent":"home"}],
-        "memberships":[{"circle":"node-7re","userId":"person-7rf","canWrite":false,"agentRead":true,
+        "circles":[{"id":"7re","home":false}],"parents":[{"child":"7re","parent":"home"}],
+        "memberships":[{"circle":"7re","userId":"person-7rf","canWrite":false,"agentRead":true,
             "canSchema":false,"isOwner":false}]}') IS DISTINCT FROM '{"revision":4}'::jsonb THEN
         RAISE EXCEPTION 'a node number did not anchor a circle';
     END IF;
@@ -164,18 +164,24 @@ DO $$ DECLARE other text; BEGIN
     FOR other IN SELECT unnest(ARRAY['7950', '07re', '7rg', '55a48g00008008000000000001']) LOOP
         BEGIN
             PERFORM graph.apply_circle_policy(4, 'anchor-fixture-spelling', jsonb_build_object(
-                'circles', jsonb_build_array(jsonb_build_object('id', 'node-' || other, 'home', false)),
-                'parents', jsonb_build_array(jsonb_build_object('child', 'node-' || other, 'parent', 'home'))));
+                'circles', jsonb_build_array(jsonb_build_object('id', other, 'home', false)),
+                'parents', jsonb_build_array(jsonb_build_object('child', other, 'parent', 'home'))));
             RAISE EXCEPTION 'spelling % anchored a circle', other;
         EXCEPTION WHEN SQLSTATE 'GRCIR' THEN NULL;
         END;
         BEGIN
             PERFORM graph.apply_circle_policy(4, 'anchor-fixture-spelling', jsonb_build_object('revokeMemberships',
-                jsonb_build_array(jsonb_build_object('circle', 'node-7re', 'userId', 'person-' || other))));
+                jsonb_build_array(jsonb_build_object('circle', '7re', 'userId', 'person-' || other))));
             RAISE EXCEPTION 'spelling % named a roster entry', other;
         EXCEPTION WHEN SQLSTATE 'GRCIR' THEN NULL;
         END;
     END LOOP;
+    BEGIN
+        PERFORM graph.apply_circle_policy(4, 'anchor-fixture-prefix',
+            '{"circles":[{"id":"node-7re","home":false}],"parents":[{"child":"node-7re","parent":"home"}]}');
+        RAISE EXCEPTION 'the old prefix created an ordinary circle';
+    EXCEPTION WHEN SQLSTATE 'GRCIR' THEN NULL;
+    END;
     BEGIN
         PERFORM graph.apply_circle_policy(4, 'anchor-fixture-uuid', '{"classifyNodes":[{"circleLabels":["home"],
             "recordId":"a5533300-0000-4000-8000-000000000003","writerCircle":"home"}]}');
@@ -185,8 +191,8 @@ DO $$ DECLARE other text; BEGIN
 END $$;
 RESET ROLE;
 DO $$ BEGIN
-    IF NOT EXISTS (SELECT FROM graph.circle_node_anchor WHERE (circle, node_id) = ('node-7re', 7950))
-        OR NOT EXISTS (SELECT FROM graph.circle_member WHERE (circle, principal) = ('node-7re', 'person:7rf'))
+    IF NOT EXISTS (SELECT FROM graph.circle_node_anchor WHERE (circle, node_id) = ('7re', 7950))
+        OR NOT EXISTS (SELECT FROM graph.circle_member WHERE (circle, principal) = ('7re', 'person:7rf'))
         OR (SELECT array_agg(graph.short_id(n)) FROM unnest(ARRAY[1, 10, 32, 5998, 9223372036854775807]) n)
             <> ARRAY['1', 'a', '010', '5ve', '7zzzzzzzzzzzz'] THEN
         RAISE EXCEPTION 'a node number did not name its circle and roster entry';

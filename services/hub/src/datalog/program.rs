@@ -199,7 +199,7 @@ pub(super) async fn catalog(tx: &mut Tx) -> anyhow::Result<Vocab> {
                 false,null,false,true,array['hub_belongs(U,C) :- hub_member(U,C).',
                     'hub_belongs(U,P) :- hub_belongs(U,C), hub_parent(C,P).']
          union all
-         select -5-row_number() over(order by k.kind), k.kind, '[{"name":"id","type":"number"}]'::jsonb,
+         select -5-row_number() over(order by k.kind), k.kind, '[{"name":"id","type":"string"}]'::jsonb,
                 false,null,false,true,array[format('%s(X) :- hub_kind(X,%s).',k.kind,to_json(k.kind))]
          from graph.node_kind k
          where k.account=public.instance_account() and graph.visible(k.circle_labels)
@@ -473,6 +473,27 @@ impl Routes {
     }
 }
 
+/// A circle by its ID or by the unique name of its team.
+async fn circle_id(tx: &mut Tx, name: &str) -> Result<String> {
+    let found: Vec<String> = sqlx::query_scalar(
+        "with mine as materialized (select unnest(graph.visible_circles()) as id)
+         select id from mine where id=$1
+         union select id from mine where id in (select graph.short_id(n.id) from graph.node n
+                 where n.name=$1 and n.kind='virtual_team' and n.retired_at is null)",
+    )
+    .bind(name)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(db_error)?;
+    match found.as_slice() {
+        [id] => Ok(id.clone()),
+        [] => Err(Error(StatusCode::FORBIDDEN, "Circle unavailable".into())),
+        _ => Err(Error::new(
+            "Several circles have this name. Use the circle ID",
+        )),
+    }
+}
+
 #[tracing::instrument(name = "datalog.apply", skip_all)]
 pub(super) async fn apply_program(tx: &mut Tx, actor: &Actor, program: &str) -> Result<Value> {
     if program.len() > 256 * 1024 {
@@ -483,7 +504,18 @@ pub(super) async fn apply_program(tx: &mut Tx, actor: &Actor, program: &str) -> 
     if statements.iter().any(|s| matches!(s, Stmt::Ask { .. })) {
         return Err(Error::new("End a write with at most one ?- query"));
     }
-    let routes = Routes::take(&mut statements)?;
+    let mut routes = Routes::take(&mut statements)?;
+    let creates =
+        matches!(statements.as_slice(), [Stmt::Clause(c)] if c.head.pred == "hub_circle_create");
+    if !creates {
+        for circle in routes
+            .all
+            .iter_mut()
+            .chain(routes.objects.iter_mut().map(|(_, c)| c))
+        {
+            *circle = circle_id(tx, circle).await?;
+        }
+    }
     if statements.is_empty() || statements.len() > 4096 {
         return Err(Error::new("Expected 1 to 4096 Datalog statements"));
     }

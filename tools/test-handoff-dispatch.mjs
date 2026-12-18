@@ -14,14 +14,14 @@ function fixture(initialState = 'queued') {
   const turns = [{ id: 'target-turn', items: [] }];
   const provider = {
     read_datalog: async ({ program }) => {
-      assert.equal(program, '?- hub_dispatch(7950,State,Destination,_).');
+      assert.equal(program, '?- hub_dispatch("7re",State,Destination,_).');
       return envelope({ rows: [[state, `codex://threads/${threadId}`]], truncated: false });
     },
     write_datalog: async ({ program, ...rest }) => {
       assert.deepEqual(rest, {});
       const [, args] = /^hub_handoff_step\((.*)\)\.$/.exec(program);
       const [key, destination, transition, detail] = JSON.parse(`[${args}]`);
-      assert.equal(key, 7950);
+      assert.equal(key, id.toLowerCase());
       assert.equal(destination, `codex://threads/${threadId}`);
       const handoff = { transition, receipt: detail, evidence: [{ source_ref: detail,
         kind: transition === 'delivered' ? 'delivery' : 'acknowledgement' }] };

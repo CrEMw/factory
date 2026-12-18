@@ -29,9 +29,9 @@ const REFERENCES: &str = "select jsonb_build_object(
     ) x left join public.named n on n.id=x.id),
     'journal',(select count(*) from datalog.event),
     'constraints',(select jsonb_agg(jsonb_build_array(conrelid::regclass,conname,pg_get_constraintdef(oid),convalidated) order by conrelid::regclass::text,conname)
-        from pg_constraint where connamespace='graph'::regnamespace and pg_get_constraintdef(oid) !~ 'scope_id'),
+        from pg_constraint where connamespace='graph'::regnamespace and pg_get_constraintdef(oid) !~ 'scope_id' and conname<>'circle_id_check'),
     'triggers',(select jsonb_agg(jsonb_build_array(tgrelid::regclass,tgname,pg_get_triggerdef(oid),tgenabled) order by tgrelid::regclass::text,tgname)
-        from pg_trigger where not tgisinternal))";
+        from pg_trigger where not tgisinternal and tgname not in ('check_circle_node_collision','bind_circle_node','check_team_name')))";
 
 async fn facts(owner: &PgPool, name: &str) -> Value {
     sqlx::query_scalar("select coalesce(jsonb_agg(f.args order by f.id),'[]') from datalog.fact f join datalog.predicate p on p.id=f.predicate where p.name=$1")
@@ -94,14 +94,27 @@ async fn one_counter_numbers_every_object() -> anyhow::Result<()> {
          insert into datalog.clause select p.id,0,format('acme_first(X) :- hub_status(X,_), X = "%s".',
                 (select datalog.public_id(scope_id) from graph.node where kind='ticket' and key='1'))
             from datalog.predicate p where p.name='acme_first';
-         insert into graph.node(kind,key,circle_labels,writer_circle) values ('virtual_team','crew',array['home'],'home');
+         insert into graph.node(kind,key,name,circle_labels,writer_circle) values ('virtual_team','crew','Crew Team',array['home'],'home');
          insert into graph.circle select graph.circle_node_ref(scope_id),false from graph.node where key='crew';
          insert into graph.circle_parent select graph.circle_node_ref(scope_id),'home' from graph.node where key='crew';
          insert into graph.circle_member(circle,principal) select graph.circle_node_ref(t.scope_id),'person:'||datalog.public_id(p.scope_id)
             from graph.node t,graph.node p where t.key='crew' and p.kind='person';
+         insert into graph.circle_member(circle,principal,can_write,agent_read,agent_write)
+            select circle,'user:alice',true,true,true from graph.circle_node_anchor;
+         insert into graph.node(kind,key,circle_labels,writer_circle)
+            select 'project','crewed',array['home',circle],circle from graph.circle_node_anchor;
+         insert into graph.node_kind(kind) values ('note');
+         insert into graph.node_write_policy(kind) values ('note');
+         insert into graph.node(kind,key,name,circle_labels,writer_circle)
+            select 'note','scoped-record:'||circle||':'||encode(sha256(convert_to(array['home',circle]::text,'UTF8')),'hex')||':weekly',
+                'Weekly',array['home',circle],circle from graph.circle_node_anchor;
+         insert into datalog.predicate(name,places,circle_labels,writer_circle)
+            select 'crew_note','[{"name":"text","type":"string"}]',array[circle],circle from graph.circle_node_anchor;
+         insert into datalog.fact(predicate,args,circle_labels,writer_circle,source_key)
+            select p.id,'["old"]',p.circle_labels,p.writer_circle,'test:manual' from datalog.predicate p where name='crew_note';
          select datalog.reconcile_graph();
          create view public.named as select id,concat_ws(':',kind,coalesce(properties->>'source_ref',properties->>'request_key',
-            case when kind<>'meeting_action' then key end)) as name from graph.node;
+            case when kind not in ('meeting_action','note') then key end)) as name from graph.node;
          commit;"#,
     )
     .execute(&owner)
@@ -131,31 +144,30 @@ async fn one_counter_numbers_every_object() -> anyhow::Result<()> {
     );
     let before: Value = sqlx::query_scalar(REFERENCES).fetch_one(&owner).await?;
     let migrator = migrations::baseline();
-    let error = migrator.run(&owner).await.unwrap_err().to_string();
-    assert!(
-        error.contains("place 1 of acme_mixed mixes object references with other text"),
-        "{error}"
-    );
-    assert_eq!(
-        sqlx::query_scalar::<_, Value>(REFERENCES)
-            .fetch_one(&owner)
-            .await?,
-        before
-    );
-    sqlx::raw_sql("begin; set local hub.actor='fixture'; set local hub.actor_kind='seed';
-        delete from datalog.fact where source_key='test:manual' and args='[\"plain text\"]'; commit;")
-        .execute(&owner)
-        .await?;
-    let before: Value = sqlx::query_scalar(REFERENCES).fetch_one(&owner).await?;
+    let circle = "select circle from graph.circle_node_anchor";
+    let old: String = sqlx::query_scalar(circle).fetch_one(&owner).await?;
     migrator.run(&owner).await?;
+    let crew: String = sqlx::query_scalar(circle).fetch_one(&owner).await?;
+    assert!(old.len() > 25 && crew.len() < 4, "{old} {crew}");
+    let before: Value = serde_json::from_str(&before.to_string().replace(&old, &crew))?;
+    let leftover: i64 = sqlx::query_scalar(
+        "select (select count(*) from graph.node where $1=any(circle_labels) or writer_circle=$1)
+              + (select count(*) from datalog.fact where $1=any(circle_labels) or args::text like '%'||$1||'%')
+              + (select count(*) from datalog.event where $1=any(circle_labels) or payload::text like '%'||$1||'%')
+              + (select count(*) from graph.circle_member where circle=$1)",
+    )
+    .bind(&old)
+    .fetch_one(&owner)
+    .await?;
+    assert_eq!(leftover, 0);
 
     let after: Value = sqlx::query_scalar(REFERENCES).fetch_one(&owner).await?;
     for (part, value) in before.as_object().unwrap() {
         assert_eq!(&after[part], value, "{part}");
     }
     let roster: bool = sqlx::query_scalar(
-        "select m.principal='person:'||graph.short_id(n.id) from graph.circle_member m,graph.node n
-         where starts_with(m.circle,'node-') and n.kind='person'",
+        "select m.principal='person:'||graph.short_id(n.id) from graph.circle_member m cross join graph.node n
+         join graph.node t on graph.short_id(t.id)=m.circle and t.kind='virtual_team' where n.kind='person' and m.principal like 'person:%'",
     )
     .fetch_one(&owner)
     .await?;
@@ -168,10 +180,13 @@ async fn one_counter_numbers_every_object() -> anyhow::Result<()> {
     .fetch_one(&owner)
     .await?;
     assert_eq!((wrong, stale, changed), (0, 0, 0));
-    assert_eq!(facts(&owner, "acme_owner").await, json!([[2, "alice"]]));
-    assert_eq!(facts(&owner, "acme_topic").await, json!([[2]]));
-    assert_eq!(facts(&owner, "acme_about").await, json!([[2, 2]]));
-    assert_eq!(facts(&owner, "acme_mixed").await, json!([[2]]));
+    assert_eq!(facts(&owner, "acme_owner").await, json!([["2", "alice"]]));
+    assert_eq!(facts(&owner, "acme_topic").await, json!([["2"]]));
+    assert_eq!(facts(&owner, "acme_about").await, json!([["2", 2]]));
+    assert_eq!(
+        facts(&owner, "acme_mixed").await,
+        json!([["2"], ["plain text"]])
+    );
 
     // The stored facts, kinds and rules still load and join with the graph.
     let ask = |program: &'static str| {
@@ -185,10 +200,10 @@ async fn one_counter_numbers_every_object() -> anyhow::Result<()> {
         )
     };
     for (program, rows) in [
-        ("?- acme_first(X).", json!([[1]])),
+        ("?- acme_first(X).", json!([["1"]])),
         (
             "?- acme_owner(T,\"alice\"), hub_status(T,_), acme_topic(T), acme_about(T,_).",
-            json!([[2]]),
+            json!([["2"]]),
         ),
     ] {
         let (status, result) = ask(program).await;
@@ -198,6 +213,59 @@ async fn one_counter_numbers_every_object() -> anyhow::Result<()> {
             "{program} {result}"
         );
     }
+
+    // A retried record keeps its identity, and only a policy admin renames a team.
+    let record = json!({"label":"note","key":"weekly","name":"Weekly","circle_labels":["home",crew],"writer_circle":crew});
+    let (status, retried) = call(
+        &hub,
+        "alice",
+        "agent",
+        "POST",
+        "/api/property-graph/nodes",
+        record,
+    )
+    .await;
+    assert!(status.is_success(), "{retried}");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from graph.node where kind='note'")
+            .fetch_one(&owner)
+            .await?,
+        1
+    );
+    let renamed = call(
+        &hub,
+        "alice",
+        "human",
+        "PATCH",
+        &format!(
+            "/api/property-graph/nodes/{}",
+            sqlx::query_scalar::<_, i64>("select node_id from graph.circle_node_anchor")
+                .fetch_one(&owner)
+                .await?
+        ),
+        json!({"name":"Other Team"}),
+    )
+    .await;
+    assert_eq!(renamed.0.as_u16(), 403, "{renamed:?}");
+
+    // A circle is named by its ID or by the name of its team.
+    for name in [crew.as_str(), "Crew Team"] {
+        let program =
+            format!(r#"in_circle("{name}", "{name}"). crew_note("{name}"). ?- crew_note(X)."#);
+        let (status, result) = call(
+            &hub,
+            "alice",
+            "agent",
+            "POST",
+            datalog::WRITE_PATH,
+            json!({"program":program}),
+        )
+        .await;
+        assert_eq!(status.as_u16(), 200, "{result}");
+        assert_eq!(result["private"], 0, "{result}");
+    }
+    let notes = ask("?- crew_note(X).").await.1;
+    assert_eq!(notes["rows"].as_array().unwrap().len(), 3, "{notes}");
 
     // The same source session in a new handoff is found under its new key.
     crate::handoffs::queue(&db, &actor, "Again", handoff("two", "second"))
@@ -234,6 +302,15 @@ async fn one_counter_numbers_every_object() -> anyhow::Result<()> {
         0
     );
     tx.commit().await?;
+
+    // The counter passes over the name of an ordinary circle.
+    sqlx::raw_sql("insert into graph.circle values ('a00',false); insert into graph.circle_parent values ('a00','home'); select setval('public.tickets_seq_seq',10239)")
+        .execute(&owner)
+        .await?;
+    let next: i64 = sqlx::query_scalar("select graph.next_node_id()")
+        .fetch_one(&owner)
+        .await?;
+    assert_eq!(next, 10241);
 
     // A hidden object is refused like a missing one, and a UUID is not an ID.
     for (who, total) in [("alice", 1), ("bob", 0)] {

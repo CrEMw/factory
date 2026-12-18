@@ -10,7 +10,7 @@ not assert that the entity exists.
 
 ## Send Datalog text over MCP
 
-`read_datalog` takes a `program` string and an optional `limit` (default 100, maximum 1000).
+`read_datalog` takes only a `program` string and returns up to 100 rows.
 End with one `?-` query. Any preceding facts and rules apply only to this request. Use fresh
 predicate names for them. A reader can compute a transitive closure without write or schema
 permissions. For example, this self-contained program returns `b` and `c`.
@@ -37,12 +37,12 @@ or when an existing predicate or generated GraphQL name takes precedence.
 A fact without a circle is private to the signed-in user. `in_circle` shares it:
 
 ```prolog
-in_circle(152, "home").
-discussed(152, 203, 29).
-discussed(153, 203, 30).
+in_circle("4r", "AI Team").
+discussed("4r", "6b", 29).
+discussed("4s", "6b", 30).
 ```
 
-The first `discussed` fact goes to the circle `home`. The second stays private. The result is
+The first `discussed` fact goes to the circle of the team `AI Team`. The second stays private. The result is
 `{"statements":2,"private":1}`. `statements` counts accepted statements, including replays, and
 `private` counts the facts that only their author can read.
 
@@ -51,7 +51,10 @@ The first `discussed` fact goes to the circle `home`. The second stays private. 
 - It directs this write only. It is not stored, does not move an object and grants no access. A
   program that names an object without a fact about it is refused. To see where a ticket belongs,
   ask `?- in_circle(T, C).` with `read_datalog`.
-- Use circle IDs. `?- hub_edit_scope(C, N).` lists the circles where you can declare predicates.
+- Name a circle by its ID or by the name of its team. Results always show the ID. The circle of a team
+  or a person has the ID of that object, as in `"5a"`. An ambiguous name is refused.
+  Only a circle policy admin can rename a team.
+  `?- hub_edit_scope(C, N).` lists the circles where you can declare predicates.
 
 New predicates and rules are always shared, so they need exactly one circle:
 
@@ -64,7 +67,7 @@ meeting_ticket(M, T) :- discussed(T, M, _).
 
 Short names get the namespace of the named circle, here `home_link` and `home_meeting_ticket`.
 Without a circle a short name finds the only one of your circles that has it. If
-several have it, use the full name from the catalog. Object numbers are written without quotes.
+several have it, use the full name from the catalog. Object IDs are quoted Base32 strings, the same as in GraphQL: `"4r"`.
 
 A repeated program changes nothing. A fact exists once per circle and once per author among private
 facts, whichever program wrote it. `retract` and the replacement of a `one` value act within that
@@ -92,18 +95,18 @@ Native GraphQL supports queries and subscriptions only. Send the contents of
 [transcripts.dl](../services/hub/examples/transcripts.dl) to `write_datalog` as `program`
 after the line `in_circle(_, "home").`
 
-Use a stable source key for each import. For example, submit these facts with source
-`sample:shared` after the declarations.
+For example, submit these facts after the declarations.
 
 ```prolog
+in_circle(_, "home").
 home_segment("m","shared","first",0).
 home_segment("m","shared","second",0).
 ```
 
-Send `home_segment("m","personal","capture",0).` separately with `private: true` and a
-different source. Both parts count toward one shared transcript. The personal fact and
+Send `home_segment("m","personal","capture",0).` without `in_circle`, so
+it stays private. Both parts count toward one shared transcript. The personal fact and
 its events also require the original signed-in actor. Never put personal content in shared
-declarations, rules or a shared assertion. A private program can only change facts.
+declarations, rules or a shared assertion.
 
 ```graphql
 query @datalog {
@@ -140,13 +143,14 @@ up to 20 seconds for one event.
   The access model uses Hub circles. Standalone Datalog access declarations, persisted
   constraints, bulk retractions and writes to derived predicates are rejected.
 - Each `write_datalog` call commits or rolls back as a unit. Replaying a fact
-  with its original audience, source and tuple adds no event. Use `retract home_segment("m","shared","first",0).`
-  with the original source for an exact withdrawal. Omission does not delete data.
+  for the same audience adds no event. Use `retract home_segment("m","shared","first",0).`
+  for an exact withdrawal from that audience. Omission does not delete data.
   Supply at most one change per key in a program. For `one`, a replacement affects only this
-  source and audience. Conflicting visible values from different sources fail a single-value
+  audience. Conflicting visible values from different audiences fail a single-value
   read instead of silently picking a winner.
 - Hub limits writes to 256 KiB, reads to 32,000 UTF-8 bytes and programs to 4096 statements.
-  Recursive steps cannot concatenate strings. Graph objects are numbers. Keep other opaque IDs as strings.
+  Recursive steps cannot concatenate strings. IDs are strings. Graph objects use the short
+  Crockford Base32 ID, lowercase for nodes and uppercase for edges.
 
 ## Existing installations
 
@@ -161,7 +165,7 @@ on each `hub migrate`. Leave the file out to skip this step.
 The owner imports one repeatable snapshot after the domain seeds. The
 [declarations and rules](../services/hub/src/datalog/graph.dl) use the regular compiler.
 The [source mapping](../services/hub/baseline/1051_shared_object_numbers.sql) publishes object
-numbers and uses them in source keys. It reads active nodes, confirmed open edges with both endpoints,
+IDs in Base32 and uses the numbers in source keys. It reads active nodes, confirmed open edges with both endpoints,
 ticket status, captures, timed segments and ticket evidence. Records without labels or writer
 circles stay in the original store, invisible until explicitly classified. Neither membership
 nor classification is granted by the import.

@@ -348,7 +348,7 @@ pub(crate) async fn dispatch(
     args: &[Value],
 ) -> Result<(), AppError> {
     let [
-        Value::Number(id),
+        Value::String(id),
         Value::String(destination),
         Value::String(action),
         Value::String(detail),
@@ -385,7 +385,7 @@ pub(crate) async fn dispatch(
            and graph.fact_visible(r.circle_labels)
            and (select count(*) from datalog.dispatch_rows x where x.source_key=r.source_key)=1",
     )
-    .bind(id.to_string())
+    .bind(id)
     .bind(&actor.id)
     .bind(destination)
     .fetch_all(&mut **tx)

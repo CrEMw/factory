@@ -1,5 +1,4 @@
-const digits = '0123456789abcdefghjkmnpqrstvwxyz';
-const handoffId = /^[0-9A-HJKMNP-TV-Z]{1,10}$/i;
+const handoffId = /^[0-9A-HJKMNP-TV-Z]{1,27}$/i;
 const threadRef = /^codex:\/\/threads\/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/;
 const providerId = /^[a-zA-Z0-9:_.-]{1,128}$/;
 const states = new Set(['queued', 'dispatching', 'accepted', 'delivered', 'acknowledged', 'completed', 'released']);
@@ -47,9 +46,8 @@ function evidenceFrom(snapshot, threadId, prompt, acknowledgement) {
 export async function dispatchHandoff(id, { read_datalog, write_datalog, send, read }) {
   if (typeof id !== 'string' || !handoffId.test(id)) throw new Error('A canonical Hub handoff ID is required');
   id = id.toLowerCase();
-  const number = /^[1-9][0-9]*$/.test(id) ? Number(id) : [...id].reduce((n, digit) => n * 32 + digits.indexOf(digit), 0);
   const result = toolPayload(await read_datalog({
-    program: `?- hub_dispatch(${number},State,Destination,_).`
+    program: `?- hub_dispatch(${JSON.stringify(id)},State,Destination,_).`
   }));
   if (result?.truncated !== false || result.rows?.length !== 1 || !Array.isArray(result.rows[0])) {
     throw new Error('Hub handoff destination is unavailable');
@@ -61,7 +59,7 @@ export async function dispatchHandoff(id, { read_datalog, write_datalog, send, r
   }
   if (['acknowledged', 'completed', 'released'].includes(state)) return { id, state };
   async function advance(transition, proof = '') {
-    const terms = [number, destination, transition, proof].map(value => JSON.stringify(value));
+    const terms = [id, destination, transition, proof].map(value => JSON.stringify(value));
     const reply = toolPayload(await write_datalog({
       program: `hub_handoff_step(${terms.join(',')}).`
     }));
