@@ -59,9 +59,10 @@ export async function dispatchHandoff(id, { read_datalog, write_datalog, send, r
   }
   if (['acknowledged', 'completed', 'released'].includes(state)) return { id, state };
   async function advance(transition, proof = '') {
-    const terms = [id, destination, transition, proof].map(value => JSON.stringify(value));
+    const terms = (...values) => values.map(value => JSON.stringify(value)).join(',');
     const reply = toolPayload(await write_datalog({
-      program: `hub_handoff_step(${terms.join(',')}).`
+      program: transition === 'claim' ? `retract hub_queued(${terms(id, destination)}).`
+        : `hub_${transition}(${terms(id, destination, proof)}).`
     }));
     if (reply?.statements !== 1) {
       throw new Error(`Hub did not confirm handoff ${transition}`);

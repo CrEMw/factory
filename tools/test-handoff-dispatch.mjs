@@ -19,8 +19,9 @@ function fixture(initialState = 'queued') {
     },
     write_datalog: async ({ program, ...rest }) => {
       assert.deepEqual(rest, {});
-      const [, args] = /^hub_handoff_step\((.*)\)\.$/.exec(program);
-      const [key, destination, transition, detail] = JSON.parse(`[${args}]`);
+      const [, name, args] = /^(retract hub_queued|hub_\w+)\((.*)\)\.$/.exec(program);
+      const transition = name === 'retract hub_queued' ? 'claim' : name.slice(4);
+      const [key, destination, detail] = JSON.parse(`[${args}]`);
       assert.equal(key, id.toLowerCase());
       assert.equal(destination, `codex://threads/${threadId}`);
       const handoff = { transition, receipt: detail, evidence: [{ source_ref: detail,

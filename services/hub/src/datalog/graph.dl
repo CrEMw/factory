@@ -4,9 +4,15 @@ decl hub_edge(src: hub_node, relation: string, dst: hub_node).
 decl hub_ticket_circle(ticket: hub_node, circle: string) one.
 decl hub_status(ticket: hub_node, status: string) one.
 decl hub_dispatch(handoff: hub_node, state: string, destination: string, circle: string).
+decl hub_accepted(handoff: hub_node, destination: string, receipt: string).
+decl hub_delivered(handoff: hub_node, destination: string, source: string).
+decl hub_acknowledged(handoff: hub_node, destination: string, source: string).
 decl hub_capture(meeting: hub_node, part: hub_node, source: string, external_id: string).
 decl hub_segment(part: hub_node, idx: number, start_ms: number, end_ms: number).
 decl hub_evidence(ticket: hub_node, part: hub_node, idx: number, relation: string).
+
+decl hub_queued(handoff: hub_node, destination: string).
+hub_queued(H,D) :- hub_dispatch(H,"queued",D,_).
 
 decl hub_precedes(before: hub_node, after: hub_node) inverse hub_follows.
 hub_precedes(X,Y) :- hub_edge(X,"blocks",Y).
@@ -19,6 +25,3 @@ decl hub_effort(ticket: hub_node, points: number) one.
 decl hub_delay(ticket: hub_node, business: number, criticality: number, opportunity: number).
 decl hub_wsjf(ticket: hub_node, score: number) one.
 hub_wsjf(T,S) :- hub_delay(T,B,C,O), hub_effort(T,P), S = ((B + C + O) * 100) // P.
-
-decl in_circle(object: hub_node, circle: string).
-in_circle(T,C) :- hub_ticket_circle(T,C).

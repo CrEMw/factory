@@ -345,17 +345,11 @@ pub(crate) async fn advance(
 pub(crate) async fn dispatch(
     tx: &mut Tx<'_>,
     actor: &Actor,
-    args: &[Value],
+    id: &str,
+    destination: &str,
+    action: &str,
+    detail: &str,
 ) -> Result<(), AppError> {
-    let [
-        Value::String(id),
-        Value::String(destination),
-        Value::String(action),
-        Value::String(detail),
-    ] = args
-    else {
-        return Err(bad("expected handoff, destination, transition and proof"));
-    };
     // Every claim is a new attempt, also after a proven unsent retry. The other steps replay by content.
     let key: String = if action == "claim" {
         sqlx::query_scalar("select 'claim:'||gen_random_uuid()")
@@ -366,7 +360,7 @@ pub(crate) async fn dispatch(
         format!("{action}:{:x}", sha2::Sha256::digest(detail))
     };
     let mut input = json!({"transition":action,"event_key":key});
-    match action.as_str() {
+    match action {
         "claim" if detail.is_empty() => (),
         "accepted" => input["receipt"] = json!(detail),
         "delivered" | "acknowledged" => {

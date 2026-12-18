@@ -339,7 +339,7 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
     let mine = program::ask(
         &mut tx,
         &vocab,
-        "mine(T) :- hub_belongs(_,C), in_circle(T,C). ?- mine(T).",
+        "mine(T) :- hub_belongs(_,C), ticket(T)@C. ?- mine(T).",
         100,
     )
     .await
@@ -401,11 +401,11 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
         assert_eq!(status, 200, "{result}");
     }
     for (program, ok) in [
-        (r#"in_circle("fake","home"). ticket("fake")."#, false),
-        (r#"in_circle("work","home"). work(X) :- ticket(X)."#, true),
+        (r#"ticket("fake")@"home"."#, false),
+        (r#"work(X)@"home" :- ticket(X)."#, true),
         // A circle can use the name of a relation for its own predicate.
         (
-            r#"in_circle("about","home"). decl about(topic: string, weight: number). about("x",1)."#,
+            r#"decl about(topic: string, weight: number)@"home". about("x",1)."#,
             true,
         ),
     ] {
@@ -514,8 +514,11 @@ async fn owner_dispatch_survives_conversion() -> anyhow::Result<()> {
             "agent",
             "POST",
             super::WRITE_PATH,
-            json!({
-        "program":format!(r#"hub_handoff_step("{id}","{dest}","{step}","{proof}")."#)}),
+            json!({"program":if step == "claim" {
+                format!(r#"retract hub_queued("{id}","{dest}")."#)
+            } else {
+                format!(r#"hub_{step}("{id}","{dest}","{proof}"). ?- hub_{step}(H,D,P)."#)
+            }}),
         )
     };
     assert_eq!(read("bob").await.1["rows"], json!([]));
@@ -529,6 +532,7 @@ async fn owner_dispatch_survives_conversion() -> anyhow::Result<()> {
     codes.sort();
     assert_eq!(codes, [200, 409], "{a:?} {b:?}");
     assert_eq!(read("alice").await.1["rows"][0][1], "dispatching");
+    assert_eq!(write("alice", "delivered", "other", "proof").await.0, 409);
     let mut tx = owner.begin().await?;
     sqlx::raw_sql("set local hub.native_copy='isolated';set local hub.actor='fixture';set local hub.actor_kind='seed'").execute(&mut *tx).await?;
     sqlx::raw_sql(include_str!("native.sql"))
@@ -540,6 +544,7 @@ async fn owner_dispatch_survives_conversion() -> anyhow::Result<()> {
         for _ in 0..2 {
             let (status, result) = write("alice", step, "to", "proof").await;
             assert_eq!(status, 200, "{step} {result}");
+            assert_eq!(result["rows"], json!([[id, "to", "proof"]]), "{step}");
         }
         let current = read("alice").await.1;
         assert_eq!(current["rows"][0][1], step, "{current}");

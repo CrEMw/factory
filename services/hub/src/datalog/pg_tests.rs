@@ -27,27 +27,32 @@ async fn send(hub: &Router, user: &str, operation: &str, request: Value) -> Valu
     result
 }
 
-/// Places every predicate and every object of a program in one circle.
+/// Puts every statement of a program that names no circle in one circle.
 pub(super) fn shared(circle: &str, program: &str) -> String {
-    let mut objects = std::collections::BTreeSet::new();
-    for statement in dl::parse(program).unwrap_or_default() {
-        match statement {
-            dl::Stmt::Decl(d) => {
-                objects.insert(json!(d.name).to_string());
-            }
-            dl::Stmt::Clause(dl::Clause { head: lit, .. }) | dl::Stmt::RetractFact(lit) => {
-                objects.insert(json!(lit.pred).to_string());
-                if let Some(dl::Term::Val(v)) = lit.args.first() {
-                    objects.insert(v.to_json().to_string());
+    let (mut out, mut quoted, mut depth) = (String::new(), false, 0);
+    let (mut head, mut escaped) = (true, false);
+    let mut chars = program.chars().peekable();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            _ if quoted => {}
+            '(' | '{' => depth += 1,
+            ')' | '}' => {
+                depth -= 1;
+                if head && depth == 0 && chars.peek() != Some(&'@') {
+                    out.push_str(&format!("@{circle:?}"));
                 }
+                head &= depth > 0;
             }
+            '?' => head = false,
+            '.' if depth == 0 && !chars.peek().is_some_and(char::is_ascii_digit) => head = true,
             _ => {}
         }
     }
-    let circles = objects
-        .iter()
-        .map(|o| format!("in_circle({o}, \"{circle}\"). "));
-    circles.collect::<String>() + program
+    out
 }
 
 async fn apply(hub: &Router, user: &str, program: &str, private: bool) -> (StatusCode, Value) {
@@ -94,10 +99,10 @@ async fn default_audience(hub: &Router, owner: &sqlx::PgPool) {
     };
     let notes = |user| post(user, super::READ_PATH, "?- home_note(X,T).");
     let write = |program| post("alice", super::WRITE_PATH, program);
-    let made = write(r#"in_circle("note","home"). decl note(about:string, text:string)."#).await;
+    let made = write(r#"decl note(about:string, text:string)@"home"."#).await;
     assert_eq!(made.0, StatusCode::OK, "{made:?}");
     // One program: "a" is shared, "b" stays with its author.
-    let program = r#"in_circle("a","home"). note("a","shared"). note("b","mine")."#;
+    let program = r#"note("a","shared")@"home". note("b","mine")."#;
     for _ in 0..2 {
         let (status, result) = write(program).await;
         assert_eq!(status, StatusCode::OK, "{result}");
@@ -107,41 +112,40 @@ async fn default_audience(hub: &Router, owner: &sqlx::PgPool) {
     assert_eq!(notes("alice").await.1["rows"], both);
     assert_eq!(notes("bob").await.1["rows"], json!([["a", "shared"]]));
     for (program, expected) in [
-        // Nothing to move, no object for a rule, two circles for one object, an unseen circle.
-        (r#"in_circle("a","home")."#, StatusCode::BAD_REQUEST),
-        (
-            r#"in_circle("c","home"). note("a","x")."#,
-            StatusCode::BAD_REQUEST,
-        ),
+        // A rule or a new predicate without a circle, no named circle, an unseen circle, one tuple twice.
         ("same(X) :- note(X,_).", StatusCode::BAD_REQUEST),
+        (r#"fresh("a")@"home"."#, StatusCode::BAD_REQUEST),
+        (r#"note("a","x")@C."#, StatusCode::BAD_REQUEST),
+        (r#"note("a","x")@"x"."#, StatusCode::FORBIDDEN),
         (
-            r#"in_circle("a","home"). fresh("a")."#,
+            r#"retract note("a","shared")@"home". note("a","shared")@"home"."#,
             StatusCode::BAD_REQUEST,
         ),
-        (
-            r#"in_circle(_,"home"). note("a","x")."#,
-            StatusCode::BAD_REQUEST,
-        ),
-        (
-            r#"in_circle("a","home"). in_circle("a","x"). note("a","x")."#,
-            StatusCode::BAD_REQUEST,
-        ),
-        (
-            r#"in_circle("a",C). note("a","x")."#,
-            StatusCode::BAD_REQUEST,
-        ),
-        (
-            r#"in_circle("a","x"). note("a","x")."#,
-            StatusCode::FORBIDDEN,
-        ),
+        // A withdrawal must find its fact, and in its own audience.
+        (r#"retract note("a","gone")@"home"."#, StatusCode::CONFLICT),
+        (r#"retract note("a","shared")."#, StatusCode::CONFLICT),
+        (r#"retract note("b","mine")@"home"."#, StatusCode::CONFLICT),
     ] {
         let result = write(program).await;
         assert_eq!(result.0, expected, "{program} {result:?}");
     }
-    // Without a circle a withdrawal reaches private facts only.
-    let (_, result) =
-        write(r#"retract note("a","shared"). retract note("b","mine"). ?- note(X,_)."#).await;
+    // A private fact has no circle.
+    let (_, result) = post("alice", super::READ_PATH, "?- note(X,_)@C.").await;
+    assert_eq!(result["rows"], json!([["a", "home"]]), "{result}");
+    let (_, result) = post("alice", super::READ_PATH, "?- note(X,_), not note(X,_)@_.").await;
+    assert_eq!(result["rows"], json!([["b"]]), "{result}");
+    let (_, result) = write(r#"retract note("b","mine"). ?- note(X,_)."#).await;
     assert_eq!(result["rows"], json!([["a"]]), "{result}");
+    // A value changes only from the value the program names, so one of two competing programs wins.
+    let made =
+        write(r#"decl state(job:string, is:string)@"home" one. state("j","queued")@"home"."#).await;
+    assert_eq!(made.0, StatusCode::OK, "{made:?}");
+    let take = |who| format!(r#"retract state("j","queued")@"home". state("j","{who}")@"home"."#);
+    let (one, two) = (take("one"), take("two"));
+    let (a, b) = tokio::join!(write(&one), write(&two));
+    let mut codes = [a.0, b.0];
+    codes.sort();
+    assert_eq!(codes, [StatusCode::OK, StatusCode::CONFLICT], "{a:?} {b:?}");
     // In the circle it applies whatever source first recorded the fact, with no duplicates before that.
     sqlx::query("update datalog.fact set source_key='import' where args='[\"a\",\"shared\"]'")
         .execute(owner)
@@ -149,11 +153,11 @@ async fn default_audience(hub: &Router, owner: &sqlx::PgPool) {
         .unwrap();
     for (program, rows) in [
         (
-            r#"in_circle("a","home"). note("a","shared"). ?- note(X,_)."#,
+            r#"note("a","shared")@"home". ?- note(X,_)."#,
             json!([["a"]]),
         ),
         (
-            r#"in_circle("a","home"). retract note("a","shared"). ?- note(X,_)."#,
+            r#"retract note("a","shared")@"home". ?- note(X,_)."#,
             json!([]),
         ),
     ] {
@@ -514,15 +518,16 @@ async fn native_programs_use_the_readers_facts_even_for_rules_and_events() {
         json!([{"id":1,"homeName":"new"}]),
         "{nested}"
     );
-    for _ in 0..2 {
+    for expected in [StatusCode::OK, StatusCode::CONFLICT] {
         let out = apply(&hub, "alice", r#"retract home_name(1,"new")."#, false).await;
-        assert_eq!(out.0, StatusCode::OK, "{:?}", out.1);
+        assert_eq!(out.0, expected, "{:?}", out.1);
     }
     let count:i64=sqlx::query_scalar("select count(*) from datalog.event where kind='fact' and predicate=(select id from datalog.predicate where name='home_name')").fetch_one(&owner).await.unwrap();
     assert_eq!(count, 4);
     plain_programs(&hub, &owner).await;
     default_audience(&hub, &owner).await;
-    let short = json!({"program":self::shared("home", r#"discussed("AIM-1057", "5VE", 29).
+    let short = json!({"program":self::shared("home", r#"decl discussed(t: string, m: string, n: number).
+        discussed("AIM-1057", "5VE", 29).
         discussed("AIM-1119", "5VE", 30).
         meeting_ticket(M, T) :- discussed(T, M, _)."#)});
     for user in ["bob", "carol", "alice", "alice"] {
@@ -540,7 +545,7 @@ async fn native_programs_use_the_readers_facts_even_for_rules_and_events() {
             continue;
         }
         assert_eq!(status, StatusCode::OK, "{result}");
-        assert_eq!(result["statements"], 3);
+        assert_eq!(result["statements"], 4);
     }
     let question = r#"?- meeting_ticket("5VE",T)."#;
     let (_, result) = call(
@@ -566,7 +571,7 @@ async fn native_programs_use_the_readers_facts_even_for_rules_and_events() {
     .await;
     assert_eq!(status, StatusCode::OK, "{result}");
     assert_eq!(result["rows"], tickets, "{result}");
-    assert_eq!(result["statements"], 3);
+    assert_eq!(result["statements"], 4);
     let count:i64=sqlx::query_scalar("select count(*) from datalog.event where kind='fact' and predicate=(select id from datalog.predicate where name='home_discussed')").fetch_one(&owner).await.unwrap();
     assert_eq!(count, 2);
     let denied = first_change(&hub, "alice", cursor).await;
@@ -772,7 +777,7 @@ async fn check_team_ownership(native: bool) {
     // A program can create a circle and write into it.
     let created = write(
         "bob",
-        r#"hub_member("user:alice","other"). hub_parent("other","home"). in_circle("memo","other"). in_circle("a","other"). memo("a"). ?- memo(X)."#,
+        r#"hub_member("user:alice","other"). hub_parent("other","home"). decl memo(x: string)@"other". memo("a")@"other". ?- memo(X)@"other"."#,
     )
     .await;
     assert_eq!(created.0, StatusCode::OK, "{created:?}");
@@ -781,9 +786,12 @@ async fn check_team_ownership(native: bool) {
     // A rule that others read cannot mention a predicate that the same program hides from them.
     let leak = write(
         "bob",
-        r#"in_circle("secret","team"). in_circle("leak","other"). decl secret(x: string). leak(X) :- secret(X)."#,
+        r#"decl secret(x: string)@"team". leak(X)@"other" :- secret(X)."#,
     )
     .await;
+    assert!(leak.1.to_string().contains("Hidden dependency"), "{leak:?}");
+    // Nor the ID of a circle that they do not see.
+    let leak = write("bob", r#"leak(X)@"other" :- memo(X)@"team"."#).await;
     assert!(leak.1.to_string().contains("Hidden dependency"), "{leak:?}");
     if !native {
         // A converted copy has a view here. An agent does not see the roster of a circle that its owner closed to agents.
@@ -831,7 +839,8 @@ async fn check_team_ownership(native: bool) {
     let fact = r#"discussed("AIM-1057","5VE",29)."#;
     assert_eq!(direct(fact).await.0, StatusCode::BAD_REQUEST);
     for circle in ["team", "other"] {
-        let result = write("bob", circle, fact).await;
+        let fact = format!("decl discussed(t: string, m: string, n: number). {fact}");
+        let result = write("bob", circle, &fact).await;
         assert_eq!(result.0, StatusCode::OK, "{circle} {result:?}");
     }
     // Both circles now have the short name. The named circle decides, otherwise it is ambiguous.

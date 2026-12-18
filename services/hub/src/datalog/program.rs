@@ -26,7 +26,7 @@ impl std::fmt::Display for Error {
 }
 
 /// Short predicate names. A name the program places in a circle comes first, then the namespace of the
-/// target circle, then an exact name, then the only editable namespace that has it. Quoted business keys
+/// circle after @, then an exact name, then the only editable namespace that has it. Quoted business keys
 /// and variables are opaque.
 struct Names<'a> {
     visible: &'a Vocab,
@@ -111,7 +111,17 @@ impl<'a> Names<'a> {
     fn qualify(&self, lits: &mut [dl::Lit], prefix: Option<&str>) -> Result<()> {
         for lit in lits {
             if !dl::is_op(lit) {
-                lit.pred = self.find(&lit.pred, prefix)?;
+                let circle = dl::take_circle(lit);
+                let named = match &circle {
+                    Some(Term::Val(dl::Val::Str(circle))) => self.prefix(circle),
+                    _ => None,
+                };
+                lit.pred = self.find(&lit.pred, named.or(prefix))?;
+                if let Some(circle) = circle {
+                    lit.pred.push('@');
+                    lit.args.push(circle);
+                    lit.arg_pos.push(lit.pos);
+                }
             }
             self.qualify(&mut lit.body, prefix)?;
         }
@@ -125,6 +135,7 @@ pub(super) async fn ask(tx: &mut Tx, old: &Vocab, program: &str, limit: i64) -> 
         return Err(Error::new("Invalid query length or row limit"));
     }
     let mut parsed = dl::parse(program).map_err(|e| Error::new(e.show(program)))?;
+    resolve_circles(tx, &mut parsed).await?;
     let mut names = Names::new(old)?;
     names.local.extend(parsed.iter().filter_map(|s| match s {
         Stmt::Clause(c) => Some(c.head.pred.clone()),
@@ -148,7 +159,7 @@ pub(super) async fn ask(tx: &mut Tx, old: &Vocab, program: &str, limit: i64) -> 
         .iter()
         .flat_map(|pred| &pred.clauses)
         .flat_map(|clause| dl::deep(&clause.body))
-        .map(|(lit, _)| lit.pred.as_str())
+        .map(|(lit, _)| dl::base(&lit.pred))
         .collect();
     for statement in prefix {
         let Stmt::Clause(clause) = statement else {
@@ -386,6 +397,29 @@ async fn write_facts(
     owner: Option<&str>,
 ) -> Result<()> {
     let input = Value::Array(changes);
+    // The circle is locked, so of two programs that withdraw one fact the second finds nothing.
+    let missing: Option<(String, Value)> = sqlx::query_as(
+        "select p.name,c.args from jsonb_to_recordset($1) as c(predicate bigint, args jsonb, retract boolean)
+         join datalog.predicate p on p.id=c.predicate
+         where c.retract and not exists(select from datalog.fact f
+             where f.predicate=c.predicate and f.args=c.args and not starts_with(f.source_key,'legacy:')
+               and f.private_owner is not distinct from $3 and ($3 is not null or f.circle_labels=array[$2])) limit 1",
+    )
+    .bind(&input)
+    .bind(circle)
+    .bind(owner)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db_error)?;
+    if let Some((name, args)) = missing {
+        let whose = owner.map_or(format!("in the circle {circle}"), |_| {
+            "among your private facts".into()
+        });
+        return Err(Error(
+            StatusCode::CONFLICT,
+            format!("Nothing to withdraw {whose}: {name}{args}"),
+        ));
+    }
     sqlx::query(
         "delete from datalog.fact f using jsonb_to_recordset($1)
              as c(predicate bigint, args jsonb, retract boolean, one boolean)
@@ -413,56 +447,6 @@ async fn write_facts(
     Ok(())
 }
 
-/// `in_circle(object, "circle")` picks the audience of the facts about an object. The object of a
-/// declaration or a rule is the name of its predicate. It never moves an object or grants access.
-#[derive(Default)]
-struct Routes(Vec<(Value, String)>);
-
-impl Routes {
-    fn take(statements: &mut Vec<Stmt>) -> Result<Self> {
-        let mut routes = Self::default();
-        let mut invalid = false;
-        statements.retain(|s| {
-            let Stmt::Clause(c) = s else { return true };
-            if c.head.pred != "in_circle" {
-                return true;
-            }
-            match c.head.args.as_slice() {
-                [Term::Val(object), Term::Val(dl::Val::Str(circle))]
-                    if c.body.is_empty() && routes.get(&object.to_json()).is_none() =>
-                {
-                    routes.0.push((object.to_json(), circle.clone()));
-                }
-                _ => invalid = true,
-            }
-            false
-        });
-        if invalid {
-            return Err(Error::new(
-                "Name one circle per object: in_circle(\"object\", \"circle\")",
-            ));
-        }
-        Ok(routes)
-    }
-
-    fn get(&self, object: &Value) -> Option<&str> {
-        let (_, circle) = self.0.iter().find(|(o, _)| o == object)?;
-        Some(circle)
-    }
-
-    /// The circle of a fact or a withdrawal, a declaration or a rule.
-    fn of(&self, statement: &Stmt) -> Option<&str> {
-        self.get(&subject(statement)?)
-    }
-
-    /// The final query uses the short names of the program's only circle.
-    fn only(&self) -> Option<&str> {
-        let mut circles = self.0.iter().map(|(_, circle)| circle.as_str());
-        let first = circles.next()?;
-        circles.all(|c| c == first).then_some(first)
-    }
-}
-
 fn predicate(statement: &mut Stmt) -> Option<&mut String> {
     match statement {
         Stmt::Decl(d) => Some(&mut d.name),
@@ -471,18 +455,59 @@ fn predicate(statement: &mut Stmt) -> Option<&mut String> {
     }
 }
 
-fn subject(statement: &Stmt) -> Option<Value> {
-    match statement {
-        Stmt::Decl(d) => Some(json!(d.name)),
-        Stmt::Clause(c) if !c.body.is_empty() => Some(json!(c.head.pred)),
-        Stmt::Clause(dl::Clause { head: lit, .. }) | Stmt::RetractFact(lit) => {
-            match lit.args.first() {
-                Some(Term::Val(v)) => Some(v.to_json()),
-                _ => None,
-            }
-        }
-        _ => None,
+/// Takes the circle off a written statement: where a fact is shared, or who owns a declaration or a rule.
+fn target(statement: &mut Stmt) -> Result<Option<String>> {
+    let lit = match statement {
+        Stmt::Decl(d) => return Ok(d.circle.take()),
+        Stmt::Clause(dl::Clause { head: lit, .. }) | Stmt::RetractFact(lit) => lit,
+        _ => return Ok(None),
+    };
+    match dl::take_circle(lit) {
+        None => Ok(None),
+        Some(Term::Val(dl::Val::Str(circle))) => Ok(Some(circle)),
+        Some(_) => Err(Error::new("Write into a named circle: @\"circle\"")),
     }
+}
+
+/// Puts the ID of a circle in place of the name of its team, everywhere in a program.
+async fn resolve_circles(tx: &mut Tx, statements: &mut [Stmt]) -> Result<()> {
+    fn named<'a>(lits: &'a mut [dl::Lit], out: &mut Vec<&'a mut String>) {
+        for lit in lits {
+            let dl::Lit {
+                pred, args, body, ..
+            } = lit;
+            if pred.ends_with('@')
+                && let Some(Term::Val(dl::Val::Str(circle))) = args.last_mut()
+            {
+                out.push(circle);
+            }
+            named(body, out);
+        }
+    }
+    let mut circles = vec![];
+    for statement in statements {
+        match statement {
+            Stmt::Decl(d) => circles.extend(&mut d.circle),
+            Stmt::Clause(c) => {
+                named(std::slice::from_mut(&mut c.head), &mut circles);
+                named(&mut c.body, &mut circles);
+            }
+            Stmt::RetractFact(lit) => named(std::slice::from_mut(lit), &mut circles),
+            Stmt::Ask { body, .. } => named(body, &mut circles),
+            _ => {}
+        }
+    }
+    let mut ids = HashMap::<String, String>::new();
+    for circle in circles {
+        if !ids.contains_key(circle) {
+            if ids.len() == 32 {
+                return Err(Error::new("A program names at most 32 circles"));
+            }
+            ids.insert(circle.clone(), circle_id(tx, circle).await?);
+        }
+        circle.clone_from(&ids[circle.as_str()]);
+    }
+    Ok(())
 }
 
 /// A circle by its ID or by the unique name of its team.
@@ -516,7 +541,6 @@ pub(super) async fn apply_program(tx: &mut Tx, actor: &Actor, program: &str) -> 
     if statements.iter().any(|s| matches!(s, Stmt::Ask { .. })) {
         return Err(Error::new("End a write with at most one ?- query"));
     }
-    let mut routes = Routes::take(&mut statements)?;
     let count = statements.len();
     if !(1..=4096).contains(&count) {
         return Err(Error::new("Expected 1 to 4096 Datalog statements"));
@@ -524,19 +548,20 @@ pub(super) async fn apply_program(tx: &mut Tx, actor: &Actor, program: &str) -> 
     // Circles come first, so the rest of the program can use them.
     let (policy, statements): (Vec<_>, Vec<_>) = statements.into_iter().partition(is_policy);
     change_circles(tx, actor, policy).await?;
-    for (_, circle) in &mut routes.0 {
-        *circle = circle_id(tx, circle).await?;
+    let (steps, mut statements): (Vec<_>, Vec<_>) = statements
+        .into_iter()
+        .partition(|s| handoff_step(s).is_some());
+    for (action, fact) in steps.iter().filter_map(handoff_step) {
+        advance_handoff(tx, actor, action, &tuple(fact)?).await?;
     }
-    let private = match statements.as_slice() {
-        [] if routes.0.is_empty() => 0,
-        [Stmt::Clause(c)] if c.body.is_empty() && c.head.pred == "hub_handoff_step" => {
-            if !routes.0.is_empty() {
-                return Err(Error::new("A handoff step keeps the circle of its handoff"));
-            }
-            handoff_step(tx, actor, &tuple(&c.head)?).await?;
-            0
-        }
-        _ => write_program(tx, actor, program, statements, &routes).await?,
+    statements.extend(question);
+    resolve_circles(tx, &mut statements).await?;
+    let question = statements.pop_if(|s| matches!(s, Stmt::Ask { .. }));
+    let targets: Vec<_> = statements.iter_mut().map(target).collect::<Result<_>>()?;
+    let private = if statements.is_empty() {
+        0
+    } else {
+        write_program(tx, actor, program, statements, &targets).await?
     };
     let mut result = json!({"statements":count,"private":private});
     if let Some(Stmt::Ask { mut body, pos }) = question {
@@ -544,7 +569,10 @@ pub(super) async fn apply_program(tx: &mut Tx, actor: &Actor, program: &str) -> 
             .await
             .map_err(|_| Error::new("Invalid catalog"))?;
         let names = Names::new(&vocab)?;
-        let prefix = routes.only().and_then(|circle| names.prefix(circle));
+        // The query uses the short names of the program's only circle.
+        let circles: BTreeSet<_> = targets.iter().flatten().collect();
+        let only = circles.first().filter(|_| circles.len() == 1);
+        let prefix = only.and_then(|circle| names.prefix(circle));
         names.qualify(&mut body, prefix)?;
         let ask = [Stmt::Ask { body, pos }];
         dl::check(&ask, &vocab, &vocab).map_err(|e| Error::new(e.show(program)))?;
@@ -561,8 +589,34 @@ pub(super) async fn apply_program(tx: &mut Tx, actor: &Actor, program: &str) -> 
     Ok(result)
 }
 
-async fn handoff_step(tx: &mut Tx, actor: &Actor, args: &[Value]) -> Result<()> {
-    crate::handoffs::dispatch(tx, actor, args)
+/// The facts that move a handoff on. Withdrawing it from the queue claims it, so only one worker sends it.
+fn handoff_step(statement: &Stmt) -> Option<(&'static str, &dl::Lit)> {
+    match statement {
+        Stmt::RetractFact(lit) if lit.pred == "hub_queued" => Some(("claim", lit)),
+        Stmt::Clause(dl::Clause { head, body }) if body.is_empty() => match head.pred.as_str() {
+            "hub_accepted" => Some(("accepted", head)),
+            "hub_delivered" => Some(("delivered", head)),
+            "hub_acknowledged" => Some(("acknowledged", head)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+async fn advance_handoff(tx: &mut Tx, actor: &Actor, action: &str, args: &[Value]) -> Result<()> {
+    let (id, destination, proof) = match args {
+        [Value::String(id), Value::String(to)] if action == "claim" => (id, to, ""),
+        [Value::String(id), Value::String(to), Value::String(proof)] if action != "claim" => {
+            (id, to, proof.as_str())
+        }
+        _ => {
+            return Err(Error::new(
+                "Use retract hub_queued(\"handoff\", \"destination\"), then hub_accepted, hub_delivered and \
+                 hub_acknowledged(\"handoff\", \"destination\", \"proof\")",
+            ));
+        }
+    };
+    crate::handoffs::dispatch(tx, actor, id, destination, action, proof)
         .await
         .map_err(|e| match e {
             crate::AppError::Client(status, msg) => Error(status, msg.into()),
@@ -577,7 +631,7 @@ fn is_policy(statement: &Stmt) -> bool {
         return false;
     };
     matches!(
-        head.pred.as_str(),
+        dl::base(&head.pred),
         "hub_parent" | "hub_member" | "hub_grant"
     )
 }
@@ -691,7 +745,23 @@ async fn change_circles(tx: &mut Tx, actor: &Actor, mut statements: Vec<Stmt>) -
             None if before.is_none() && !grants => None,
             _ => Some(rights),
         };
+        let held = before.as_ref();
+        let missing = change.member == Some(false) && held.is_none()
+            || change
+                .rights
+                .iter()
+                .any(|(right, assert)| !assert && held.is_none_or(|h| !h.contains(right)));
         // A caller who does not own the circle sees no other members, so the database must refuse them.
+        if missing && held.is_none() {
+            let policy = json!({"revokeMemberships":[{"circle":circle,"userId":user}]});
+            apply_policy(tx, &circle, revision, policy).await?;
+        }
+        if missing {
+            return Err(Error(
+                StatusCode::CONFLICT,
+                format!("Nothing to withdraw: {principal} does not have this in {circle}"),
+            ));
+        }
         if after == before && before.is_some() {
             continue;
         }
@@ -736,29 +806,30 @@ async fn write_program(
     actor: &Actor,
     program: &str,
     mut statements: Vec<Stmt>,
-    routes: &Routes,
+    targets: &[Option<String>],
 ) -> Result<usize> {
     let old = catalog(tx)
         .await
         .map_err(|_| Error::new("Invalid catalog"))?;
     let mut names = Names::new(&old)?;
-    // By the names the program uses, before they get their namespaces.
-    let targets: Vec<Option<&str>> = statements.iter().map(|s| routes.of(s)).collect();
-    let mut used: HashSet<Value> = statements.iter().filter_map(subject).collect();
     // The circle of every predicate the program may introduce, by its full name.
     let mut homes = HashMap::<String, String>::new();
-    for s in &mut statements {
-        let Some(name) = predicate(s) else { continue };
-        let object = json!(name);
-        if let Some(home) = routes.get(&object) {
-            used.insert(object);
-            homes.insert(names.place(name, home), home.into());
+    for (s, circle) in statements.iter_mut().zip(targets) {
+        let owns = matches!(s, Stmt::Decl(_)) || matches!(s, Stmt::Clause(c) if !c.body.is_empty());
+        let (true, Some(circle), Some(name)) = (owns, circle, predicate(s)) else {
+            continue;
+        };
+        if names.placed.get(name).is_some_and(|n| homes[n] != *circle) {
+            return Err(Error::new(format!("Give {name} one circle per program")));
         }
+        homes.insert(names.place(name, circle), circle.clone());
     }
-    for (s, circle) in statements.iter_mut().zip(&targets) {
-        let prefix = circle.and_then(|c| names.prefix(c));
+    for (s, circle) in statements.iter_mut().zip(targets) {
+        let mut prefix = circle.as_deref().and_then(|c| names.prefix(c));
         if let Some(name) = predicate(s) {
             *name = names.find(name, prefix)?;
+            // The second clause of a rule need not repeat the circle.
+            prefix = prefix.or_else(|| names.prefix(homes.get(name)?));
         }
         match s {
             Stmt::Decl(d) => {
@@ -772,18 +843,14 @@ async fn write_program(
             _ => {}
         }
     }
-    if let Some((object, _)) = routes.0.iter().find(|(object, _)| !used.contains(object)) {
-        return Err(Error::new(format!(
-            "in_circle picks the circle of what the program writes and does not move an object: nothing here is about {object}"
-        )));
-    }
     let mut vocab = dl::declared(&statements, &old);
     dl::check(&statements, &old, &vocab).map_err(|e| Error::new(e.show(program)))?;
     // Who depends on what: a visible rule or type must never mention a name hidden from one of its readers.
+    // The same goes for the ID of a circle that a rule names.
     let mut dependencies = vec![];
     let mut clauses = BTreeMap::<String, Vec<String>>::new();
     let mut facts = vec![];
-    for (statement, circle) in statements.iter().zip(&targets) {
+    for (statement, circle) in statements.iter().zip(targets) {
         match statement {
             Stmt::Decl(d)
                 if !(d.input || d.public || d.readers.is_some() || d.writers.is_some()) =>
@@ -793,28 +860,38 @@ async fn write_program(
                         .iter()
                         .filter_map(|p| p.ty.as_deref())
                         .filter(|t| !dl::TYPES.contains(t))
-                        .map(|t| (d.name.as_str(), t)),
+                        .map(|t| (d.name.as_str(), t.to_owned())),
                 );
             }
-            Stmt::Clause(c) if c.body.is_empty() => facts.push((&c.head, *circle, false)),
+            Stmt::Clause(c) if c.body.is_empty() => facts.push((&c.head, circle.as_deref(), false)),
             Stmt::Clause(c) => {
                 dependencies.extend(
                     dl::deep(&c.body)
                         .into_iter()
                         .map(|(l, _)| l)
                         .filter(|l| !dl::is_op(l))
-                        .map(|l| (c.head.pred.as_str(), l.pred.as_str())),
+                        .flat_map(|l| {
+                            let circle = match l.args.last() {
+                                Some(Term::Val(dl::Val::Str(c))) if l.pred.ends_with('@') => {
+                                    Some(format!("@{c}"))
+                                }
+                                _ => None,
+                            };
+                            [Some(dl::base(&l.pred).to_owned()), circle]
+                        })
+                        .flatten()
+                        .map(|needs| (c.head.pred.as_str(), needs)),
                 );
                 clauses
                     .entry(c.head.pred.clone())
                     .or_default()
                     .push(dl::print_clause(c));
             }
-            Stmt::RetractFact(lit) => facts.push((lit, *circle, true)),
+            Stmt::RetractFact(lit) => facts.push((lit, circle.as_deref(), true)),
             _ => return Err(Error::new("Use declarations, rules and facts")),
         }
     }
-    let shared: BTreeSet<&str> = routes.0.iter().map(|(_, circle)| circle.as_str()).collect();
+    let shared: BTreeSet<&String> = targets.iter().flatten().collect();
     for circle in shared {
         lock(tx, circle).await?;
     }
@@ -830,7 +907,7 @@ async fn write_program(
         }
         let circle = homes.get(name).ok_or_else(|| {
             Error::new(format!(
-                "The new predicate {name} needs a circle: in_circle(\"{name}\", \"circle\")"
+                "The new predicate {name} needs a circle: decl {name}(place: string)@\"circle\"."
             ))
         })?;
         introduced.insert(name.into(), circle.clone());
@@ -846,6 +923,7 @@ async fn write_program(
              select 1 as source, name, circle_labels from datalog.predicate
              union all select 2, kind, circle_labels from graph.node_kind where account=public.instance_account()
              union all select 3, rel, circle_labels from graph.rel_shape where account=public.instance_account()
+             union all select 4, '@'||c, array[c] from unnest(graph.visible_circles()) c
          ) p on p.name=d->>1 group by d, source
          having not bool_or(graph.label_covers(array[d->>0],p.circle_labels)))",
     )
@@ -865,7 +943,7 @@ async fn write_program(
             .map_err(db_error)?
             .into_iter()
             .collect();
-    let mut keys = HashSet::new();
+    let (mut keys, mut tuples) = (HashSet::new(), HashSet::new());
     let mut changes = BTreeMap::<(String, bool), Vec<Value>>::new();
     let mut private = 0;
     for (lit, circle, retract) in facts {
@@ -877,10 +955,12 @@ async fn write_program(
         }
         let args = tuple(lit)?;
         let mut key = args.clone();
-        if pred.one {
+        // A program can withdraw one value of a `one` predicate and assert the next.
+        if pred.one && !retract {
             key.pop();
         }
-        if !keys.insert((pred.id, circle, key)) {
+        let twice = !tuples.insert((pred.id, circle, args.clone()));
+        if !keys.insert((pred.id, circle, retract, key)) || twice {
             return Err(Error::new("Only one change per fact key in a program"));
         }
         private += usize::from(circle.is_none());

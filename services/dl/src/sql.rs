@@ -89,16 +89,24 @@ impl Gen<'_> {
                 );
             }
         }
-        match l.pred.strip_prefix(STORED).and_then(|n| self.v.get(n)) {
+        let circle = l.pred.ends_with('@');
+        match l
+            .pred
+            .strip_prefix(STORED)
+            .and_then(|_| self.v.get(base(&l.pred)))
+        {
             // An input predicate's facts come with each ask elsewhere: here it has none.
+            // A private fact belongs to its author, so it has no circle.
             Some(p) => (
                 Some(format!("fact {t}")),
                 [format!("{t}.predicate = {}", p.id)]
                     .into_iter()
                     .chain(p.input.then(|| "false".into()))
+                    .chain(circle.then(|| format!("{t}.private_owner is null")))
                     .collect(),
                 (0..p.places.len())
                     .map(|j| format!("({t}.args->{j})"))
+                    .chain(circle.then(|| format!("to_jsonb({t}.writer_circle)")))
                     .collect(),
             ),
             None => (
@@ -241,7 +249,7 @@ impl Gen<'_> {
                     a => {
                         let s = self.term(a, &canon);
                         // Use the indexed hash as a prefilter, then compare the full value.
-                        if stored && j < 2 {
+                        if stored && j < 2 && e.ends_with(&format!(".args->{j})")) {
                             own.push(format!("{t}.h{j} = {}", hash_of(&s)));
                         }
                         own.push(format!("{e} = {s}"));
@@ -662,7 +670,28 @@ pub fn compile(
         check_body(v, body, head, &HashSet::new()).map_err(|_| "invalid or unavailable predicate")
     };
     check(body, None)?;
+    fn circles(body: &[Lit], v: &Vocab) -> Result<Vec<Lit>, String> {
+        body.iter()
+            .map(|l| {
+                let mut l = unfold(l, v)?;
+                l.body = circles(&l.body, v)?;
+                Ok(l)
+            })
+            .collect()
+    }
+    let body = &circles(body, v)?;
     let goals: Vec<_> = deep(body).iter().map(|(l, _)| l.pred.clone()).collect();
+    // A rule that cannot pass a circle on stays as written, and the check below refuses it if the query needs it.
+    let rules: &HashMap<String, Vec<Clause>> = &rules
+        .iter()
+        .map(|(name, clauses)| {
+            let clauses = clauses.iter().map(|c| Clause {
+                head: c.head.clone(),
+                body: circles(&c.body, v).unwrap_or_else(|_| c.body.clone()),
+            });
+            (name.clone(), clauses.collect())
+        })
+        .collect();
     let reachable = strata(rules, &goals)?;
     let mut selected = HashMap::new();
     for name in reachable.into_iter().flatten() {
@@ -827,6 +856,7 @@ pub fn lit_from_json(pred: &str, negated: bool, args: &serde_json::Value) -> Lit
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     /// What there is: a program's declarations, facts' predicates and rules, as if kept.
     fn vocab(src: &str) -> Vocab {
@@ -889,6 +919,48 @@ mod tests {
         assert!(compile(&v.rules_map(), body, &v, 10).is_ok());
         v.0.retain(|p| p.name != "part");
         assert!(compile(&v.rules_map(), body, &v, 10).is_err());
+    }
+
+    #[test]
+    fn a_circle_is_read_from_a_stored_fact_and_through_a_renaming_rule() {
+        let q = sql("idle(P) :- person(P).", r#"?- person(P)@C, not team(P)@"ops"."#);
+        assert_eq!(q.vars, ["P", "C"]);
+        assert!(q.text.contains("a0.private_owner is null"));
+        assert!(q.text.contains("to_jsonb(b1.writer_circle) = $"));
+        // The circle is not a place, so it must not use the hash column of one.
+        assert!(!q.text.contains(".h1"));
+
+        let v = vocab(
+            r#"decl kind(x: string, k: string). ticket(T) :- kind(T, "ticket"). both(T) :- ticket(T), kind(T, _).
+               linked(X, Y) :- ticket(X)@C, ticket(Y)@C."#,
+        );
+        let run = |q: &str| {
+            let Stmt::Ask { body, .. } = &parse(q).unwrap()[0] else {
+                panic!()
+            };
+            compile(&v.rules_map(), body, &v, 10)
+        };
+        let q = run("?- ticket(T)@C.").unwrap();
+        assert_eq!(
+            (q.vars, q.binds),
+            (vec!["T".into(), "C".into()], vec![json!("ticket")])
+        );
+        assert!(
+            run("?- linked(X, Y).")
+                .unwrap()
+                .text
+                .contains("writer_circle")
+        );
+        assert!(run("?- both(T)@C.").is_err());
+        for bad in [
+            "?- both(T)@C.",
+            "?- ticket(T, X)@C.",
+            r#"tmp("a")@"ops". ?- tmp(X)."#,
+            "tmp(X) :- ticket(X). ?- tmp(X)@C.",
+            "?- ticket(T)@1.",
+        ] {
+            assert!(parse_check(bad, &v).is_err(), "{bad}");
+        }
     }
 
     #[test]
