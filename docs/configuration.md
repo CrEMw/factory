@@ -41,36 +41,17 @@ against that row at startup.
 
 ### GraphQL and MCP
 
-Use `query` and `subscribe` on `/mcp`. During migration, `mutate` remains available for the original graph.
-These tools accept a GraphQL operation as `query`,
-plus optional `variables` and `operationName`. Agent mutations require `claim.why`, which the Hub records with the write.
-The authenticated web endpoint also accepts same-origin JSON POST requests at `/api/graphql` and serves subscriptions as SSE.
+GraphQL on HTTP and MCP reads the authorized [Datalog catalog](datalog.md).
+Use `query` and `subscribe` on `/mcp`, with optional `variables` and `operationName`.
+The same-origin endpoint `/api/graphql` accepts JSON POSTs and serves subscriptions as SSE.
+The optional `@datalog` operation directive remains valid. Unknown fields never fall back
+to the old graph. Discover fields with `__schema`, `__type` or
+`{ predicates { name declaration rules } }`. Use the Datalog change cursor for subscriptions.
 
-Use [native Datalog](datalog.md) directly with `read_datalog` for temporary rules and one final query,
-and `write_datalog` to persist a program. Both take Datalog text in `program`. GraphQL clients can select
-the native schema with `@datalog` for queries and subscriptions. Only `write_datalog` persists native data.
-
-After migrating all original graph writers, set `HUB_GRAPHQL_READ_ONLY=true` on `hub-web` and reconnect MCP
-clients. This removes `mutate` and disables GraphQL mutations over both HTTP and MCP. Leave it unset while
-clients such as `tools/handoff-dispatch.mjs` still use `updateNode` or operators need `graphCommand`.
-The switch does not migrate data, change grants or disable REST endpoints.
-
-Use standard `__schema` and `__type` to inspect types generated from the installed ontology. The `ontology` field gives
-the graph labels, directed shapes, confirmation rules, generic write capabilities and property descriptors. Use `node`,
-`nodes`, and `edges` for typed graph records. An edge has `from` and `to` node IDs and can resolve its `source` and `target`.
-The shared Hub boundary checks access before returning rows or counts.
-
-For `subscribe`, get `changeCursor` with `query` and pass that cursor to `subscription { changes(after: ...) { cursor
-kind nodeId } }`. Keep the cursor of the last event applied and use it to resume. The MCP call waits up to 20 seconds
-for one event. An SSE request can keep receiving events. Events carry visible graph identities. Optionally select
-`changes { node { id ... on Ticket { wsjf } } }` for typed current values from the same graph read path. A node that
-has become unavailable resolves to null. Edge events invalidate an endpoint, and clients can refetch its edges.
-Hidden objects and their edges stay out of the stream.
-The Hub checks current access for each event before handing it to the transport. A committed access change takes effect
-at the next check. A frame already handed to the transport may still arrive at the client.
-Events are delivered in publication order. A committed change can be delivered while an earlier transaction is still open.
-Upgraded servers accept cursors from the previous release and preserve their history cutoff. While replicas are upgrading,
-a request routed to an older replica may reject a new cursor. Reuse the last cursor after the rollout completes.
+Use `read_datalog` for temporary rules and one final query. Use `write_datalog` with
+a stable source key and a write claim to persist a program. GraphQL mutations and MCP
+`mutate` are unavailable regardless of environment settings. The historical examples
+below that use the old graph API apply only to earlier releases.
 
 GraphQL and MCP publish node IDs in lowercase positional Crockford Base32 (`0123456789abcdefghjkmnpqrstvwxyz`).
 For example, the integer key `5998` is published as `5ve`. The same format applies to edge endpoints,

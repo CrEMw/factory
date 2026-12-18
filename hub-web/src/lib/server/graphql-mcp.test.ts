@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { mock, test } from 'node:test';
 import type { ExecutionResult } from 'graphql';
 import { waitForGraphqlEvent } from '#lib/server/graphql-mcp';
-import { handleGraphqlHttp } from '#lib/server/graphql-transport';
 import { mcpHandler } from '#lib/server/mcp';
 
 async function request(method: string, params = {}, sub?: string) {
@@ -148,13 +147,12 @@ test('GraphQL @datalog rejects writes and closes an open subscription after one 
     const unsigned = await tool('mutate', mutation, 'alice');
     assert.ok(unsigned.error || unsigned.result?.isError);
     assert.equal(fetchMock.mock.callCount(), 0);
-    const start = await tool('query', { query: 'query @datalog { changeCursor }' }, 'alice');
+    const start = await tool('query', { query: 'query { changeCursor }' }, 'alice');
     const after = JSON.parse(start.result.content[0].text).data.changeCursor;
     const written = await tool('mutate', { ...mutation, claim }, 'alice');
-    assert.equal(written.result.isError, true);
-    assert.match(written.result.content[0].text, /write_datalog/);
+    assert.ok(written.error || written.result?.isError);
     const result = await tool('subscribe', {
-      query: 'subscription($after: String!) @datalog { changes(after:$after) { predicate cursor } }', variables: { after }
+      query: 'subscription($after: String!) { changes(after:$after) { predicate cursor } }', variables: { after }
     }, 'alice');
     assert.deepEqual(JSON.parse(result.result.content[0].text), change);
     await closed.promise;
@@ -193,172 +191,8 @@ test('bounded subscription wait cancels a pending source on timeout or request a
   }
 });
 
-test('the Hub registers five tools and GraphQL operations use the MCP user', async () => {
-  process.env.HUB_HTTP = 'http://hub.test';
-  delete process.env.HUB_CALLER_SECRET_FILE;
-  const warn = mock.method(console, 'warn', () => {});
-  type RequestInit = { method: string; headers: Record<string, string>; body?: string };
-  const seen: (RequestInit & { url: string })[] = [];
-  let canManageCircles = true;
-  const occurrence = '80a6e574b5ae0e204d43d5483496397f8655b4feb376b079bb1147e9d9a2dbd2';
-  const imported = { series: 'planning', occurrence, unmatched_tickets: [] };
-  const fetchMock = mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
-    seen.push({ url, ...init });
-    if (url.endsWith('/api/ontology')) {
-      if (init.headers['x-hub-actor'] === 'user:policy-operator') {
-        return canManageCircles
-          ? Response.json({ node_kinds: [], edge_types: [], scoped: true, control_only: true, circle_policy_revision: 0 })
-          : new Response('graph access is not authorized', { status: 403 });
-      }
-      if (init.method === 'POST') {
-        const { definitions } = JSON.parse(init.body ?? '');
-        if (definitions.properties?.[0]?.key === 'Title') {
-          return new Response('ontology revision or definition conflict', { status: 409 });
-        }
-        return Response.json({ revision: 3, added: 1 });
-      }
-      const editor = init.headers['x-hub-actor'] === 'user:editor';
-      const node_kinds = editor ? [{ label: 'one_plan', name: 'Plan', properties: { title: { type: 'string' } } }] : [];
-      return Response.json({ node_kinds, edge_types: [], scoped: editor,
-        edit_scopes: editor ? [{ circle: 'team-one', namespace: 'one', revision: 2 }] : []
-      });
-    }
-    if (url.endsWith('/api/ontology/circle-policy')) return Response.json({ revision: 1 });
-    if (url.endsWith('/api/tickets')) return Response.json({ code: 'example-1' });
-    if (url.endsWith(`/api/meetings/planning/${occurrence}`)) {
-      return init.headers['x-hub-actor'] === 'user:writer'
-        ? Response.json({ ...imported, node_id: '10' }) : new Response(null, { status: 403 });
-    }
-    assert.match(url, /\/api\/graph-events\?limit=1&after=1$/);
-    return Response.json({ cursor: '2', items: [{ cursor: '2', kind: 'updated', nodeId: '10' }] });
-  });
-  try {
-    const initial = await request('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
-    assert.match(initial.result.instructions, /__schema.*ontology/);
-    const { result: { tools } } = await request('tools/list');
-    assert.deepEqual(tools.map((entry: { name: string }) => entry.name).sort(),
-      ['mutate', 'query', 'read_datalog', 'subscribe', 'write_datalog']);
-    assert.match(tools.find((entry: { name: string }) => entry.name === 'query').description, /ontology.*__schema/);
-    assert.equal((await tool('query', { query: '{ __typename }' })).result.isError, true);
-    const wrong = await tool('query', { query: 'mutation Change { __typename }' }, 'reader');
-    assert.match(wrong.result.content[0].text, /requires a query operation/);
-    const missingClaim = await tool('mutate', { query: 'mutation Change { __typename }' }, 'reader');
-    assert.ok(missingClaim.error || missingClaim.result?.isError);
-    assert.equal(seen.length, 0);
-
-    const provenance = { why: 'verify journal provenance' };
-    const result = await tool('mutate', {
-      query: 'mutation($input: GraphDomain_DomainCreateTicketInput!) { graphCommand(input:{ createTicket:{input:$input} }) { createTicket { code } } }',
-      variables: { input: { project: 'example', summary: 'Synthetic task' } }, claim: provenance
-    }, 'reader');
-    assert.deepEqual(JSON.parse(result.result.content[0].text), { data: { graphCommand: { createTicket: { code: 'example-1' } } } });
-    assert.deepEqual(JSON.parse(seen[1].headers['x-hub-actor-meta']), { client: 'test-client', claim: provenance });
-    assert.deepEqual(JSON.parse(seen[1].body ?? ''), { project: 'example', summary: 'Synthetic task' });
-
-    const subscription = await tool('subscribe', { query: 'subscription { changes(after: "1") { cursor nodeId } }' }, 'reader');
-    assert.deepEqual(JSON.parse(subscription.result.content[0].text), { data: { changes: { cursor: '2', nodeId: 'a' } } });
-    assert.equal(seen[3].headers['x-hub-actor'], 'user:reader');
-    assert.equal(seen[3].headers['x-hub-actor-kind'], 'agent');
-    assert.equal(seen.length, 4);
-
-    const snapshot = { title: 'Planning', seriesRevision: 3, startsAt: '2026-01-02T03:04:05Z', captures: [], ticketLinks: [] };
-    const importArgs = {
-      query: `mutation($input: GraphDomain_MeetingSnapshotInput!) {
-        graphCommand(input:{ importMeeting:{series:"planning", iCalUid:"example-calendar-uid", snapshot:$input} }) {
-          importMeeting { series occurrence nodeId unmatchedTickets { legacyId } }
-        }
-      }`,
-      variables: { input: snapshot }, claim: provenance
-    };
-    assert.equal((await tool('mutate', importArgs)).result.isError, true);
-    assert.equal(seen.length, 4);
-    const forbidden = await tool('mutate', importArgs, 'reader');
-    assert.equal(JSON.parse(forbidden.result.content[0].text).errors[0].extensions.httpStatus, 403);
-    const importResult = await tool('mutate', importArgs, 'writer');
-    assert.deepEqual(JSON.parse(importResult.result.content[0].text), {
-      data: { graphCommand: { importMeeting: { series: imported.series, occurrence, nodeId: 'a', unmatchedTickets: [] } } }
-    });
-    const sent = seen[7];
-    assert.equal(sent.method, 'PUT');
-    assert.equal(sent.headers['x-hub-caller'], 'hub-web');
-    assert.equal(sent.headers['x-hub-actor'], 'user:writer');
-    assert.equal(sent.headers['x-hub-actor-kind'], 'agent');
-    assert.deepEqual(JSON.parse(sent.headers['x-hub-actor-meta']), { client: 'test-client', claim: provenance });
-    assert.deepEqual(JSON.parse(sent.body ?? ''), { title: snapshot.title, series_revision: snapshot.seriesRevision,
-      starts_at: snapshot.startsAt, captures: [], ticket_links: [] });
-
-    const definitions = { nodeKinds: [{ label: 'one_report' }] };
-    const edit = {
-      query: 'mutation($defs: JSON!) { applyOntology(circle: "team-one", expectedRevision: 2, definitions: $defs) }',
-      variables: { defs: definitions }, claim: provenance
-    };
-    const deniedEdit = await tool('mutate', edit, 'reader');
-    assert.match(JSON.parse(deniedEdit.result.content[0].text).errors[0].message, /applyOntology/);
-    assert.equal(seen.at(-1)?.method, 'GET');
-    const edited = await tool('mutate', edit, 'editor');
-    assert.deepEqual(JSON.parse(edited.result.content[0].text), { data: { applyOntology: { revision: 3, added: 1 } } });
-    const sentEdit = seen.at(-1)!;
-    assert.equal(sentEdit.method, 'POST');
-    assert.equal(sentEdit.headers['x-hub-actor'], 'user:editor');
-    assert.deepEqual(JSON.parse(sentEdit.headers['x-hub-actor-meta']), { client: 'test-client', claim: provenance });
-    assert.deepEqual(JSON.parse(sentEdit.body ?? ''), { scope: 'team-one', expected_revision: 2, definitions });
-
-    const inspection = { query: '{ ontology { nodeKinds { label graphqlType fields { key field } } } }' };
-    const before = await tool('query', inspection, 'editor');
-    assert.deepEqual(JSON.parse(before.result.content[0].text), { data: { ontology: { nodeKinds: [{
-      label: 'one_plan', graphqlType: 'OnePlan', fields: [{ key: 'title', field: 'title' }]
-    }] } } });
-    const conflict = await tool('mutate', { ...edit, variables: { defs: {
-      properties: [{ nodeKind: 'one_plan', key: 'Title', type: 'integer' }]
-    } } }, 'editor');
-    const failure = JSON.parse(conflict.result.content[0].text);
-    assert.equal(failure.errors[0].extensions.httpStatus, 409);
-    assert.equal(failure.errors[0].extensions.hub, 'ontology revision or definition conflict');
-    const after = await tool('query', inspection, 'editor');
-    assert.deepEqual(JSON.parse(after.result.content[0].text), JSON.parse(before.result.content[0].text));
-
-    const policy = { query: `mutation {
-      graphCommand(input: { applyCirclePolicy: { expectedRevision: 0, requestKey: "bootstrap", policy: {
-        circles: [{ id: "home", home: true }]
-      } } }) { applyCirclePolicy { revision } }
-    }`, claim: provenance };
-    const deniedPolicy = await tool('mutate', policy, 'editor');
-    assert.match(JSON.parse(deniedPolicy.result.content[0].text).errors[0].message, /unknown field "applyCirclePolicy"/);
-    assert.equal(seen.at(-1)?.method, 'GET');
-    const appliedPolicy = await tool('mutate', policy, 'policy-operator');
-    const expected = { data: { graphCommand: { applyCirclePolicy: { revision: 1 } } } };
-    assert.deepEqual(JSON.parse(appliedPolicy.result.content[0].text), expected);
-    const sentPolicy = seen.at(-1)!;
-    assert.equal(sentPolicy.headers['x-hub-actor-kind'], 'agent');
-    assert.deepEqual(JSON.parse(sentPolicy.headers['x-hub-actor-meta']), { client: 'test-client', claim: provenance });
-    const origin = 'https://hub.example.com';
-    const response = await handleGraphqlHttp(new Request(`${origin}/api/graphql`, {
-      method: 'POST', headers: { origin, 'content-type': 'application/json' }, body: JSON.stringify({ query: policy.query })
-    }), { origin, userId: 'policy-operator' });
-    assert.deepEqual(await response.json(), expected);
-    assert.equal(seen.at(-1)?.headers['x-hub-actor-kind'], 'human');
-    assert.equal(seen.at(-1)?.body, sentPolicy.body);
-    canManageCircles = false;
-    const revokedPolicy = await tool('mutate', policy, 'policy-operator');
-    assert.equal(JSON.parse(revokedPolicy.result.content[0].text).errors[0].extensions.httpStatus, 403);
-    assert.equal(seen.at(-1)?.method, 'GET');
-  } finally {
-    fetchMock.mock.restore();
-    warn.mock.restore();
-  }
-});
-
-test('after client cutover only write_datalog can write over MCP', async () => {
-  const previous = process.env.HUB_GRAPHQL_READ_ONLY;
-  process.env.HUB_GRAPHQL_READ_ONLY = 'true';
-  try {
-    const { result: { tools } } = await request('tools/list');
-    assert.deepEqual(tools.map((entry: { name: string }) => entry.name).sort(),
-      ['query', 'read_datalog', 'subscribe', 'write_datalog']);
-    const rejected = await tool('mutate', { query: 'mutation { __typename }', claim: { why: 'test' } }, 'alice');
-    assert.ok(rejected.error || rejected.result?.isError);
-  } finally {
-    if (previous === undefined) delete process.env.HUB_GRAPHQL_READ_ONLY;
-    else process.env.HUB_GRAPHQL_READ_ONLY = previous;
-  }
+test('MCP exposes only Datalog reads, subscriptions and explicit program writes', async () => {
+  const { result: { tools } } = await request('tools/list');
+  assert.deepEqual(tools.map((entry: { name: string }) => entry.name).sort(),
+    ['query', 'read_datalog', 'subscribe', 'write_datalog']);
 });

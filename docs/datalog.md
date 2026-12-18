@@ -55,10 +55,10 @@ endpoint or change the MCP JSON-RPC envelope.
 
 ## GraphQL compatibility and subscriptions
 
-Select the native catalog with the operation directive `@datalog`. The same syntax works on
+The native catalog is the only public schema. The operation directive `@datalog` is optional. The same syntax works on
 the authenticated GraphQL endpoint. The web transport selects the operation and checks its
 budget. Hub checks the operation kind, caller, actor and permissions, then runs the operation
-with `async-graphql`. Omit the directive to use the current graph during migration.
+with `async-graphql`.
 
 Native GraphQL supports queries and subscriptions only. Send the contents of
 [transcripts.dl](../services/hub/examples/transcripts.dl) to `write_datalog` as `program`

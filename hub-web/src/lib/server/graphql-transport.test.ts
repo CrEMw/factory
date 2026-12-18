@@ -2,10 +2,9 @@ import assert from 'node:assert/strict';
 import { mock, test } from 'node:test';
 import { getIntrospectionQuery } from 'graphql';
 import { executeGraphql, handleGraphqlHttp, isEventStream, MAX_GRAPHQL_BODY_BYTES } from '#lib/server/graphql-transport';
-import { createGraphqlContext, type GraphqlContext } from '#lib/server/graphql-hub';
+import { type GraphqlContext } from '#lib/server/graphql-hub';
 
 const origin = 'https://hub.example.com';
-const ontology = { node_kinds: [], edge_types: [] };
 
 function post(query: string, headers = new Headers(), signal?: AbortSignal): Request {
   if (!headers.has('origin')) headers.set('origin', origin);
@@ -46,7 +45,11 @@ test('the shared executor validates operation kind and fragment depth before loa
 
 test('standard GraphQL introspection fits the selected field and depth bounds', async () => {
   const result = await executeGraphql({ query: getIntrospectionQuery() }, {
-    userId: 'reader', async request() { return ontology; }, async *changes() {}
+    userId: 'reader', async request(method, path) {
+      assert.equal(method, 'POST');
+      assert.equal(path, '/api/datalog/graphql');
+      return { data: { __schema: { mutationType: null } } };
+    }, async *changes() {}
   }, 'query');
   assert.ok('data' in result, JSON.stringify(result));
   assert.equal(result.errors, undefined);
@@ -174,211 +177,25 @@ test('Datalog NDJSON reaches HTTP clients as GraphQL SSE', { timeout: 2000 }, as
   }
 });
 
-test('typed subscription shares one authorized node read per event across a busy stream', async () => {
+test('HTTP never falls back to the old graph on missing fields or mutations', async () => {
   process.env.HUB_HTTP = 'http://hub.test';
   delete process.env.HUB_CALLER_SECRET_FILE;
   const warn = mock.method(console, 'warn', () => {});
-  let delivered = 0;
-  let nodeReads = 0;
-  try {
-    const context = createGraphqlContext({ userId: 'reader', async fetchImpl(input, init) {
-      assert.equal(new Headers(init?.headers).get('x-hub-actor'), 'user:reader');
-      const { pathname, searchParams } = new URL(String(input));
-      if (pathname === '/api/ontology') return Response.json(ontology);
-      if (pathname === '/api/graph-events') {
-        const cursor = String(++delivered);
-        return Response.json({ cursor, items: [{ cursor, kind: 'ticket', nodeId: '1' }] });
-      }
-      assert.equal(pathname, '/api/property-graph');
-      assert.equal(searchParams.get('id'), '1');
-      nodeReads++;
-      return Response.json({ total: 1, items: [{ id: '1', name: 'Visible ticket', label: 'ticket', properties: {} }] });
-    } });
-    const result = await executeGraphql({ query: 'subscription { changes { node { id } same: node { name } } }' }, context);
-    assert.ok(isEventStream(result));
-    for await (const event of result) {
-      assert.equal(event.errors, undefined);
-      assert.deepEqual(JSON.parse(JSON.stringify(event.data)), { changes: {
-        node: { id: '1' }, same: { name: 'Visible ticket' }
-      } });
-      if (delivered === 260) break;
-    }
-    assert.equal(delivered, 260);
-    assert.equal(nodeReads, delivered);
-  } finally {
-    warn.mock.restore();
-  }
-});
-
-test('typed graph views and writes preserve exact edge IDs across the HTTP boundary', async () => {
-  process.env.HUB_HTTP = 'http://hub.test';
-  delete process.env.HUB_CALLER_SECRET_FILE;
-  const warn = mock.method(console, 'warn', () => {});
-  const exact = '9223372036854775807';
-  const publicId = '7ZZZZZZZZZZZZ';
-  const closed: string[] = [];
-  const json = (text: string) => new Response(text, { headers: { 'content-type': 'application/json' } });
-  const edge = (id: string) => `{"id":${id},"src":"one","dst":"two","properties":{"id":123}}`;
+  const missing = { errors: [{ message: 'Unknown field ontology' }] };
   const fetchMock = mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
-    const path = new URL(url).pathname;
-    if (path === '/api/ontology') return Response.json({ node_kinds: [{ label: 'ticket', name: 'Ticket', properties: {} }],
-      edge_types: [{ label: 'blocks', name: 'Blocks', from: 'ticket', to: 'ticket', linkable: true,
-        acyclic: true, single: false, needs_confirm: false, properties: {} }] });
-    if (path === '/api/graph') return json(`{"edges":[${edge(exact)}],"nodes":[{"code":"one"}]}`);
-    if (path === '/api/tickets/one/links') return json(`{"links":[${edge(exact)}],"documents":[]}`);
-    if (path === '/api/documents/docs/index.md') {
-      return json(`{"documents":[{"edge_id":${exact},"repo":"examples/hub","path":"docs/related.md"}],"tickets":[]}`);
-    }
-    if (path === '/api/property-graph/edges') {
-      assert.equal(init.method, 'POST');
-      return Response.json({ id: exact, from: '1', to: '2', label: 'blocks', name: 'blocks', properties: { id: 123 } });
-    }
-    assert.equal(init.method, 'PATCH');
-    const id = /^\/api\/property-graph\/edges\/([0-9]+)$/.exec(path)?.[1];
-    assert.ok(id);
-    closed.push(id);
-    return Response.json({ id, changed: true });
+    assert.equal(new URL(url).pathname, '/api/datalog/graphql');
+    assert.equal(JSON.parse(String(init.body)).request.query, '{ ontology { scoped } }');
+    return Response.json(missing);
   });
-  const request = async (query: string) => (await handleGraphqlHttp(post(query), { origin, userId: 'reader' })).json();
-  const publicEdge = { id: publicId };
-  const removed = { id: publicId, changed: true };
-  try {
-    assert.deepEqual(await request(`{
-      plan: graphView(input: { planningGraph: { project: "example" } }) { planningGraph { edges { id } nodes { code } } }
-      links: graphView(input: { ticketLinks: { code: "one" } }) { ticketLinks { links { id } documents { path } } }
-      doc: graphView(input: { document: { path: "docs/index.md", repo: "examples/hub" } }) { document { documents { edgeId repo path } } }
-    }`), { data: {
-      plan: { planningGraph: { edges: [publicEdge], nodes: [{ code: 'one' }] } },
-      links: { ticketLinks: { links: [publicEdge], documents: [] } },
-      doc: { document: { documents: [{ edgeId: publicId, repo: 'examples/hub', path: 'docs/related.md' }] } }
-    } });
-    assert.deepEqual(await request(`mutation {
-      connectNodes(input: {from:"1", to:"2", label:"blocks"}) { id properties }
-      compact: disconnectEdge(id: "${publicId}", reason: REMOVED) { id changed }
-      fixed: disconnectEdge(id: "P777777777776", reason: REMOVED) { id changed }
-      thirtyTwo: disconnectEdge(id: "010", reason: REMOVED) { id changed }
-      ten: disconnectEdge(id: "10", reason: REMOVED) { id changed }
-    }`), { data: {
-      connectNodes: { ...publicEdge, properties: { id: 123 } }, compact: removed, fixed: removed,
-      thirtyTwo: { ...removed, id: '010' }, ten: { ...removed, id: 'A' }
-    } });
-    const withId = async (jsonId: string) => {
-      const query = 'mutation Close($id: ID!) { disconnectEdge(id: $id, reason: REMOVED) { id changed } }';
-      const request = new Request(`${origin}/api/graphql`, {
-        method: 'POST', headers: { origin, 'content-type': 'application/json' },
-        body: `{"query":${JSON.stringify(query)},"variables":{"id":${jsonId}}}`
-      });
-      return (await handleGraphqlHttp(request, { origin, userId: 'reader' })).json();
-    };
-    const rejected = await withId(exact);
-    assert.match(rejected.errors?.[0]?.message ?? '', /Send large IDs as strings/);
-    assert.deepEqual(await withId(JSON.stringify(exact)), { data: { disconnectEdge: removed } });
-    assert.deepEqual(closed, [exact, exact, '32', '10', exact]);
-  } finally {
-    fetchMock.mock.restore();
-    warn.mock.restore();
-  }
-});
-
-test('a subscription skips events revoked between deliveries', async () => {
-  process.env.HUB_HTTP = 'http://hub.test';
-  delete process.env.HUB_CALLER_SECRET_FILE;
-  const pending = [
-    { cursor: '1', kind: 'updated', nodeId: 'first' },
-    { cursor: '2', kind: 'updated', nodeId: 'revoked' },
-    { cursor: '3', kind: 'updated', nodeId: 'still-visible' }
-  ];
-  let canReadSecond = true;
-  const warn = mock.method(console, 'warn', () => {});
-  const fetchMock = mock.method(globalThis, 'fetch', async (url: string) => {
-    const request = new URL(url);
-    assert.equal(request.pathname, '/api/graph-events');
-    const after = Number(request.searchParams.get('after'));
-    const limit = Number(request.searchParams.get('limit'));
-    const visible = pending.slice(after).filter((event) => canReadSecond || event.nodeId !== 'revoked');
-    const items = visible.slice(0, limit);
-    return Response.json({ cursor: items.length === limit ? items.at(-1)?.cursor : '3', items });
-  });
-  const stream = createGraphqlContext({ userId: 'reader', signal: AbortSignal.timeout(2000) })
-    .changes('0')[Symbol.asyncIterator]();
-  try {
-    assert.equal((await stream.next()).value?.nodeId, 'first');
-    canReadSecond = false;
-    assert.equal((await stream.next()).value?.nodeId, 'still-visible');
-  } finally {
-    await stream.return?.();
-    fetchMock.mock.restore();
-    warn.mock.restore();
-  }
-});
-
-test('GraphQL SSE sends selected fields as the signed-in actor and aborts its source on disconnect', { timeout: 2000 }, async () => {
-  process.env.HUB_HTTP = 'http://hub.test';
-  delete process.env.HUB_CALLER_SECRET_FILE;
-  const warn = mock.method(console, 'warn', () => {});
-  let sourceSignal: AbortSignal | undefined;
-  const fetchMock = mock.method(globalThis, 'fetch', async (url: string, init: { headers: Record<string, string>; signal: AbortSignal }) => {
-    assert.equal(init.headers['x-hub-actor'], 'user:reader');
-    assert.equal(init.headers['x-hub-actor-kind'], 'human');
-    if (url.endsWith('/api/ontology')) return Response.json(ontology);
-    sourceSignal = init.signal;
-    assert.match(url, /\/api\/graph-events\?limit=1&after=[12]$/);
-    if (url.endsWith('after=2')) return Response.json({ cursor: '2', items: [] });
-    return Response.json({ cursor: '2', items: [{ cursor: '2', kind: 'updated', nodeId: '3' }] });
-  });
-  const abort = new AbortController();
-  try {
-    const response = await handleGraphqlHttp(post('subscription { changes(after: "1") { cursor nodeId } }',
-      new Headers({ accept: 'text/event-stream' }), abort.signal), { origin, userId: 'reader' });
-    assert.equal(response.status, 200);
-    assert.match(response.headers.get('content-type')!, /^text\/event-stream/);
-    assert.equal(response.headers.get('access-control-allow-origin'), null);
-    assert.equal(response.headers.get('cache-control'), 'private, no-store');
-    const reader = response.body!.getReader();
-    const decoder = new TextDecoder();
-    let data = '';
-    while (!data.includes('"nodeId"')) {
-      const { value, done } = await reader.read();
-      assert.equal(done, false, data);
-      data += decoder.decode(value, { stream: true });
-    }
-    assert.match(data, /event: next/);
-    assert.match(data, /"data":\{"changes":\{"cursor":"2","nodeId":"3"\}\}/);
-    assert.ok(!data.includes('"kind"'));
-    await reader.cancel();
-    assert.equal(sourceSignal?.aborted, true);
-  } finally {
-    abort.abort();
-    fetchMock.mock.restore();
-    warn.mock.restore();
-  }
-});
-
-test('read-only HTTP schema omits all mutations, including control mode, and rejects selected writes', async () => {
-  const previous = process.env.HUB_GRAPHQL_READ_ONLY;
-  let count = 0;
-  const fetchMock = mock.method(globalThis, 'fetch', async () => Response.json({
-    ...ontology, control_only: ++count > 1, circle_policy_revision: 4
-  }));
-  const warn = mock.method(console, 'warn', () => {});
-  process.env.HUB_HTTP = 'http://hub.test';
-  delete process.env.HUB_CALLER_SECRET_FILE;
   try {
     const read = async (q: string) => (await handleGraphqlHttp(post(q), { origin, userId: 'reader' })).json();
-    assert.match((await read('mutation @datalog { __typename }')).errors[0].message, /write_datalog/);
-    process.env.HUB_GRAPHQL_READ_ONLY = 'true';
-    assert.match((await read('mutation { __typename }')).errors[0].message, /write_datalog/);
-    assert.equal(fetchMock.mock.callCount(), 0);
-    for (const control of [false, true]) {
-      const result = await read('{ __schema { mutationType { name } subscriptionType { name } } ontology { commands { name } } }');
-      assert.deepEqual(result.data, {
-        __schema: { mutationType: null, subscriptionType: control ? null : { name: 'Subscription' } },
-        ontology: { commands: [] }
-      });
+    for (const directive of ['', '@datalog']) {
+      assert.match((await read(`mutation ${directive} { __typename }`)).errors[0].message, /write_datalog/);
     }
+    assert.equal(fetchMock.mock.callCount(), 0);
+    assert.deepEqual(await read('{ ontology { scoped } }'), missing);
+    assert.equal(fetchMock.mock.callCount(), 1);
   } finally {
-    if (previous === undefined) delete process.env.HUB_GRAPHQL_READ_ONLY;
-    else process.env.HUB_GRAPHQL_READ_ONLY = previous;
     fetchMock.mock.restore();
     warn.mock.restore();
   }

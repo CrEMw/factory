@@ -32,7 +32,7 @@ function fixture(reply: (url: URL) => Response) {
   return { fetchImpl, seen };
 }
 
-test('browser meeting lists execute one GraphQL operation and preserve filters and optional series', async () => {
+test('browser meeting lists preserve filters and optional series', async () => {
   const { fetchImpl, seen } = fixture(url => {
     if (url.pathname === '/api/ontology') return Response.json(ontology);
     if (url.pathname === '/api/meetings/series') return new Response(null, { status: 404 });
