@@ -40,6 +40,8 @@ config:
 nameOverride: ""
 # Node of all pods and the database; empty: any node.
 nodeSelector: {}
+# Two replicas per application on distinct hosts. Database sizing remains independent.
+applicationHA: false
 db:
   # PostgreSQL image, pinned by digest so that every installation runs the same server and extensions (pgvector);
   # left unset, CNPG writes its own default at creation and installations drift. Change it only by a pull request.

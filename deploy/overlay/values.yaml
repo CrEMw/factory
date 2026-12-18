@@ -4,6 +4,8 @@
 nameOverride: ""
 # Node of all pods and the database; empty: any node.
 nodeSelector: {}
+# Two replicas per application on distinct hosts. Database sizing remains independent.
+applicationHA: false
 secrets:
   store:
     kind: SecretStore

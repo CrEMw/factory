@@ -150,3 +150,13 @@ script, so a change cannot weaken its own check; a change to `tools/chart.sh` it
 1. Change `apphost/apphost.mts`, a file in `deploy/overlay`, or both.
 2. Run `tools/chart.sh`.
 3. Commit the source change together with the regenerated `deploy/chart`.
+
+## Application replicas
+
+Set `applicationHA: true` to run two replicas each of hub and hub-web. Each pair
+requires distinct hostnames. Allow a third eligible host for rolling updates
+(maxSurge 1, maxUnavailable 0). Each PodDisruptionBudget keeps one replica
+available during voluntary evictions. Permit policy/v1 PodDisruptionBudget in
+the deployment project and controller role before enabling this option.
+The default is false and does not change database sizing. MCP requests are
+stateless. Resume interrupted subscriptions with the last acknowledged cursor.
