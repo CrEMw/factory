@@ -128,16 +128,38 @@ async fn plain_programs(hub: &Router, owner: &sqlx::PgPool) {
     )
     .await;
     assert_eq!(denied.0, StatusCode::FORBIDDEN);
-    let malformed = call(
+    // A refused query rolls the write back. The reads below would otherwise find "z".
+    for program in [
+        r#"home_link("a","z"). ?- missing(X)."#,
+        r#"?- home_link(X,Y). home_link("a","z")."#,
+        r#"home_link("a","z"). ?- home_link(X,Y). ?- home_link(X,Y)."#,
+        "?- home_link(X,Y).",
+    ] {
+        let refused = call(
+            hub,
+            "alice",
+            "agent",
+            "POST",
+            super::WRITE_PATH,
+            write(program, false),
+        )
+        .await;
+        assert_eq!(refused.0, StatusCode::BAD_REQUEST, "{program}");
+    }
+    let (status, result) = call(
         hub,
         "alice",
         "agent",
         "POST",
         super::WRITE_PATH,
-        write(r#"home_link("a","z"). ?- home_link(X,Y)."#, false),
+        write(r#"home_link("c","d"). ?- home_link("c",Y)."#, true),
     )
     .await;
-    assert_eq!(malformed.0, StatusCode::BAD_REQUEST);
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(
+        result,
+        json!({"sourceKey":"sample:links","statements":1,"columns":["Y"],"rows":[["d"]],"truncated":false})
+    );
     let before: i64 = sqlx::query_scalar("select count(*) from datalog.event")
         .fetch_one(owner)
         .await
@@ -454,20 +476,31 @@ async fn native_programs_use_the_readers_facts_even_for_rules_and_events() {
                 .starts_with("program:")
         );
     }
+    let question = r#"?- meeting_ticket("5VE",T)."#;
     let (_, result) = call(
         &hub,
         "alice",
         "agent",
         "POST",
         super::READ_PATH,
-        json!({"program":r#"?- meeting_ticket("5VE",T)."#}),
+        json!({"program":question}),
     )
     .await;
-    assert_eq!(
-        result["rows"],
-        json!([["AIM-1057"], ["AIM-1119"]]),
-        "{result}"
-    );
+    let tickets = json!([["AIM-1057"], ["AIM-1119"]]);
+    assert_eq!(result["rows"], tickets, "{result}");
+    // The same facts with a final query replay under the same key. The event count below stays at 2.
+    let (status, result) = call(
+        &hub,
+        "alice",
+        "agent",
+        "POST",
+        super::WRITE_PATH,
+        json!({"program":format!("{}\n{question}", short["program"].as_str().unwrap())}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["rows"], tickets, "{result}");
+    assert_eq!(result["statements"], 3);
     let count:i64=sqlx::query_scalar("select count(*) from datalog.event where kind='fact' and predicate=(select id from datalog.predicate where name='home_discussed')").fetch_one(&owner).await.unwrap();
     assert_eq!(count, 2);
     let denied = first_change(&hub, "alice", cursor).await;
@@ -679,8 +712,10 @@ async fn check_team_ownership(native: bool) {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(catalog["member_policy_revision"], 5);
     assert!(catalog["circle_policy_revision"].is_null());
-    let created = write("bob", "other", "second", r#"hub_circle_create(5,"home")."#).await;
+    let create = r#"hub_circle_create(5,"home"). ?- hub_policy_revision(R)."#;
+    let created = write("bob", "other", "second", create).await;
     assert_eq!(created.0, StatusCode::OK, "{created:?}");
+    assert_eq!(created.1["rows"], json!([[6]]), "{created:?}");
     let mut input = json!({"program":r#"discussed("AIM-1057","5VE",29)."#});
     for (circle, expected) in [
         (None, StatusCode::BAD_REQUEST),

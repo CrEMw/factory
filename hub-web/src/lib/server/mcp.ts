@@ -28,7 +28,8 @@ const writeInput = z.strictObject({
   claim: claim.strict().extend({ why: claim.shape.why.regex(/\S/) }).optional()
 });
 const readResult = z.object({ columns: z.array(z.string()), rows: z.array(z.array(z.unknown())), truncated: z.boolean() });
-const writeResult = z.object({ sourceKey: z.string(), statements: z.number().int(), revision: z.number().int().optional() });
+const writeResult = z.object({ sourceKey: z.string(), statements: z.number().int(), revision: z.number().int().optional(),
+  ...readResult.partial().shape });
 const rejection = z.object({ error: z.string() });
 
 function registerDatalogTools(server: McpServer, userId?: string, clientId?: string) {
@@ -57,7 +58,8 @@ function registerDatalogTools(server: McpServer, userId?: string, clientId?: str
     inputSchema: readInput
   }, (input, ctx) => run('read', input, ctx.mcpReq.signal));
   server.registerTool('write_datalog', {
-    description: 'Send program alone for shared local facts and rules in your sole editable circle. Specify circle if ambiguous. For explicit writes supply circle, claim.why and a stable sourceKey. ' +
+    description: 'Send program alone for shared local facts and rules in your sole editable circle. Specify circle if ambiguous. ' +
+      'An optional final ?- query reads the result of the write and adds columns, rows and truncated. If it fails, nothing is written. For explicit writes supply circle, claim.why and a stable sourceKey. ' +
       'Private programs may only change facts for the signed-in user. For circle policy send one fact with the result of ?- hub_policy_revision(R).: ' +
       'hub_circle_create(rev,home), hub_circle_member(rev,userId,canWrite,agentRead,agentWrite,canSchema,isOwner) or hub_circle_revoke(rev,userId).',
     annotations: { readOnlyHint: false },

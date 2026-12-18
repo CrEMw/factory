@@ -65,9 +65,18 @@ and assert one fact. Reuse the source key on retries.
 
 The result is `{"sourceKey":"sample:links","statements":2}`. The count describes accepted
 statements, including replays. For personal facts add `"private": true` and use an existing
-predicate. The owner comes from the signed-in user. Query the stored relation in a subsequent
-`read_datalog` call with `{"program":"?- home_link(X,Y)."}`. A write containing a query fails
-as a whole.
+predicate. The owner comes from the signed-in user.
+
+A write may end with one `?-` query. It runs after the write in the same transaction, under the
+caller's row access, and adds `columns`, `rows` (up to 100) and `truncated` to the result:
+
+```prolog
+home_link("b", "c").
+?- home_link("b", Y).
+```
+
+If the query is invalid or fails, nothing is written. The query does not change the generated
+source key. Temporary rules are for `read_datalog` only. A rule in a write is stored.
 
 ## Plain UTF-8 requests on the internal Hub API
 
