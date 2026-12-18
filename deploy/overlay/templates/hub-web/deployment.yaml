@@ -1,12 +1,12 @@
 kind: Deployment
 spec:
-  # With replicas: 1 the generated maxUnavailable: 1 allows killing the only pod before the new one is ready.
+  replicas: '{{= ternary 2 1 .Values.applicationHA }}'
   strategy:
     rollingUpdate:
       maxUnavailable: 0
   template:
     spec:
-      nodeSelector: '{{=- toYaml .Values.nodeSelector | nindent 8 }}'
+      nodeSelector: '{{=- toYaml .Values.nodeSelector | nindent 8 }}{{ include "hub.placement" (list . "hub-web") }}'
       # hub-web does not call the Kubernetes API and needs no ServiceAccount token.
       automountServiceAccountToken: false
       # uid and gid from hub-web/Dockerfile (USER 1000:1000).

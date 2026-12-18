@@ -134,3 +134,17 @@ storageKey:
 {{- fail "backup.azure.credentials must be storageKey or workloadIdentity" }}
 {{- end }}
 {{- end }}
+
+{{- define "hub.placement" -}}
+{{- $root := index . 0 -}}
+{{- if $root.Values.applicationHA }}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/instance: {{ $root.Release.Name | quote }}
+                  app.kubernetes.io/component: {{ index . 1 | quote }}
+{{- end }}
+{{- end }}

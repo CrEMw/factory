@@ -100,7 +100,7 @@ spec:
             limits:
               cpu: 500m
               memory: 256Mi
-      nodeSelector: {{- toYaml .Values.nodeSelector | nindent 8 }}
+      nodeSelector: {{- toYaml .Values.nodeSelector | nindent 8 }}{{ include "hub.placement" (list . "hub") }}
       # hub does not call the Kubernetes API and needs no ServiceAccount token.
       automountServiceAccountToken: false
       # uid and gid from services/Dockerfile (USER 65532:65532).
@@ -141,9 +141,8 @@ spec:
       app.kubernetes.io/name: "{{ .Values.nameOverride | default .Chart.Name }}"
       app.kubernetes.io/component: "hub"
       app.kubernetes.io/instance: "{{ .Release.Name }}"
-  replicas: 1
+  replicas: {{ ternary 2 1 .Values.applicationHA }}
   revisionHistoryLimit: 3
-  # With replicas: 1 the generated maxUnavailable: 1 allows killing the only pod before the new one is ready.
   strategy:
     rollingUpdate:
       maxSurge: 1

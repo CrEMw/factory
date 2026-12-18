@@ -180,6 +180,10 @@ part_factory_tree() {
 
 part_helm_lint() {
   helm lint deploy/chart -f tools/values.fake-digests.yaml --set "$probe_values"
+  helm template probe deploy/chart -f tools/values.fake-digests.yaml --set "$probe_values,applicationHA=true" > "$tmp/ha.yaml"
+  [ "$(grep -c '^  replicas: 2$' "$tmp/ha.yaml")" = 2 ] || return 1
+  [ "$(grep -c 'topologyKey: kubernetes.io/hostname' "$tmp/ha.yaml")" = 2 ] || return 1
+  [ "$(grep -c '^kind: PodDisruptionBudget' "$tmp/ha.yaml")" = 2 ] || return 1
   # Exercise both Azure credential paths and the identity-only rollout before WAL archiving.
   wi="backup.azure.credentials=workloadIdentity,backup.azure.clientId=11111111-1111-1111-1111-111111111111"
   for mode in identity archive key; do
@@ -190,6 +194,7 @@ part_helm_lint() {
     esac
     helm template probe deploy/chart -f tools/values.fake-digests.yaml --set "$probe_values,$flags" > "$tmp/$mode.yaml"
   done
+  ! grep -Eq 'replicas: 2|podAntiAffinity|PodDisruptionBudget' "$tmp/identity.yaml" || return 1
   grep -q 'azure.workload.identity/client-id:' "$tmp/identity.yaml" || return 1
   ! grep -Eq 'kind: (ObjectStore|ScheduledBackup)' "$tmp/identity.yaml" || return 1
   grep -q 'azure.workload.identity/use: "true"' "$tmp/archive.yaml" || return 1

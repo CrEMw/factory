@@ -6,7 +6,7 @@ metadata:
     # headers would get 401, while a new hub-web works with an old hub (extra headers do no harm).
     argocd.argoproj.io/sync-wave: "1"
 spec:
-  # With replicas: 1 the generated maxUnavailable: 1 allows killing the only pod before the new one is ready.
+  replicas: '{{= ternary 2 1 .Values.applicationHA }}'
   strategy:
     rollingUpdate:
       maxUnavailable: 0
@@ -15,7 +15,7 @@ spec:
       # A changed seed rolls hub: it reads the seed directory at start only (src/seed.rs). No seed, no annotation.
       annotations: '{{= include "hub.seed-annotations" . | nindent 8 }}'
     spec:
-      nodeSelector: '{{=- toYaml .Values.nodeSelector | nindent 8 }}'
+      nodeSelector: '{{=- toYaml .Values.nodeSelector | nindent 8 }}{{ include "hub.placement" (list . "hub") }}'
       # hub does not call the Kubernetes API and needs no ServiceAccount token.
       automountServiceAccountToken: false
       # uid and gid from services/Dockerfile (USER 65532:65532).
