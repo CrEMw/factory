@@ -1,18 +1,3 @@
--- The code of a new ticket is its ID, so an ID that somebody gave as a code is skipped too.
-CREATE OR REPLACE FUNCTION graph.next_node_id() RETURNS bigint
-    LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path TO 'pg_catalog', 'pg_temp' AS $$
-DECLARE
-    v_id bigint;
-BEGIN
-    LOOP
-        v_id := nextval('public.tickets_seq_seq');
-        EXIT WHEN NOT EXISTS (SELECT FROM graph.circle WHERE id = graph.short_id(v_id))
-            AND NOT EXISTS (SELECT FROM public.tickets WHERE code IN (graph.short_id(v_id), ltrim(graph.short_id(v_id), '0')));
-    END LOOP;
-    RETURN v_id;
-END
-$$;
-
 -- A ticket belongs to the circle of its node, which a program creates first. Without one it lands in the home circle.
 ALTER POLICY ticket_create ON public.tickets WITH CHECK (graph.ticket_creatable() OR EXISTS (
     SELECT FROM graph.node n WHERE (n.account, n.kind, n.key) = (public.instance_account(), 'ticket', tickets.seq::text)
@@ -42,8 +27,6 @@ DECLARE
         ['graph.check_fact_scope()', 'SELECT s.acyclic OR s.single, s.circle_labels, s.writer_circle INTO global_edge, labels, writer',
             'SELECT s.circle_labels, s.writer_circle INTO labels, writer'],
         ['graph.check_fact_scope()', E'    global_edge boolean;\n', ''],
-        ['graph.ticket_node()', 'VALUES (NEW.seq, ''ticket'', NEW.seq::text)', E'SELECT NEW.seq, ''ticket'', NEW.seq::text\n'
-            '    WHERE NOT EXISTS (SELECT FROM graph.node WHERE (account, kind, key) = (public.instance_account(), ''ticket'', NEW.seq::text))'],
         ['graph.edge_check()', 'DETAIL = (SELECT jsonb_agg(graph.node_label(p.id) ORDER BY p.ord)::text',
             'DETAIL = (SELECT coalesce(jsonb_agg(graph.node_label(p.id) ORDER BY p.ord) FILTER (WHERE graph.sees_every_circle()
                 OR NOT (session_user = ''hub'' OR coalesce(current_setting(''role'', true), '''') = ''hub'')), ''[]'')::text']];

@@ -7,9 +7,9 @@ mod objects;
 #[cfg(test)]
 mod pg_tests;
 mod program;
-pub(crate) use program::refresh_graph;
+pub(crate) use program::declare_graph;
 #[cfg(test)]
-mod rehearsal_pg_tests;
+mod graph_pg_tests;
 mod schema;
 
 use std::{sync::Arc, time::Duration};

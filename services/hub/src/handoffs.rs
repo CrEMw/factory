@@ -371,8 +371,8 @@ pub(crate) async fn dispatch(
     sqlx::query("select set_config('hub.handoff_write','on',true)")
         .execute(&mut **tx)
         .await?;
-    let found: Vec<(String, String)> = sqlx::query_as(
-        "select n.id::text, r.writer_circle from datalog.hub_dispatch r join graph.node n on graph.short_id(n.id)=$1
+    let found: Vec<String> = sqlx::query_scalar(
+        "select n.id::text from datalog.hub_dispatch r join graph.node n on graph.short_id(n.id)=$1
          where r.c0=to_jsonb($1) and r.private_owner=$2
            and r.c2=to_jsonb($3) and graph.writable(n.circle_labels,n.writer_circle)
            and (select count(*) from datalog.hub_dispatch x where x.c0=r.c0)=1",
@@ -382,13 +382,9 @@ pub(crate) async fn dispatch(
     .bind(destination)
     .fetch_all(&mut **tx)
     .await?;
-    let [(id, circle)] = found.as_slice() else {
+    let [id] = found.as_slice() else {
         return Err(conflict("handoff destination unavailable"));
     };
-    sqlx::query("select pg_advisory_xact_lock(hashtext('datalog.write'),hashtext($1))")
-        .bind(circle)
-        .execute(&mut **tx)
-        .await?;
     advance_in(tx, actor, id, input).await?;
     Ok(())
 }

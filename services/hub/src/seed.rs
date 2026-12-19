@@ -247,13 +247,12 @@ pub(crate) async fn apply_domain(db: &PgPool, seeds: &Seeds) -> anyhow::Result<(
         );
         let mut tx = db.begin().await?;
         sqlx::raw_sql(
-            "set transaction isolation level repeatable read;
-            set local hub.actor='seed:datalog'; set local hub.actor_kind='seed';
+            "set local hub.actor='seed:datalog'; set local hub.actor_kind='seed';
             lock table datalog.predicate in share row exclusive mode nowait;",
         )
         .execute(&mut *tx)
         .await?;
-        crate::datalog::refresh_graph(&mut tx).await?;
+        crate::datalog::declare_graph(&mut tx).await?;
         tx.commit().await?;
         tracing::info!("declared the predicates of the graph");
     }

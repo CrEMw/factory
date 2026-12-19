@@ -341,14 +341,12 @@ services/hub/src/config.rs
 services/hub/src/datalog.rs
 services/hub/src/datalog/events.rs
 services/hub/src/datalog/graph.dl
+services/hub/src/datalog/graph_pg_tests.rs
 services/hub/src/datalog/meeting_pg_tests.rs
-services/hub/src/datalog/meeting_source.sql
 services/hub/src/datalog/objects.rs
 services/hub/src/datalog/pg_tests.rs
 services/hub/src/datalog/program.rs
-services/hub/src/datalog/rehearsal_pg_tests.rs
 services/hub/src/datalog/schema.rs
-services/hub/src/datalog/ticket_source.sql
 services/hub/src/delivery_graph.rs
 services/hub/src/directory_identity.rs
 services/hub/src/documents.rs

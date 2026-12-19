@@ -75,7 +75,10 @@ async fn next_change(
     last: (i64, i64),
 ) -> async_graphql::Result<((i64, i64), Json)> {
     loop {
-        let mut tx = tx::begin_graph(db, actor)
+        let denied = |_| Error::new("Subscription access unavailable");
+        let mut tx = db.begin().await.map_err(db_error)?;
+        tx::set_actor(&mut tx, actor).await.map_err(denied)?;
+        tx::require_graph_scope(&mut tx)
             .await
             .map_err(|_| Error::new("Subscription access unavailable"))?;
         let next: Option<(i64, String, String, String)> = sqlx::query_as(
@@ -90,13 +93,23 @@ async fn next_change(
         .await
         .map_err(db_error)?;
         let tail: i64 = if next.is_none() && objects {
-            sqlx::query_scalar("select graph.publish_events()")
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(db_error)?
+            sqlx::query_scalar(
+                "select coalesce(max(delivery_position),0) from graph.event where delivery_position > $1",
+            )
+            .bind(last.1)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_error)?
         } else {
             0
         };
+        if next.is_none() && objects && tail == 0 {
+            // Number the new changes last: the lock is held until the commit.
+            sqlx::query("select graph.publish_event_delivery_positions()")
+                .execute(&mut *tx)
+                .await
+                .map_err(db_error)?;
+        }
         tx.commit().await.map_err(db_error)?;
         if let Some((id, predicate, kind, op)) = next {
             let change = json!({"predicate": predicate, "kind": kind, "op": op});

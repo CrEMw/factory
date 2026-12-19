@@ -404,7 +404,7 @@ async fn write_facts(
         "select p.name,c.args from jsonb_to_recordset($1) as c(predicate bigint, args jsonb, retract boolean)
          join datalog.predicate p on p.id=c.predicate
          where c.retract and not exists(select from datalog.fact f
-             where f.predicate=c.predicate and f.args=c.args and not starts_with(f.source_key,'legacy:')
+             where f.predicate=c.predicate and f.args=c.args
                and f.private_owner is not distinct from $3 and ($3 is not null or f.circle_labels=array[$2])) limit 1",
     )
     .bind(&input)
@@ -425,7 +425,7 @@ async fn write_facts(
     sqlx::query(
         "delete from datalog.fact f using jsonb_to_recordset($1)
              as c(predicate bigint, args jsonb, retract boolean, one boolean)
-         where f.predicate=c.predicate and not starts_with(f.source_key,'legacy:')
+         where f.predicate=c.predicate
            and f.private_owner is not distinct from $3 and ($3 is not null or f.circle_labels=array[$2])
            and case when c.retract then f.args=c.args
                     else c.one and f.args - -1 = c.args - -1 and f.args <> c.args end",
@@ -1051,8 +1051,8 @@ pub(super) async fn lock(tx: &mut Tx, circle: &str) -> Result<()> {
 }
 
 // Owner-only seed. The source schema and all rules use the ordinary Datalog compiler.
-#[tracing::instrument(name = "datalog.refresh_graph", skip_all)]
-pub(crate) async fn refresh_graph(tx: &mut Tx) -> anyhow::Result<()> {
+#[tracing::instrument(name = "datalog.declare_graph", skip_all)]
+pub(crate) async fn declare_graph(tx: &mut Tx) -> anyhow::Result<()> {
     let circle: String = sqlx::query_scalar("select id from graph.circle where home")
         .fetch_one(&mut **tx)
         .await?;

@@ -4,6 +4,21 @@
 -- An older hub cannot run on this schema.
 LOCK TABLE public.tickets, graph.node, graph.edge, datalog.fact, datalog.event IN ACCESS EXCLUSIVE MODE;
 
+-- Datalog reads tickets, links, handoffs, plans and meetings from their tables (1054). Drop the copy of them.
+DROP FUNCTION datalog.mark_graph() CASCADE;
+DROP TABLE datalog.graph_dirty, datalog.graph_epoch;
+DROP FUNCTION datalog.flush_graph(), datalog.reconcile_graph();
+ALTER POLICY audience ON datalog.fact USING (
+    datalog.visible(circle_labels, private_owner) AND predicate IN (SELECT id FROM datalog.predicate));
+ALTER POLICY read ON datalog.event USING (
+    datalog.visible(circle_labels, private_owner) AND predicate IN (SELECT id FROM datalog.predicate));
+DROP VIEW datalog.graph_rows, datalog.plan_rows, datalog.dispatch_rows, datalog.graph_input;
+DROP FUNCTION datalog.source_visible(text, text);
+ALTER TABLE datalog.fact DISABLE TRIGGER record_event;
+DELETE FROM datalog.fact WHERE starts_with(source_key, 'legacy:');
+ALTER TABLE datalog.fact ENABLE TRIGGER record_event;
+DELETE FROM datalog.event WHERE starts_with(source_key, 'legacy:');
+
 CREATE TEMP TABLE moved (old bigint PRIMARY KEY, new bigint NOT NULL UNIQUE) ON COMMIT DROP;
 INSERT INTO moved
 SELECT node_id, ticket_seq FROM graph.ticket WHERE node_id <> ticket_seq
@@ -156,7 +171,8 @@ $$;
 SELECT setval('public.tickets_seq_seq', greatest(used, 1), used > 0) FROM (SELECT greatest(
     (SELECT max(id) FROM graph.node), (SELECT max(seq) FROM public.tickets),
     (SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM public.tickets_seq_seq)) AS used) s;
--- The name of an ordinary circle can look like an ID. No other object may get that ID.
+-- The name of an ordinary circle can look like an ID. No other object may get that ID. The code of a new ticket is its
+-- ID, so an ID that somebody gave as a code is skipped too.
 CREATE FUNCTION graph.next_node_id() RETURNS bigint
     LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path TO 'pg_catalog', 'pg_temp' AS $$
 DECLARE
@@ -164,7 +180,8 @@ DECLARE
 BEGIN
     LOOP
         v_id := nextval('public.tickets_seq_seq');
-        EXIT WHEN NOT EXISTS (SELECT FROM graph.circle WHERE id = graph.short_id(v_id));
+        EXIT WHEN NOT EXISTS (SELECT FROM graph.circle WHERE id = graph.short_id(v_id))
+            AND NOT EXISTS (SELECT FROM public.tickets WHERE code IN (graph.short_id(v_id), ltrim(graph.short_id(v_id), '0')));
     END LOOP;
     RETURN v_id;
 END
@@ -181,7 +198,8 @@ AS $function$
 DECLARE
     v_id bigint;
 BEGIN
-    INSERT INTO graph.node(id, kind, key) VALUES (NEW.seq, 'ticket', NEW.seq::text)
+    INSERT INTO graph.node(id, kind, key) SELECT NEW.seq, 'ticket', NEW.seq::text
+    WHERE NOT EXISTS (SELECT FROM graph.node WHERE (account, kind, key) = (public.instance_account(), 'ticket', NEW.seq::text))
     ON CONFLICT (account, kind, key) DO NOTHING
     RETURNING id INTO v_id;
     IF v_id IS NULL THEN
@@ -220,12 +238,7 @@ DECLARE
             '            EXECUTE format(''SELECT id, circle_labels, writer_circle FROM graph.%I WHERE account=$1 AND scope_id=$2 FOR UPDATE'', p_kind)\n'
             '                INTO v_fact_id, old_labels, old_writer USING p_account, requested_id::uuid;\n        ELSE\n', ''],
         ['graph.apply_policy_classification(text,text,jsonb)', E'            END;\n        END IF;\n\n        IF v_fact_id',
-            E'            END;\n\n        IF v_fact_id'],
-        ['datalog.source_visible(text,text)', '[a-f0-9-]{36}', '[1-9][0-9]{0,18}'],
-        ['datalog.source_visible(text,text)', '''uuid''', '''bigint'''],
-        ['datalog.source_visible(text,text)', 'ref uuid', 'ref bigint'],
-        ['datalog.source_visible(text,text)', '::uuid', '::bigint'],
-        ['datalog.source_visible(text,text)', 'scope_id=ref', 'id=ref']];
+            E'            END;\n\n        IF v_fact_id']];
     edit text[];
     name text;
     body text;
@@ -299,92 +312,6 @@ REVOKE ALL ON FUNCTION graph.check_team_name() FROM PUBLIC, hub, hub_web;
 CREATE TRIGGER check_team_name BEFORE UPDATE OF name ON graph.node
     FOR EACH ROW WHEN (OLD.kind = 'virtual_team' AND NEW.name IS DISTINCT FROM OLD.name) EXECUTE FUNCTION graph.check_team_name();
 
--- Facts show the public ID. Source keys hold the number.
-CREATE OR REPLACE VIEW datalog.graph_input WITH (security_invoker = true) AS
-WITH nodes AS MATERIALIZED (
-    SELECT n.id, n.account, n.kind, n.writer_circle, graph.short_id(n.id) AS ref,
-           graph.canonical_edge_labels(n.circle_labels || n.writer_circle) AS labels,
-           coalesce(n.work_owner,c.private_owner) AS owner
-    FROM graph.node n LEFT JOIN graph.meeting_capture c ON (n.account,n.id)=(c.account,c.node_id)
-    WHERE n.account=public.instance_account() AND n.retired_at IS NULL
-      AND cardinality(n.circle_labels)>0 AND n.writer_circle IS NOT NULL
-      AND (n.kind <> 'transcript' OR c.node_id IS NOT NULL)
-), captures AS MATERIALIZED (
-    SELECT m.ref AS meeting,t.ref AS part,c.series,c.occurrence,c.external_id,c.source,c.segments,
-           graph.canonical_edge_labels(s.labels || m.labels || t.labels) AS labels,
-           t.writer_circle,t.owner,'legacy:graph:capture:' || t.id AS src
-    FROM graph.meeting_capture c
-    JOIN graph.meeting_occurrence o USING (account,series,occurrence)
-    JOIN graph.meeting_series r USING (account,series)
-    JOIN nodes s ON s.id=r.node_id JOIN nodes m ON m.id=o.node_id JOIN nodes t ON t.id=c.node_id
-    WHERE c.account=public.instance_account()
-)
-SELECT f.name,f.args,n.labels,n.writer_circle,n.owner AS private_owner,
-       'legacy:graph:node:' || n.id AS source_key
-FROM nodes n CROSS JOIN LATERAL (VALUES
-    ('hub_node',jsonb_build_array(n.ref)),
-    ('hub_kind',jsonb_build_array(n.ref,n.kind))
-) f(name,args)
-UNION ALL
-SELECT 'hub_edge',jsonb_build_array(a.ref,e.rel,b.ref),
-       graph.canonical_edge_labels(e.circle_labels || e.writer_circle || a.labels || b.labels),
-       e.writer_circle,coalesce(a.owner,b.owner),'legacy:graph:edge:' || e.id
-FROM graph.edge e JOIN nodes a ON a.id=e.src JOIN nodes b ON b.id=e.dst
-WHERE e.account=public.instance_account() AND e.state='confirmed' AND e.valid_to IS NULL
-  AND cardinality(e.circle_labels)>0 AND e.writer_circle IS NOT NULL
-  AND (a.owner IS NULL OR b.owner IS NULL OR a.owner=b.owner)
-UNION ALL
-SELECT 'hub_status',jsonb_build_array(n.ref,t.status),n.labels,n.writer_circle,n.owner,
-       'legacy:graph:ticket:' || n.id
-FROM nodes n JOIN graph.ticket g ON g.node_id=n.id JOIN public.tickets t ON t.seq=g.ticket_seq
-UNION ALL
-SELECT 'hub_capture',jsonb_build_array(meeting,part,source,external_id),labels,writer_circle,owner,src
-FROM captures
-UNION ALL
-SELECT 'hub_segment',jsonb_build_array(part,idx-1,cue->'start_ms',cue->'end_ms'),labels,writer_circle,owner,src
-FROM captures CROSS JOIN LATERAL jsonb_array_elements(segments) WITH ORDINALITY AS segment(cue,idx)
-UNION ALL
-SELECT 'hub_evidence',jsonb_build_array(n.ref,c.part,e.segment_index,e.relation),
-       graph.canonical_edge_labels(c.labels || n.labels),c.writer_circle,c.owner,c.src
-FROM captures c JOIN graph.meeting_ticket e ON (e.series,e.occurrence,e.capture_id)=(c.series,c.occurrence,c.external_id)
-JOIN graph.ticket g ON (g.account,g.ticket_seq)=(e.account,e.ticket_seq) JOIN nodes n ON n.id=g.node_id
-WHERE e.account=public.instance_account() AND e.segment_index >= 0 AND e.segment_index < jsonb_array_length(c.segments);
-
-CREATE OR REPLACE VIEW datalog.dispatch_rows WITH (security_invoker=true) AS
-SELECT p.id AS predicate,
-       jsonb_build_array(graph.short_id(n.id),o.state,d.properties->>'source_ref',n.writer_circle) AS args,
-       graph.canonical_edge_labels(n.circle_labels || d.circle_labels || e.circle_labels ||
-                                   ARRAY[n.writer_circle,d.writer_circle,e.writer_circle]) AS circle_labels,
-       n.writer_circle,n.work_owner AS private_owner,'legacy:graph:dispatch:'||n.id AS source_key
-FROM graph.handoff_outbox o JOIN graph.node n ON n.id=o.node_id
-JOIN graph.edge e ON e.src=n.id AND e.account=n.account AND e.rel='handoff_destination'
-JOIN graph.node d ON d.id=e.dst AND d.account=n.account
-JOIN datalog.predicate p ON p.name='hub_dispatch' AND p.managed
-WHERE n.account=public.instance_account() AND n.kind='handoff' AND n.retired_at IS NULL
-  AND d.kind='work_session' AND d.retired_at IS NULL AND d.work_owner=n.work_owner
-  AND d.work_ticket=n.work_ticket AND d.properties->>'source_ref' IS NOT NULL
-  AND e.state='confirmed' AND e.valid_to IS NULL
-  AND cardinality(n.circle_labels)>0 AND cardinality(e.circle_labels)>0 AND cardinality(d.circle_labels)>0
-  AND n.writer_circle IS NOT NULL AND e.writer_circle IS NOT NULL AND d.writer_circle IS NOT NULL;
-
-CREATE OR REPLACE VIEW datalog.plan_rows WITH (security_invoker=true) AS
-WITH inputs AS MATERIALIZED (
-    SELECT account,ticket_seq,'hub_effort' AS name,jsonb_build_array(effort_sp) AS terms
-    FROM plan.ticket_estimate WHERE valid_to IS NULL
-    UNION ALL
-    SELECT account,ticket_seq,'hub_delay',jsonb_build_array(business_value,time_criticality,risk_opportunity)
-    FROM plan.ticket_wsjf WHERE valid_to IS NULL
-)
-SELECT p.id AS predicate,jsonb_build_array(graph.short_id(n.id))||i.terms AS args,
-       graph.canonical_edge_labels(n.circle_labels||n.writer_circle) AS circle_labels,
-       n.writer_circle,n.work_owner AS private_owner,'legacy:graph:plan:'||n.id AS source_key
-FROM inputs i CROSS JOIN LATERAL (SELECT * FROM graph.ticket WHERE (account,ticket_seq)=(i.account,i.ticket_seq) OFFSET 0) t
-CROSS JOIN LATERAL (SELECT id,account,circle_labels,writer_circle,work_owner,retired_at FROM graph.node
-                    WHERE (account,id)=(t.account,t.node_id) OFFSET 0) n
-JOIN datalog.predicate p ON p.name=i.name AND p.managed
-WHERE n.account=public.instance_account() AND n.retired_at IS NULL
-    AND cardinality(n.circle_labels)>0 AND n.writer_circle IS NOT NULL;
-
 ALTER TABLE graph.node DROP COLUMN scope_id;
 ALTER TABLE graph.edge DROP COLUMN scope_id;
 DROP FUNCTION datalog.public_id(uuid), graph.circle_node_uuid(text), graph.circle_node_ref(uuid);
@@ -399,10 +326,6 @@ END
 $$;
 UPDATE datalog.predicate SET places = places - 0 WHERE name = 'hub_edge' AND managed AND jsonb_array_length(places) = 4;
 UPDATE datalog.clause SET text = replace(text, 'hub_edge(_, ', 'hub_edge(') WHERE strpos(text, 'hub_edge(_, ') > 0;
-UPDATE datalog.fact f SET args = args - 0 FROM datalog.predicate p WHERE p.id = f.predicate AND p.name = 'hub_edge' AND p.managed;
-UPDATE datalog.event e SET payload = payload - 0 FROM datalog.predicate p
-WHERE p.id = e.predicate AND p.name = 'hub_edge' AND p.managed AND e.kind = 'fact';
-
 -- In place: the facts stay the same statements, so the journal gets no new entries.
 CREATE FUNCTION pg_temp.renamed(args jsonb) RETURNS jsonb LANGUAGE sql STABLE AS $$
     SELECT jsonb_agg(CASE WHEN r.id IS NULL THEN a.value ELSE to_jsonb(r.public_id) END ORDER BY a.n)
@@ -428,8 +351,3 @@ FROM datalog.predicate p WHERE e.kind = 'predicate' AND p.id = e.predicate
 UPDATE datalog.event e SET payload = e.payload || jsonb_build_object('text', c.text)
 FROM datalog.clause c WHERE e.kind = 'clause' AND (c.predicate, c.position) = (e.predicate, (e.payload->>'position')::integer)
     AND e.payload->>'text' <> c.text;
-
-UPDATE datalog.fact f SET source_key = left(f.source_key, -36) || r.id
-FROM refs r WHERE starts_with(f.source_key, 'legacy:') AND right(f.source_key, 36) = r.scope_id;
-UPDATE datalog.event e SET source_key = left(e.source_key, -36) || r.id
-FROM refs r WHERE starts_with(e.source_key, 'legacy:') AND right(e.source_key, 36) = r.scope_id;

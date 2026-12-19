@@ -1,22 +1,5 @@
 -- Tickets, links, handoffs, plans and meetings stay in their tables. Each managed predicate is a view over them, with
 -- the columns c0, c1, … of its places. Nothing is copied, so nothing has to be compared after a write.
-DROP FUNCTION datalog.mark_graph() CASCADE;
-DROP TABLE datalog.graph_dirty, datalog.graph_epoch;
-DROP FUNCTION datalog.flush_graph(), datalog.reconcile_graph();
-
-ALTER POLICY audience ON datalog.fact USING (
-    datalog.visible(circle_labels, private_owner) AND predicate IN (SELECT id FROM datalog.predicate)
-    AND datalog.source_visible(source_key, private_owner));
-
-ALTER POLICY read ON datalog.event USING (
-    datalog.visible(circle_labels, private_owner) AND predicate IN (SELECT id FROM datalog.predicate)
-    AND datalog.source_visible(source_key, private_owner));
-
-DROP VIEW datalog.graph_rows, datalog.plan_rows, datalog.dispatch_rows, datalog.graph_input;
-ALTER TABLE datalog.fact DISABLE TRIGGER record_event;
-DELETE FROM datalog.fact WHERE starts_with(source_key, 'legacy:graph:');
-ALTER TABLE datalog.fact ENABLE TRIGGER record_event;
-DELETE FROM datalog.event WHERE starts_with(source_key, 'legacy:graph:');
 
 -- The classified objects that the reader sees. The views below also check everything else they read.
 CREATE VIEW datalog.object WITH (security_invoker = true) AS
@@ -120,13 +103,10 @@ FROM datalog.capture c JOIN graph.meeting_ticket e ON (e.series, e.occurrence, e
 JOIN graph.ticket g ON (g.account, g.ticket_seq) = (e.account, e.ticket_seq) JOIN datalog.object o ON o.id = g.node_id
 WHERE e.account = public.instance_account() AND e.segment_index >= 0 AND e.segment_index < jsonb_array_length(c.segments);
 
-REVOKE ALL ON ALL TABLES IN SCHEMA datalog FROM PUBLIC, hub_web;
-DO $$
-DECLARE
-    v record;
-BEGIN
-    FOR v IN SELECT viewname FROM pg_views WHERE schemaname = 'datalog' LOOP
-        EXECUTE format('GRANT SELECT ON datalog.%I TO hub', v.viewname);
-    END LOOP;
-END
-$$;
+GRANT SELECT ON ALL TABLES IN SCHEMA datalog TO hub;
+
+-- A Datalog query turns nested loops off for itself. These functions of row security look up single rows.
+ALTER FUNCTION graph.node_readable(text, text, bigint, text, text[]) SET enable_nestloop = on;
+ALTER FUNCTION graph.meeting_capture_access(text, text, text, bigint, text, boolean) SET enable_nestloop = on;
+ALTER FUNCTION graph.meeting_evidence_access(text, text, text, text, bigint, boolean) SET enable_nestloop = on;
+ALTER FUNCTION graph.jira_sprint_reader(text, text, bigint, bigint, text) SET enable_nestloop = on;
