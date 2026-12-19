@@ -1,8 +1,8 @@
 -- One counter numbers tickets and every other graph object. A ticket node takes the ticket number, a node that held
 -- a ticket number moves above every used number, and the rest keep theirs. The number is the only ID of an object:
 -- scope_id and every spelling made from it go away. Datalog, GraphQL and circles show the number in Base32.
--- An older hub cannot run on this schema.
-LOCK TABLE public.tickets, graph.node, graph.edge, datalog.fact, datalog.event IN ACCESS EXCLUSIVE MODE;
+-- An older hub cannot run on this schema. Every request of the hub reads graph.circle first, so it is locked first.
+LOCK TABLE graph.circle, public.tickets, graph.node, graph.edge, datalog.fact, datalog.event IN ACCESS EXCLUSIVE MODE;
 
 -- Datalog reads tickets, links, handoffs, plans and meetings from their tables (1054). Drop the copy of them.
 DROP FUNCTION datalog.mark_graph() CASCADE;
@@ -116,7 +116,8 @@ BEGIN
     ALTER TABLE graph.node ALTER COLUMN id DROP IDENTITY;
 
     -- Work record keys hash the ticket node, and keys of meeting children contain the meeting node.
-    UPDATE graph.node n SET key = encode(sha256(convert_to(jsonb_build_array(n.work_owner, m.new, k.source)::text, 'UTF8')), 'hex')
+    -- A new key can be the old key of another record, so it gets a prefix until all keys are new.
+    UPDATE graph.node n SET key = 'moved:' || encode(sha256(convert_to(jsonb_build_array(n.work_owner, m.new, k.source)::text, 'UTF8')), 'hex')
     FROM moved m, graph.node s CROSS JOIN LATERAL (SELECT CASE s.kind
         WHEN 'handoff' THEN s.properties->>'request_key'
         WHEN 'work_evidence' THEN concat('[', to_json(s.properties->>'evidence_kind'), ',', to_json(s.properties->>'source_ref'), ',',
@@ -124,6 +125,7 @@ BEGIN
         ELSE s.properties->>'source_ref' END AS source) k
     WHERE s.id = n.id AND m.old = n.work_ticket
       AND n.key = encode(sha256(convert_to(jsonb_build_array(n.work_owner, m.old, k.source)::text, 'UTF8')), 'hex');
+    UPDATE graph.node SET key = substr(key, 7) WHERE work_owner IS NOT NULL AND starts_with(key, 'moved:');
     UPDATE graph.node n SET key = 'meeting:' || m.new || substr(n.key, length('meeting:' || m.old) + 1)
     FROM moved m WHERE m.old = n.meeting_parent_id AND starts_with(n.key, 'meeting:' || m.old || ':');
 

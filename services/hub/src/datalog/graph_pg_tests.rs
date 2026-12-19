@@ -388,12 +388,29 @@ async fn tickets_and_links_are_written_as_facts() -> anyhow::Result<()> {
         ("Fix login".into(), "team".into(), "open".into())
     );
     let (t, s, e) = (value("T"), value("S"), value("E"));
+    sqlx::raw_sql(
+        "begin;set local hub.actor='fixture';set local hub.actor_kind='seed';
+         update public.tickets set legacy_id=case summary when 'Fix login' then 'OLD-1' else 'OLD-2' end where summary in ('Fix login','Part');commit;",
+    )
+    .execute(&owner)
+    .await?;
+    let project: String = sqlx::query_scalar(
+        "select graph.short_id(id) from graph.node where kind='project' and key='demo'",
+    )
+    .fetch_one(&owner)
+    .await?;
     // Bob sees neither the ticket of the team nor its links.
     for (program, rows) in [
         ("?- hub_title(_,X).", json!([["End"], ["Fix login"]])),
         ("?- blocks(X,Y).", json!([])),
         ("?- hub_body(X,Y).", json!([])),
         ("?- hub_tag(X,Y).", json!([[t, "bug"]])),
+        ("?- hub_name(X,\"OLD-1\").", json!([[t]])),
+        ("?- hub_name(X,\"OLD-2\").", json!([])),
+        (
+            "?- hub_name(X,\"demo\"), hub_kind(X,K).",
+            json!([[project, "project"]]),
+        ),
     ] {
         assert_eq!(read("bob", program).await.1["rows"], rows, "{program}");
     }

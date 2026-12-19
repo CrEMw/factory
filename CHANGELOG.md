@@ -6,6 +6,8 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-19
+
 ### Added
 
 - End a `write_datalog` program with one `?-` query to read the result in the same transaction.
@@ -15,6 +17,7 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 - Create and change tickets, and assert or withdraw links, as the facts you read: `ticket(T)@"home". hub_title(T, "Fix login").
   hub_project(T, "portal"). blocks(T, "6b").` A variable names a new ticket. Migration 1053.
 - Read the title, project, text, priority and tags of a ticket with `hub_title`, `hub_project`, `hub_body`, `hub_priority` and `hub_tag`.
+- Find an object by its name, title or key, and a ticket by its code or old key, with `hub_name(X, "ABC-1")`.
 - Read each ontology relation as its own predicate, as in `?- blocks(X, Y).`
 - Read the members and rights of a circle you own with `hub_member(U, C)` and `hub_grant(U, C, Right)`. Migration 1052.
 
@@ -41,6 +44,10 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
   in `circle-policy.json` in the same rollout, the old form is refused.
 - Use the same short Base32 ID in Datalog as in GraphQL, as in `hub_status("4r",S)`. The migration rewrites existing
   facts and rules.
+- **Breaking:** GraphQL serves only the Datalog catalog, and MCP `mutate` and all GraphQL mutations are gone. `nodes`, `nodeByReference`,
+  `graphView` and `graphCommand` no longer exist. Agents write tickets, links and circles with `write_datalog`. Ticket history,
+  the next task, plans, estimates, documents and the mailbox stay on the web pages and have no MCP replacement yet.
+  An agent can no longer create or complete a handoff or register a team.
 - **Breaking:** a link has no ID in Datalog: `hub_edge(X, "blocks", Y)` has three places. Migration 1051 rewrites stored
   facts and rules, and stops if a rule uses the ID of a link.
 - **Breaking:** change circles with the facts you read: `hub_parent`, `hub_member` and `hub_grant`, or `retract`. The

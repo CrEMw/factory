@@ -119,8 +119,9 @@ blocks(T, "6b").
 - Fields and links belong to the circles of their objects, so they take no `@`. Both objects must be visible to
   you, and the write needs the right to write in the circle of the ticket or the link.
   The first ticket of a new project also needs the right to write in the home circle.
-- A link that closes a cycle is refused with `cycle`, also if a part of the cycle is hidden from you. The refusal does not
-  name that part, but it does show that there is one.
+- A link that closes a cycle is refused with `cycle`, also if a part of the cycle is hidden from you. A second link of a
+  relation that allows one, such as `part_of`, is refused with `single_violation`. The refusal does not name a hidden link,
+  but it does show that there is one.
 - Some relations need a person to confirm them. An agent cannot assert those. It also cannot withdraw a link that a
   person asserted or confirmed.
 
@@ -215,6 +216,12 @@ Use `read_datalog` to find transitive dependencies or count Teams segments acros
 
 ```prolog
 ?- hub_teams_total(Meeting,Count).
+```
+
+Find an object by name. `hub_name` has the name or title and the key of an object, and the code and the old key of a ticket:
+
+```prolog
+?- hub_name(X,"ABC-1"), hub_kind(X,Kind).
 ```
 
 Count only visible rows. Absence of a visible dependency is not proof of readiness.

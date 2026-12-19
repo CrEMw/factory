@@ -10,7 +10,7 @@ use crate::{
 
 // Everything that points at a node, by a name the move keeps, and everything the move must leave untouched.
 const REFERENCES: &str = "select jsonb_build_object(
-    'nodes',(select jsonb_agg(jsonb_build_array(n.name,x.kind,p.name,w.name,to_jsonb(x)-'{id,scope_id,key,meeting_parent_id,work_ticket}'::text[]) order by n.name)
+    'nodes',(select jsonb_agg(jsonb_build_array(n.name,x.kind,p.name,w.name,to_jsonb(x)-'{id,scope_id,key,meeting_parent_id,work_ticket}'::text[]) order by n.name,w.name)
         from graph.node x join public.named n using(id) left join public.named p on p.id=x.meeting_parent_id left join public.named w on w.id=x.work_ticket),
     'edges',(select jsonb_agg(jsonb_build_array(a.name,b.name,to_jsonb(e)-'{scope_id,src,dst}'::text[]) order by e.id)
         from graph.edge e left join public.named a on a.id=e.src left join public.named b on b.id=e.dst),
@@ -127,16 +127,28 @@ async fn one_counter_numbers_every_object() -> anyhow::Result<()> {
         kind: "agent".into(),
         meta: Some(json!({"claim":{"why":"object number test"}})),
     };
-    let handoff = |key: &str, message: &str| {
-        json!({"request_key":key,"ticket_code":"b","source_session":"from","destination_session":"to",
+    let handoff = |key: &str, ticket: &str, message: &str| {
+        json!({"request_key":key,"ticket_code":ticket,"source_session":"from","destination_session":"to",
             "message_at":"2026-01-01T00:00:00Z","message_ref":message,"message_text":"test"})
         .as_object()
         .unwrap()
         .clone()
     };
-    crate::handoffs::queue(&db, &actor, "Test", handoff("one", "first"))
+    crate::handoffs::queue(&db, &actor, "Test", handoff("one", "b", "first"))
         .await
         .unwrap();
+    // One session hands off two tickets, and one ticket takes the node number of the other.
+    let (later, earlier): (String, String) = sqlx::query_as(
+        "select a.code,b.code from graph.ticket x join public.tickets a on a.seq=x.ticket_seq
+         join graph.ticket y on y.node_id=x.ticket_seq join public.tickets b on b.seq=y.ticket_seq limit 1",
+    )
+    .fetch_one(&owner)
+    .await?;
+    for (key, ticket) in [("chain one", &later), ("chain two", &earlier)] {
+        crate::handoffs::queue(&db, &actor, "Chain", handoff(key, ticket, "first"))
+            .await
+            .unwrap();
+    }
 
     let collisions = "select count(*) from graph.node n join public.tickets t on t.seq=n.id left join graph.ticket g on g.node_id=n.id where g.ticket_seq is distinct from t.seq";
     assert!(
@@ -282,14 +294,14 @@ async fn one_counter_numbers_every_object() -> anyhow::Result<()> {
     );
 
     // The same source session in a new handoff is found under its new key.
-    crate::handoffs::queue(&db, &actor, "Again", handoff("two", "second"))
+    crate::handoffs::queue(&db, &actor, "Again", handoff("two", "b", "second"))
         .await
         .unwrap();
     let sessions: i64 =
         sqlx::query_scalar("select count(*) from graph.node where kind='work_session'")
             .fetch_one(&owner)
             .await?;
-    assert_eq!(sessions, 2);
+    assert_eq!(sessions, 6);
 
     // Tickets and other objects take turns on one counter.
     let mut tx = owner.begin().await?;

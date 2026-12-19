@@ -21,7 +21,7 @@ each other, and it exposes all of that to agents over MCP.
   Use `__schema` to inspect types derived from the graph ontology.
 - **Write provenance**: every write records its actor, the person who owns it (the sign-in bound on `/people`) and,
   for MCP, the OAuth client and the tool as the reason (`claim.why`). The ticket
-  page shows this as History; the GraphQL `ticketHistory` field returns it.
+  page shows this as History.
 - **Plan views**: estimates and WSJF per ticket, plan scopes, a critical chain with a fever chart per scope
   (`/plan`), the next task per person (`/next`) and a ranked backlog (`/backlog`).
 - **UI language**: English by default, Russian with `HUB_LOCALE=ru`.

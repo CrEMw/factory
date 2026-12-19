@@ -1,5 +1,6 @@
 decl hub_node(id: string).
 decl hub_kind(node: hub_node, kind: string) one.
+decl hub_name(node: hub_node, name: string).
 decl hub_edge(src: hub_node, relation: string, dst: hub_node).
 decl hub_ticket_circle(ticket: hub_node, circle: string) one.
 decl hub_title(ticket: hub_node, title: string) one.

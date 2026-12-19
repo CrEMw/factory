@@ -44,7 +44,8 @@ function registerDatalogTools(server: McpServer, userId?: string, clientId?: str
 
   server.registerTool('read_datalog', {
     description: 'Read visible facts with one ?- query. Optional temporary rules and facts must precede the query ' +
-      'and use fresh predicate names. No declarations or retractions. Returns columns, up to 100 rows and truncated.',
+      'and use fresh predicate names. No declarations or retractions. ' +
+      'hub_name(X, "ABC-1") finds an object by its name, title or key, and by the code or the old key of a ticket. Returns columns, up to 100 rows and truncated.',
     annotations: { readOnlyHint: true },
     inputSchema: readInput
   }, (input, ctx) => run('read', input, ctx.mcpReq.signal));

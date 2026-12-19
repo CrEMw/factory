@@ -3,7 +3,7 @@
 
 -- The classified objects that the reader sees. The views below also check everything else they read.
 CREATE VIEW datalog.object WITH (security_invoker = true) AS
-SELECT n.id, to_jsonb(graph.short_id(n.id)) AS ref, n.kind, n.writer_circle, coalesce(n.work_owner, c.private_owner) AS private_owner
+SELECT n.id, to_jsonb(graph.short_id(n.id)) AS ref, n.kind, n.key, n.name, n.writer_circle, coalesce(n.work_owner, c.private_owner) AS private_owner
 FROM graph.node n LEFT JOIN graph.meeting_capture c ON (c.account, c.node_id) = (n.account, n.id)
 WHERE n.account = public.instance_account() AND n.retired_at IS NULL
   AND cardinality(n.circle_labels) > 0 AND n.writer_circle IS NOT NULL
@@ -23,6 +23,17 @@ WHERE e.account = public.instance_account() AND e.state = 'confirmed' AND e.vali
   AND cardinality(e.circle_labels) > 0 AND e.writer_circle IS NOT NULL
   AND (a.private_owner IS NULL OR b.private_owner IS NULL OR a.private_owner = b.private_owner)
   AND datalog.visible(e.circle_labels || e.writer_circle, NULL);
+
+-- Every name that people use for an object: its name or title, its key, and the code and the old key of a ticket.
+CREATE VIEW datalog.hub_name WITH (security_invoker = true) AS
+SELECT DISTINCT o.ref AS c0, to_jsonb(x.name) AS c1, o.writer_circle, o.private_owner
+FROM datalog.object o
+LEFT JOIN graph.ticket g ON g.node_id = o.id LEFT JOIN public.tickets t ON t.seq = g.ticket_seq
+LEFT JOIN graph.person p ON p.node_id = o.id
+LEFT JOIN graph.meeting_series s ON s.node_id = o.id LEFT JOIN graph.meeting_occurrence m ON m.node_id = o.id
+CROSS JOIN LATERAL (VALUES (o.name), (CASE WHEN o.kind <> 'ticket' AND o.private_owner IS NULL THEN o.key END),
+    (t.code), (t.legacy_id), (p.name), (s.title), (m.title)) x(name)
+WHERE x.name <> '';
 
 -- The fields of a ticket.
 CREATE VIEW datalog.ticket_object WITH (security_invoker = true) AS

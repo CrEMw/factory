@@ -369,9 +369,8 @@ nullable so a query can return records from several circles at once. The databas
 
 The graph API serves scoped data. Humans with `canWrite` write records, and MCP agents also need `agentWrite`. MCP
 readers need an explicit `agent_read` grant. Polling a saved subscription cursor checks current membership and source
-access. Relations with account-wide cycle or cardinality rules (`blocks`, `part_of`, `duplicates`, `assigned_to`,
-`component_of`) are writable only by an actor who sees every active circle. Their checks could otherwise reveal hidden
-facts. A personal or team circle that the actor does not see keeps these relations read-only for that actor.
+access. Every writer may link what they see. The cycle and single-link checks (`blocks`, `part_of`, `duplicates`,
+`assigned_to`, `component_of`) read all links, so a refusal can show that a hidden link exists, but does not name it.
 
 The domain routes (tickets, ticket fields, estimates, WSJF, scopes, plans, `next`, backlog, ticket pages and statistics,
 the ticket graph, the delivery graph, edges, documents, people, components, meetings and the mailbox) work under circle
