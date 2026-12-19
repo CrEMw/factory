@@ -6,6 +6,8 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.24.1] - 2026-12-19
+
 ### Fixed
 
 - With `applicationHA: true`, a rolling update of hub and hub-web no longer needs a third eligible node.
