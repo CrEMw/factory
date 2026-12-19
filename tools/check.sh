@@ -184,6 +184,7 @@ part_helm_lint() {
   [ "$(grep -c '^  replicas: 2$' "$tmp/ha.yaml")" = 2 ] || return 1
   [ "$(grep -c 'topologyKey: kubernetes.io/hostname' "$tmp/ha.yaml")" = 2 ] || return 1
   [ "$(grep -c '^kind: PodDisruptionBudget' "$tmp/ha.yaml")" = 2 ] || return 1
+  [ "$(grep -c '^      maxUnavailable: 1$' "$tmp/ha.yaml")" = 2 ] || return 1
   # Exercise both Azure credential paths and the identity-only rollout before WAL archiving.
   wi="backup.azure.credentials=workloadIdentity,backup.azure.clientId=11111111-1111-1111-1111-111111111111"
   for mode in identity archive key; do

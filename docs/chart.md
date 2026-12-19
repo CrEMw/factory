@@ -154,9 +154,11 @@ script, so a change cannot weaken its own check; a change to `tools/chart.sh` it
 ## Application replicas
 
 Set `applicationHA: true` to run two replicas each of hub and hub-web. Each pair
-requires distinct hostnames. Allow a third eligible host for rolling updates
-(maxSurge 1, maxUnavailable 0). Each PodDisruptionBudget keeps one replica
-available during voluntary evictions. Permit policy/v1 PodDisruptionBudget in
+requires distinct hostnames. A rolling update stops one old replica before its
+replacement is ready (maxUnavailable 1), so two eligible hosts are enough and one
+replica serves meanwhile. With one replica, the new pod starts first
+(maxUnavailable 0) and needs free capacity next to the old one. Each
+PodDisruptionBudget keeps one replica available during voluntary evictions. Permit policy/v1 PodDisruptionBudget in
 the deployment project and controller role before enabling this option.
 The default is false and does not change database sizing. MCP requests are
 stateless. Resume interrupted subscriptions with the last acknowledged cursor.
