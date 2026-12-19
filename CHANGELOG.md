@@ -21,7 +21,7 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 ### Changed
 
 - Datalog reads tickets, links, handoffs, plans and meetings from their tables. Migrations 1051 and 1054 replace the stored copy
-  of them with views and removes the comparison of the whole graph after each write. `datalog.fact` holds only the facts
+  of them with views and remove the comparison of the whole graph after each write. `datalog.fact` holds only the facts
   that people add. In the change feed one entry without a predicate, with the operation `change`,
   now stands for all changed objects. Read `changeCursor` again after the upgrade: an older cursor is refused.
 - Follow links from a named object first, so that `?- hub_precedes("4r", Y).` no longer starts from every link.
