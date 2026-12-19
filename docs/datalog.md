@@ -32,7 +32,7 @@ Use `{ ticket { id } }` in GraphQL. A visible type with no instances returns no 
 A new type such as `flight_ticket` gets its own predicate on the next request.
 Each visible ontology relation is a predicate too: `?- blocks(X, Y).` returns the same rows as
 `?- hub_edge(X, "blocks", Y).`. A link is its two objects and the relation and has no ID.
-No new facts are stored. Use `hub_kind` and `hub_edge` for names reserved by the language or Hub,
+Use `hub_kind` and `hub_edge` for names reserved by the language or Hub,
 or when an existing predicate or generated GraphQL name takes precedence.
 
 `write_datalog` takes only a program: facts, exact withdrawals, declarations and persistent rules.
@@ -123,7 +123,6 @@ blocks(T, "6b").
   name that part, but it does show that there is one.
 - Some relations need a person to confirm them. An agent cannot assert those. It also cannot withdraw a link that a
   person asserted or confirmed.
-- A converted copy keeps tickets and links read-only.
 
 ## GraphQL compatibility and subscriptions
 
@@ -194,20 +193,19 @@ up to 20 seconds for one event.
 ## Existing installations
 
 The native catalog starts empty. With baseline migration 1042, put the following
-in `datalog.json` in the installation seed directory to reconcile classified graph records
-on each `hub migrate`. Leave the file out to skip this step.
+in `datalog.json` in the installation seed directory to declare the predicates of the graph
+on `hub migrate`. Leave the file out to skip this step.
 
 ```json
 {"graph":"classified"}
 ```
 
-The owner imports one repeatable snapshot after the domain seeds. The
-[declarations and rules](../services/hub/src/datalog/graph.dl) use the regular compiler.
-The [source mapping](../services/hub/baseline/1051_shared_object_numbers.sql) publishes object
-IDs in Base32 and uses the numbers in source keys. It reads active nodes, confirmed open edges with both endpoints,
-ticket titles, projects, bodies, priorities, statuses and tags, handoffs, captures, timed segments and ticket evidence. Records without labels or writer
-circles stay in the original store, invisible until explicitly classified. Neither membership
-nor classification is granted by the import.
+The [declarations and rules](../services/hub/src/datalog/graph.dl) use the regular compiler.
+Nothing is copied. Tickets, links, handoffs, plans and meetings stay in their tables, and each predicate that begins
+with `hub_` and has no rules is a [view](../services/hub/baseline/1054_read_tables.sql) over them. The table
+`datalog.fact` holds only the facts that people add. A view shows active nodes and confirmed open edges with both
+endpoints, under the row security of the reader. Records without labels or writer circles stay invisible until
+explicitly classified.
 
 Use `read_datalog` to find transitive dependencies or count Teams segments across parts.
 
@@ -225,26 +223,10 @@ vectors, properties, aliases and historical revisions stay with the source. Grap
 publishes the same declarations under `@datalog`. MCP writers change source facts only as
 described for tickets, links, circles and handoffs. Source rules are immutable. Use separately named native rules to extend them.
 
-With migration 1046 a managed catalog also follows source writes at commit.
-The source transaction and its fact and journal changes succeed or fail together.
-Multiple statements normally reconcile once, using the final state. A replay
-emits no new events. The database still verifies the complete source tuple under
-reader RLS for both facts and events, including private captures and edge endpoints.
-A revoked or withdrawn tuple cannot deliver a delete payload through this filter.
-Requery after a policy change. Removing the seed does not turn off an existing
-managed catalog. Installations without managed predicates skip reconciliation.
-
-Reconciliation compares the classified graph with its managed facts under a
-single writer lock. Large graphs increase commit time. A stale repeatable-read
-writer may receive SQLSTATE 40001 and must retry the entire transaction.
-Native predicates do not participate in this comparison.
-
-Before switching an existing domain, reconcile both directions on an authorized snapshot and
-its subsequent changes. Check IDs, aliases, evidence, vectors, subscriptions and the results
-seen by each audience after revocation. Switch one writer at a time only after proving how to
-replay subsequent native changes back into the previous writer. Until then keep existing
-clients on the original contract. Rolling back the image preserves the native tables but
-an older server cannot serve new native data.
+A query sees every committed write at once. A commit that changes an object also adds one `change` entry to the journal for
+each predicate of that object, so a subscription with `changes(predicate:)` knows what to read again. The entry has no
+values, and a reader gets it only while the objects are visible. Requery after a policy change. Removing the seed does
+not turn off an existing managed catalog.
 
 ## Planning and dispatch
 

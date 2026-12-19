@@ -304,6 +304,7 @@ services/hub/baseline/1049_circle_facts.sql
 services/hub/baseline/1051_shared_object_numbers.sql
 services/hub/baseline/1052_circle_grants.sql
 services/hub/baseline/1053_objects_as_facts.sql
+services/hub/baseline/1054_read_tables.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/examples/transcripts.dl
@@ -342,7 +343,6 @@ services/hub/src/datalog/events.rs
 services/hub/src/datalog/graph.dl
 services/hub/src/datalog/meeting_pg_tests.rs
 services/hub/src/datalog/meeting_source.sql
-services/hub/src/datalog/native.sql
 services/hub/src/datalog/objects.rs
 services/hub/src/datalog/pg_tests.rs
 services/hub/src/datalog/program.rs

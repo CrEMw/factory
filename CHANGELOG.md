@@ -20,6 +20,10 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ### Changed
 
+- Datalog reads tickets, links, handoffs, plans and meetings from their tables. Migration 1054 replaces the stored copy
+  of them with views and removes the comparison of the whole graph after each write. `datalog.fact` holds only the facts
+  that people add. In the change feed such an object now has the operation `change` instead of `insert` and `delete`.
+- Follow links from a named object first, so that `?- hub_precedes("4r", Y).` no longer starts from every link.
 - **Breaking:** `read_datalog` and `write_datalog` accept only `program`. The fields `limit`, `circle`, `sourceKey`,
   `private` and `claim` are gone, as is the text/plain form of the internal Datalog API.
 - **Breaking:** a fact written without a circle is private to its author. It used to be shared. The result counts

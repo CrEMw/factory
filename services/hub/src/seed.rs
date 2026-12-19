@@ -253,9 +253,9 @@ pub(crate) async fn apply_domain(db: &PgPool, seeds: &Seeds) -> anyhow::Result<(
         )
         .execute(&mut *tx)
         .await?;
-        let changes = crate::datalog::refresh_graph(&mut tx).await?;
+        crate::datalog::refresh_graph(&mut tx).await?;
         tx.commit().await?;
-        tracing::info!(changes, "refreshed classified graph facts");
+        tracing::info!("declared the predicates of the graph");
     }
     Ok(())
 }

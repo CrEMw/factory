@@ -694,45 +694,30 @@ async fn scoped_legacy(
         .await)
 }
 
-fn domain_api() -> Router<PgPool> {
+fn legacy_api() -> Router<PgPool> {
     Router::new()
-        .route("/api/tickets", get(list_tickets))
-        .route("/api/tickets/{code}", get(get_ticket))
-        .route("/api/people", get(people::list_people))
-        .route("/api/components", get(people::list_components))
+        .route("/api/tickets", get(list_tickets).post(create_ticket))
+        .route("/api/tickets/{code}", get(get_ticket).patch(update_ticket))
         .route("/api/tickets/{code}/links", get(graph::ticket_links))
         .route("/api/tickets/{code}/history", get(ticket_history))
+        .route("/api/tickets/{code}/fields", post(people::set_fields))
+        .route("/api/tickets/{code}/estimate", put(plan::put_estimate))
+        .route("/api/tickets/{code}/wsjf", put(plan::put_wsjf))
         .route("/api/tickets/{code}/plan", get(plan::get_ticket_plan))
-        .route("/api/scopes", get(plan::list_scopes))
+        .route(
+            "/api/scopes",
+            get(plan::list_scopes).post(plan::create_scope),
+        )
+        .route("/api/scopes/{root}", put(plan::update_scope))
         .route("/api/plan/{root}", get(plan::get_plan))
+        .route("/api/plan/{root}/baseline", post(plan::approve))
         .route("/api/plan/{root}/fever", get(plan::get_fever))
         .route("/api/next", get(plan::next))
         .route("/api/backlog", get(plan::backlog))
-        .route("/api/meetings", get(meetings::list))
-        .route(meetings::VISIBLE_SERIES_PATH, get(meetings::visible_series))
-        .route(meetings::TICKETS_PATH, get(meetings::tickets))
-        .route("/api/graph", get(graph_view::get_graph))
-        .route("/api/delivery-graph", get(delivery_graph::get))
-        .route("/api/projects", get(list_projects))
-        .route("/api/ticket-page", get(query::get_ticket_page))
-        .route("/api/ticket-stats", get(query::get_ticket_stats))
-        .route("/api/document-page", get(query::get_document_page))
-        .route("/api/documents", get(list_documents))
-        .route("/api/documents/{*path}", get(documents::get_document))
-        .route("/api/meetings/{series}/{occurrence}", get(meetings::detail))
-        .route("/api/tickets/{code}/estimate", put(plan::put_estimate))
-        .route("/api/tickets/{code}/wsjf", put(plan::put_wsjf))
-        .route("/api/scopes", post(plan::create_scope))
-        .route("/api/scopes/{root}", put(plan::update_scope))
-        .route("/api/plan/{root}/baseline", post(plan::approve))
-}
-
-fn legacy_api() -> Router<PgPool> {
-    domain_api()
-        .route("/api/tickets", post(create_ticket))
-        .route("/api/tickets/{code}", patch(update_ticket))
-        .route("/api/tickets/{code}/fields", post(people::set_fields))
-        .route("/api/people", post(people::create_person))
+        .route(
+            "/api/people",
+            get(people::list_people).post(people::create_person),
+        )
         .route(
             "/api/people/logins",
             get(logins::list_logins).post(logins::bind_login),
@@ -741,15 +726,22 @@ fn legacy_api() -> Router<PgPool> {
             "/api/people/logins/{handle}/retire",
             post(logins::retire_login),
         )
-        .route("/api/components", post(people::create_component))
+        .route(
+            "/api/components",
+            get(people::list_components).post(people::create_component),
+        )
         .route(
             meetings::SERIES_PATH,
             get(meetings::bound_series).put(meetings::put_series_manifest),
         )
         .route("/api/meeting-series/{series}", put(meetings::put_series))
+        .route("/api/meetings", get(meetings::list))
+        .route(meetings::VISIBLE_SERIES_PATH, get(meetings::visible_series))
+        .route(meetings::TICKETS_PATH, get(meetings::tickets))
         .route(
             "/api/meetings/{series}/{occurrence}",
-            put(meetings::put).layer(DefaultBodyLimit::max(meetings::BODY_LIMIT)),
+            get(meetings::detail)
+                .merge(put(meetings::put).layer(DefaultBodyLimit::max(meetings::BODY_LIMIT))),
         )
         .route(
             "/api/meetings/{series}/{occurrence}/private-transcripts",
@@ -760,6 +752,8 @@ fn legacy_api() -> Router<PgPool> {
             transcripts::EMBEDDING_PATH,
             patch(transcripts::set_private_embedding),
         )
+        .route("/api/graph", get(graph_view::get_graph))
+        .route("/api/delivery-graph", get(delivery_graph::get))
         .route(
             delivery_graph::IMPORT_PATH,
             post(delivery_graph::import).layer(DefaultBodyLimit::max(delivery_graph::IMPORT_LIMIT)),
@@ -767,11 +761,17 @@ fn legacy_api() -> Router<PgPool> {
         .route("/api/edges", post(graph::create_edge))
         .route("/api/edges/{id}/confirm", post(graph::confirm_edge))
         .route("/api/edges/{id}/close", post(graph::close_edge))
+        .route("/api/projects", get(list_projects))
+        .route("/api/ticket-page", get(query::get_ticket_page))
+        .route("/api/ticket-stats", get(query::get_ticket_stats))
+        .route("/api/document-page", get(query::get_document_page))
+        .route("/api/documents", get(list_documents))
         // The static sync path takes precedence over the {*path} template: documents live under docs/, no sync path among them.
         .route(
             "/api/documents/sync",
             post(documents::sync).layer(DefaultBodyLimit::max(documents::SYNC_LIMIT)),
         )
+        .route("/api/documents/{*path}", get(documents::get_document))
         .route("/api/mailbox/exchange", post(mailbox::exchange))
         .route("/api/mailbox/exchange-user", post(mailbox::exchange_user))
         .route("/api/mailbox/keys", get(mailbox::list_keys))
@@ -795,26 +795,21 @@ fn build_app(db: PgPool, callers: callers::Callers, legacy: Router<PgPool>) -> R
             post(ontology::apply_circle_policy)
                 .layer(DefaultBodyLimit::max(ontology::EDIT_BODY_LIMIT)),
         )
-        .route(property_graph::PATH, get(property_graph::get))
         .route(graph_events::PATH, get(graph_events::get))
-        .route(graph_records::NODES_PATH, post(graph_records::create_node))
-        .route(graph_records::NODE_PATH, patch(graph_records::patch_node))
-        .route(graph_records::WRITE_PATH, post(graph_records::write_graph))
-        .route(graph::EDGE_BY_ID_PATH, post(graph::create_edge_by_id))
-        .route(graph::EDGE_PATH, patch(graph::close_edge_by_id))
-        .route(meeting_grants::PATH, post(meeting_grants::set))
-        .merge(legacy);
-    serve_api(db, callers, api)
-}
-
-fn serve_api(db: PgPool, callers: callers::Callers, api: Router<PgPool>) -> Router {
-    let api = api
         .route(datalog::READ_PATH, post(datalog::read))
         .route(datalog::WRITE_PATH, post(datalog::write))
         .route(
             datalog::PATH,
             post(datalog::execute).layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
         )
+        .route(property_graph::PATH, get(property_graph::get))
+        .route(graph_records::NODES_PATH, post(graph_records::create_node))
+        .route(graph_records::NODE_PATH, patch(graph_records::patch_node))
+        .route(graph_records::WRITE_PATH, post(graph_records::write_graph))
+        .route(graph::EDGE_BY_ID_PATH, post(graph::create_edge_by_id))
+        .route(graph::EDGE_PATH, patch(graph::close_edge_by_id))
+        .route(meeting_grants::PATH, post(meeting_grants::set))
+        .merge(legacy)
         .route_layer(axum::middleware::from_fn_with_state(
             callers,
             callers::require,
@@ -944,11 +939,8 @@ async fn run() -> anyhow::Result<()> {
         scope_ready || policy_bootstrap,
         "graph circle policy is missing or invalid"
     );
-    let native = migrations::native(&db).await?;
     if scope_ready {
-        if !native {
-            seed::sync_scoped_ticket_readiness(&db).await?;
-        }
+        seed::sync_scoped_ticket_readiness(&db).await?;
         // Scope plans are recomputed every 5 s from the plan.dirty queue and at 00:05 installation local time, as the
         // plan service actor (migration 1038).
         plan::spawn(db.clone());
@@ -959,17 +951,6 @@ async fn run() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("bind {addr}"))?;
     tracing::info!(%addr, version = env!("CARGO_PKG_VERSION"), "hub listening");
-    if native {
-        // Only mount converted adapters. External synchronization stays offline.
-        let reads = domain_api().route_layer(axum::middleware::from_fn_with_state(
-            db.clone(),
-            scoped_legacy,
-        ));
-        axum::serve(listener, serve_api(db, callers, reads))
-            .with_graceful_shutdown(shutdown())
-            .await?;
-        return Ok(());
-    }
     let restate = jira_sprint_sync::serve(&db).await?;
     let hub = axum::serve(listener, app(db, callers)).with_graceful_shutdown(shutdown());
     if let Some((listener, restate)) = restate {
@@ -1002,11 +983,10 @@ fn main() {
             {
                 [] => run().await,
                 ["migrate"] => migrations::run(migrations::Action::Apply).await,
-                ["migrate", "--native-copy"] => migrations::run(migrations::Action::NativeCopy).await,
                 ["migrate", "--adopt"] => migrations::run(migrations::Action::Adopt).await,
                 ["migrate", "--local-demo"] => migrations::run(migrations::Action::LocalDemo).await,
                 other => Err(anyhow::anyhow!(
-                    "unknown command {other:?}: expected none, `migrate`, `migrate --native-copy`, `migrate --adopt`, or `migrate --local-demo`"
+                    "unknown command {other:?}: expected none, `migrate`, `migrate --adopt`, or `migrate --local-demo`"
                 )),
             }
         });

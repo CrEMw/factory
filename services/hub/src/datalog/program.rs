@@ -289,8 +289,9 @@ pub(super) async fn catalog(tx: &mut Tx) -> anyhow::Result<Vocab> {
         }
         // Write authority is checked against the selected fact audience by RLS at write time.
         vocab.0.push(Pred {
-            // Negative IDs have no persisted facts.
-            input: row.id < 0,
+            // Negative IDs have no facts. A managed predicate has a view over its tables or only rules.
+            input: row.id < 0 || (row.managed && !clauses.is_empty()),
+            view: row.id > 0 && row.managed && clauses.is_empty(),
             id: row.id,
             name: row.name,
             places,
@@ -565,7 +566,6 @@ pub(super) async fn apply_program(tx: &mut Tx, actor: &Actor, program: &str) -> 
     };
     let mut result = json!({"statements":count,"private":private});
     if let Some(Stmt::Ask { mut body, pos }) = question {
-        publish_objects(tx).await?;
         let vocab = catalog(tx)
             .await
             .map_err(|_| Error::new("Invalid catalog"))?;
@@ -605,25 +605,6 @@ pub(super) async fn apply_program(tx: &mut Tx, actor: &Actor, program: &str) -> 
         result.as_object_mut().expect("write result").extend(rows);
     }
     Ok(result)
-}
-
-/// Stored facts follow changed objects at the end of the transaction. The final query needs them now.
-/// A converted copy has no source tables: its objects are facts already.
-pub(super) async fn converted(tx: &mut Tx) -> Result<bool> {
-    sqlx::query_scalar("select to_regclass('datalog.graph_dirty') is null")
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(db_error)
-}
-
-async fn publish_objects(tx: &mut Tx) -> Result<()> {
-    if !converted(tx).await? {
-        sqlx::query("set constraints datalog.flush_graph immediate")
-            .execute(&mut **tx)
-            .await
-            .map_err(db_error)?;
-    }
-    Ok(())
 }
 
 /// The facts that move a handoff on. Withdrawing it from the queue claims it, so only one worker sends it.
@@ -1070,7 +1051,7 @@ pub(super) async fn lock(tx: &mut Tx, circle: &str) -> Result<()> {
 
 // Owner-only seed. The source schema and all rules use the ordinary Datalog compiler.
 #[tracing::instrument(name = "datalog.refresh_graph", skip_all)]
-pub(crate) async fn refresh_graph(tx: &mut Tx) -> anyhow::Result<u64> {
+pub(crate) async fn refresh_graph(tx: &mut Tx) -> anyhow::Result<()> {
     let circle: String = sqlx::query_scalar("select id from graph.circle where home")
         .fetch_one(&mut **tx)
         .await?;
@@ -1114,14 +1095,11 @@ pub(crate) async fn refresh_graph(tx: &mut Tx) -> anyhow::Result<u64> {
         .await?;
     let valid: bool = sqlx::query_scalar(
         "select not exists(select from datalog.predicate where managed and writer_circle<>$1)
-         and not exists(select name from datalog.graph_input except select name from datalog.predicate where managed)")
+         and not exists(select from datalog.predicate p where managed and to_regclass('datalog.'||name) is null
+             and not exists(select from datalog.clause where predicate=p.id))")
        .bind(&circle).fetch_one(&mut **tx).await?;
     anyhow::ensure!(valid, "graph catalog does not match the installation");
     schema::build(catalog(tx).await?)
         .map_err(|_| anyhow::anyhow!("invalid generated graph schema"))?;
-
-    let changes: i64 = sqlx::query_scalar("select datalog.reconcile_graph()")
-        .fetch_one(&mut **tx)
-        .await?;
-    Ok(changes.try_into()?)
+    Ok(())
 }

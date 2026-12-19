@@ -735,17 +735,12 @@ async fn write_plan(
 ) -> anyhow::Result<()> {
     let root = l.scope.root_seq;
     let baseline = l.baseline.as_ref().map(|b| b.0);
-    let native: bool = sqlx::query_scalar(
-        "select exists(select from pg_class where oid='plan.current'::regclass and relkind='v')",
-    )
-    .fetch_one(&mut *conn)
-    .await?;
-    sqlx::query(&format!(
+    sqlx::query(
         "insert into plan.current (root_seq, input_hash, algo_version, computed_at, today, baseline_id, result) \
-         values ($1, $2, $3, now(), $4, $5, $6) {}",
-        if native {""} else {"on conflict (account, root_seq) do update set \
+         values ($1, $2, $3, now(), $4, $5, $6) on conflict (account, root_seq) do update set \
          input_hash = excluded.input_hash, algo_version = excluded.algo_version, computed_at = now(), \
-         today = excluded.today, baseline_id = excluded.baseline_id, result = excluded.result"}))
+         today = excluded.today, baseline_id = excluded.baseline_id, result = excluded.result",
+    )
     .bind(root)
     .bind(hash)
     .bind(CCPM_ALGO_VERSION as i32)
@@ -778,12 +773,13 @@ async fn write_plan(
         } else {
             vec![]
         };
-        sqlx::query(&format!(
-        "insert into plan.fever_point (root_seq, day, buffer_key, baseline_id, kind, chain_complete_pct, \
-             consumed_pct, zone, flags) values ($1, $2, $3, $4, $5, $6, $7, $8, $9) {}",
-        if native {""} else {"on conflict (account, root_seq, day, buffer_key) do update set baseline_id = excluded.baseline_id, \
+        sqlx::query(
+            "insert into plan.fever_point (root_seq, day, buffer_key, baseline_id, kind, chain_complete_pct, \
+             consumed_pct, zone, flags) values ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+             on conflict (account, root_seq, day, buffer_key) do update set baseline_id = excluded.baseline_id, \
              kind = excluded.kind, chain_complete_pct = excluded.chain_complete_pct, \
-             consumed_pct = excluded.consumed_pct, zone = excluded.zone, flags = excluded.flags"}))
+             consumed_pct = excluded.consumed_pct, zone = excluded.zone, flags = excluded.flags",
+        )
         .bind(root)
         .bind(today)
         .bind(&b.key)

@@ -27,11 +27,11 @@ const REFERENCES: &str = "select jsonb_build_object(
         union all select 'handoff',node_id,to_jsonb(t)-'node_id' from graph.handoff_event t
         union all select 'audit',meeting_id,to_jsonb(t)-'meeting_id' from graph.meeting_write_grant_audit t
     ) x left join public.named n on n.id=x.id),
-    'journal',(select count(*) from datalog.event),
+    'journal',(select count(*) from datalog.event where not coalesce(starts_with(source_key,'legacy:graph:'),false)),
     'constraints',(select jsonb_agg(jsonb_build_array(conrelid::regclass,conname,pg_get_constraintdef(oid),convalidated) order by conrelid::regclass::text,conname)
-        from pg_constraint where connamespace='graph'::regnamespace and pg_get_constraintdef(oid) !~ 'scope_id' and conname<>'circle_id_check'),
+        from pg_constraint where connamespace='graph'::regnamespace and pg_get_constraintdef(oid) !~ 'scope_id' and conname not in ('circle_id_check','record_change')),
     'triggers',(select jsonb_agg(jsonb_build_array(tgrelid::regclass,tgname,pg_get_triggerdef(oid),tgenabled) order by tgrelid::regclass::text,tgname)
-        from pg_trigger where not tgisinternal and tgname not in ('check_circle_node_collision','bind_circle_node','check_team_name','mark_handoff_proof')))";
+        from pg_trigger where not tgisinternal and tgname not in ('check_circle_node_collision','bind_circle_node','check_team_name','record_change') and pg_get_triggerdef(oid) !~ 'datalog.(mark|flush)_graph'))";
 
 async fn facts(owner: &PgPool, name: &str) -> Value {
     sqlx::query_scalar("select coalesce(jsonb_agg(f.args order by f.id),'[]') from datalog.fact f join datalog.predicate p on p.id=f.predicate where p.name=$1")
@@ -175,14 +175,13 @@ async fn one_counter_numbers_every_object() -> anyhow::Result<()> {
     .fetch_one(&owner)
     .await?;
     assert!(roster);
-    let (wrong, stale, changed): (i64, i64, i64) = sqlx::query_as(&format!(
+    let (wrong, stale): (i64, i64) = sqlx::query_as(&format!(
         "select ({collisions}) + (select count(*) from graph.ticket where node_id<>ticket_seq),
-            (select count(*) from graph.node where kind='meeting_action' and key<>'meeting:'||meeting_parent_id||':action'),
-            datalog.reconcile_graph()"
+            (select count(*) from graph.node where kind='meeting_action' and key<>'meeting:'||meeting_parent_id||':action')"
     ))
     .fetch_one(&owner)
     .await?;
-    assert_eq!((wrong, stale, changed), (0, 0, 0));
+    assert_eq!((wrong, stale), (0, 0));
     assert_eq!(facts(&owner, "acme_owner").await, json!([["2", "alice"]]));
     assert_eq!(facts(&owner, "acme_topic").await, json!([["2"]]));
     assert_eq!(facts(&owner, "acme_about").await, json!([["2", 2]]));

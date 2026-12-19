@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use axum::http::StatusCode;
 use dl::{Lit, Stmt, Term, Val, Vocab};
 
-use super::program::{Error, Result, converted};
+use super::program::{Error, Result};
 use super::{Actor, Tx, db_error};
 use crate::{AppError, graph};
 
@@ -72,12 +72,6 @@ pub(super) async fn write(
     facts: Vec<(Stmt, &Option<String>)>,
 ) -> Result<New> {
     let mut new = New::new();
-    if !facts.is_empty() && converted(tx).await? {
-        return Err(Error(
-            StatusCode::FORBIDDEN,
-            "Tickets and links are read-only in a converted copy".into(),
-        ));
-    }
     let mut tickets = BTreeMap::<String, (Option<&str>, Vec<(String, String, bool)>)>::new();
     let mut links = vec![];
     for (statement, circle) in facts {

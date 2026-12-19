@@ -152,15 +152,9 @@ async fn scoped_capture_backfill_rehearsal() -> anyhow::Result<()> {
     )
     .execute(&mut *tx)
     .await?;
-    assert!(super::rehearsal_pg_tests::refresh(&mut tx).await? > 0);
-    assert_eq!(super::rehearsal_pg_tests::refresh(&mut tx).await?, 0);
-    sqlx::raw_sql("savepoint before_cutover; set local hub.native_copy='isolated'")
-        .execute(&mut *tx)
-        .await?;
-    sqlx::raw_sql(include_str!("native.sql"))
-        .execute(&mut *tx)
-        .await?;
-    sqlx::raw_sql("set local search_path=pg_catalog,datalog,pg_temp")
+    program::refresh_graph(&mut tx).await?;
+    // A change of a part reaches only those who see the part.
+    sqlx::raw_sql("update graph.meeting_capture set embedding=null")
         .execute(&mut *tx)
         .await?;
     sqlx::raw_sql("set local role hub; set local hub.actor_kind='human';")
@@ -198,15 +192,18 @@ async fn scoped_capture_backfill_rehearsal() -> anyhow::Result<()> {
         assert_eq!(events, parts);
     }
     sqlx::raw_sql(
-        "rollback to before_cutover; reset role;set local hub.actor='fixture';set local hub.actor_kind='seed';
+        "reset role;set local hub.actor='fixture';set local hub.actor_kind='seed';
         update graph.meeting_series set readers=array['alice'] where series='planning';
         set local role hub;set local hub.actor='user:bob';set local hub.actor_kind='human';",
     )
     .execute(&mut *tx)
     .await?;
     let hidden: bool = sqlx::query_scalar(
-         "select not exists(select from datalog.event where source_key like 'legacy:graph:capture:%')
-          and not exists(select from datalog.fact where source_key like 'legacy:graph:capture:%')").fetch_one(&mut *tx).await?;
+        "select not exists(table datalog.hub_capture) and not exists(select from datalog.event
+          join datalog.predicate p on p.id=predicate where p.name='hub_capture' and event.kind='fact')",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
     assert!(hidden);
     tx.rollback().await?;
     db.close().await;

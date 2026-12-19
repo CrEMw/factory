@@ -123,8 +123,7 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
     )
     .execute(&mut *tx)
     .await?;
-    assert_eq!(refresh(&mut tx).await?, 20); // three tickets with a title and a project, and two confirmed edges
-    assert_eq!(refresh(&mut tx).await?, 0);
+    program::refresh_graph(&mut tx).await?;
     sqlx::raw_sql(
         "set local jit=off;
          insert into graph.node_kind(kind,circle_labels,writer_circle) values
@@ -135,7 +134,6 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
     )
     .execute(&mut *tx)
     .await?;
-    refresh(&mut tx).await?;
     for (actor, paths) in [("user:alice", 3), ("user:bob", 1)] {
         sqlx::raw_sql("set local role hub; set local hub.actor_kind='human';")
             .execute(&mut *tx)
@@ -208,8 +206,6 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
     sqlx::raw_sql("reset role; set local hub.actor='fixture'; set local hub.actor_kind='seed';")
         .execute(&mut *tx)
         .await?;
-
-    assert_eq!(refresh(&mut tx).await?, 0);
     tx.rollback().await?;
     // Exercise the real seed hook and committed journal through the authenticated reader.
     let seeds = crate::seed::Seeds {
@@ -255,9 +251,10 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
         let count: i64 = sqlx::query_scalar("select count(*) from datalog.event")
             .fetch_one(&owner)
             .await?;
-        assert_eq!(count, before + 2);
+        // One change of a ticket invalidates each of its nine predicates. A repeated value changes nothing.
+        assert_eq!(count, before + 9);
     }
-    // A transient value must never reach the journal, even on a committed batch.
+    // A batch invalidates each predicate once, and a rolled back one none.
     sqlx::raw_sql(
         "begin; set local hub.actor='fixture'; set local hub.actor_kind='seed';
          update public.tickets set status='open' where code='b';
@@ -272,28 +269,7 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
     let count: i64 = sqlx::query_scalar("select count(*) from datalog.event")
         .fetch_one(&owner)
         .await?;
-    assert_eq!(count, before + 2);
-
-    // Independent source writers must not erase one another's committed changes.
-    let pool = &owner;
-    let change = |code: &'static str| async move {
-        let mut tx = pool.begin().await?;
-        sqlx::raw_sql("set local hub.actor='fixture'; set local hub.actor_kind='seed'")
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("update public.tickets set status='open' where code=$1")
-            .bind(code)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await
-    };
-    tokio::try_join!(change("a"), change("b"))?;
-    let mut tx = owner.begin().await?;
-    sqlx::raw_sql("set local hub.actor='fixture'; set local hub.actor_kind='seed'")
-        .execute(&mut *tx)
-        .await?;
-    assert_eq!(refresh(&mut tx).await?, 0);
-    tx.rollback().await?;
+    assert_eq!(count, before + 18);
     // A verified delivery edge is still immutable when the operator classifies it.
     sqlx::raw_sql(r#"begin;
         set local hub.actor='seed:delivery'; set local hub.actor_kind='seed';
@@ -323,15 +299,9 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
         end $$;
         rollback;"#).execute(&owner).await?;
     let mut tx = owner.begin().await?;
-    sqlx::raw_sql("set local hub.native_copy='isolated'; set local hub.actor='fixture'; set local hub.actor_kind='seed'")
-        .execute(&mut *tx).await?;
-    sqlx::raw_sql(include_str!("native.sql"))
-        .execute(&mut *tx)
-        .await?;
     sqlx::raw_sql("set local role hub; set local hub.actor='user:alice'; set local hub.actor_kind='agent';set local jit=off;set local statement_timeout='5s';set local search_path=pg_catalog,datalog,pg_temp")
         .execute(&mut *tx).await?;
     let vocab = program::catalog(&mut tx).await?;
-    assert!(!vocab.0.iter().any(|p| p.name.starts_with("internal_")));
     let live = program::ask(&mut tx, &vocab, "?- hub_status(X,Y).", 100)
         .await
         .unwrap();
@@ -345,12 +315,6 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
     .await
     .unwrap();
     assert_eq!(mine["rows"].as_array().unwrap().len(), 3);
-    let internal: i64 = sqlx::query_scalar(
-        "select count(*) from datalog.fact where starts_with(source_key,'legacy:internal:')",
-    )
-    .fetch_one(&mut *tx)
-    .await?;
-    assert_eq!(internal, 0);
     tx.commit().await?;
     check_plan(&hub, &db, &owner).await?;
     for (user, total) in [("alice", 3), ("bob", 2)] {
@@ -404,7 +368,7 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
         (r#"ticket("fake")@"home"."#, false),
         (
             r#"ticket(T)@"home". hub_title(T,"x"). hub_project(T,"demo")."#,
-            false,
+            true,
         ),
         (r#"work(X)@"home" :- ticket(X)."#, true),
         // A circle can use the name of a relation for its own predicate.
@@ -435,7 +399,7 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
     )
     .await;
     assert_eq!(status, 200, "{result}");
-    assert_eq!(result["rows"].as_array().unwrap().len(), 3);
+    assert_eq!(result["rows"].as_array().unwrap().len(), 4);
     let (status, result) = crate::scoped_domain_pg_tests::call(
         &hub,"alice","agent","POST",super::PATH,
         serde_json::json!({"operation":"query","request":{"query":"{ changeCursor factoryNote { id } }"}})
@@ -452,21 +416,6 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
         .execute(&admin)
         .await?;
     Ok(())
-}
-
-pub(super) async fn refresh(tx: &mut Tx) -> anyhow::Result<u64> {
-    let changed = program::refresh_graph(tx).await?;
-    let identical: bool = sqlx::query_scalar(
-        "with loaded as (
-      select predicate,args,circle_labels,writer_circle,private_owner,source_key from datalog.fact
-      where starts_with(source_key,'legacy:graph:'))
-      select not exists ((table datalog.graph_rows except all table loaded) union all
-                         (table loaded except all table datalog.graph_rows))",
-    )
-    .fetch_one(&mut **tx)
-    .await?;
-    assert!(identical);
-    Ok(changed)
 }
 
 #[tokio::test]
@@ -486,7 +435,7 @@ async fn tickets_and_links_are_written_as_facts() -> anyhow::Result<()> {
     sqlx::raw_sql("set local hub.actor='fixture';set local hub.actor_kind='seed'")
         .execute(&mut *tx)
         .await?;
-    refresh(&mut tx).await?;
+    program::refresh_graph(&mut tx).await?;
     tx.commit().await?;
     let send = |who, path, program: &str| {
         call(&hub, who, "agent", "POST", path, json!({"program":program}))
@@ -633,7 +582,7 @@ async fn tickets_and_links_are_written_as_facts() -> anyhow::Result<()> {
 
 #[tokio::test]
 #[ignore = "needs Aspire PostgreSQL"]
-async fn owner_dispatch_survives_conversion() -> anyhow::Result<()> {
+async fn owner_moves_a_handoff_on() -> anyhow::Result<()> {
     use crate::scoped_domain_pg_tests::{call, fixture};
     use serde_json::json;
     let (admin, database, owner, db, hub) = fixture("dispatch").await;
@@ -658,7 +607,7 @@ async fn owner_dispatch_survives_conversion() -> anyhow::Result<()> {
     sqlx::raw_sql("set local hub.actor='fixture';set local hub.actor_kind='seed'")
         .execute(&mut *tx)
         .await?;
-    refresh(&mut tx).await?;
+    program::refresh_graph(&mut tx).await?;
     tx.commit().await?;
     let read = |who| {
         call(
@@ -700,12 +649,6 @@ async fn owner_dispatch_survives_conversion() -> anyhow::Result<()> {
     assert_eq!(codes, [200, 409], "{a:?} {b:?}");
     assert_eq!(read("alice").await.1["rows"][0][1], "dispatching");
     assert_eq!(write("alice", "delivered", "other", "proof").await.0, 409);
-    let mut tx = owner.begin().await?;
-    sqlx::raw_sql("set local hub.native_copy='isolated';set local hub.actor='fixture';set local hub.actor_kind='seed'").execute(&mut *tx).await?;
-    sqlx::raw_sql(include_str!("native.sql"))
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
     assert_eq!(write("alice", "claim", "to", "").await.0, 409);
     for step in ["accepted", "delivered", "acknowledged"] {
         for _ in 0..2 {
@@ -761,9 +704,11 @@ async fn check_plan(
     let replay = call(hub, "alice", "human", "PUT", path, input).await;
     assert_eq!(replay.0, 200, "{replay:?}");
     assert_eq!(
-        sqlx::query_scalar::<_, i64>("select count(*) from plan.ticket_estimate")
-            .fetch_one(owner)
-            .await?,
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from plan.ticket_estimate where valid_to is null"
+        )
+        .fetch_one(owner)
+        .await?,
         1
     );
     let today = chrono::Utc::now().date_naive();
@@ -801,14 +746,6 @@ async fn check_plan(
     assert_eq!(status, 201, "{result}");
     let (status, result) = call(hub, "alice", "human", "PUT", path, json!({"effort_sp":5})).await;
     assert_eq!(status, 200, "{result}");
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>(
-            "select count(*) from plan.ticket_estimate where valid_to is not null"
-        )
-        .fetch_one(owner)
-        .await?,
-        1
-    );
     assert!(crate::plan::recompute_dirty(db, today).await? > 0);
     assert_eq!(crate::plan::recompute_dirty(db, today).await?, 0);
     assert_eq!(query().await.1["rows"], json!([[180]]));

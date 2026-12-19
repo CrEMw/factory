@@ -601,12 +601,6 @@ async fn native_programs_use_the_readers_facts_even_for_rules_and_events() {
 #[tokio::test]
 #[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
 async fn circle_owner_controls_only_their_team() {
-    for native in [false, true] {
-        check_team_ownership(native).await;
-    }
-}
-
-async fn check_team_ownership(native: bool) {
     let (admin, database, owner, db, hub) = fixture("owners").await;
     sqlx::raw_sql(
         "insert into graph.circle (id,home) values ('home',true);
@@ -616,16 +610,6 @@ async fn check_team_ownership(native: bool) {
     .execute(&owner)
     .await
     .unwrap();
-    if native {
-        let mut tx = owner.begin().await.unwrap();
-        sqlx::raw_sql("set local hub.native_copy='isolated';set local hub.actor='fixture'; set local hub.actor_kind='seed'")
-        .execute(&mut *tx).await.unwrap();
-        sqlx::raw_sql(include_str!("native.sql"))
-            .execute(&mut *tx)
-            .await
-            .unwrap();
-        tx.commit().await.unwrap();
-    }
     let write = |user: &'static str, program: &str| {
         call(
             &hub,
@@ -793,29 +777,27 @@ async fn check_team_ownership(native: bool) {
     // Nor the ID of a circle that they do not see.
     let leak = write("bob", r#"leak(X)@"other" :- memo(X)@"team"."#).await;
     assert!(leak.1.to_string().contains("Hidden dependency"), "{leak:?}");
-    if !native {
-        // A converted copy has a view here. An agent does not see the roster of a circle that its owner closed to agents.
-        sqlx::query("update graph.circle_member set is_owner=true,can_write=true,agent_read=false where circle='home' and principal='user:bob'")
-        .execute(&owner)
-        .await
-        .unwrap();
-        let home = r#"?- hub_member(U,"home")."#;
-        assert_eq!(read("bob", home).await.1["rows"], json!([]));
-        let human = call(
-            &hub,
-            "bob",
-            "human",
-            "POST",
-            super::READ_PATH,
-            json!({"program":home}),
-        )
-        .await;
-        assert_eq!(
-            human.1["rows"],
-            json!([["user:alice"], ["user:bob"]]),
-            "{human:?}"
-        );
-    }
+    // An agent does not see the roster of a circle that its owner closed to agents.
+    sqlx::query("update graph.circle_member set is_owner=true,can_write=true,agent_read=false where circle='home' and principal='user:bob'")
+    .execute(&owner)
+    .await
+    .unwrap();
+    let home = r#"?- hub_member(U,"home")."#;
+    assert_eq!(read("bob", home).await.1["rows"], json!([]));
+    let human = call(
+        &hub,
+        "bob",
+        "human",
+        "POST",
+        super::READ_PATH,
+        json!({"program":home}),
+    )
+    .await;
+    assert_eq!(
+        human.1["rows"],
+        json!([["user:alice"], ["user:bob"]]),
+        "{human:?}"
+    );
     let write = |user, circle: &str, program: &str| {
         call(
             &hub,

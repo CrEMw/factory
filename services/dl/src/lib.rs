@@ -1273,6 +1273,8 @@ pub struct Pred {
     pub partial: bool,
     /// Its facts come with each ask (decl … input): none are kept, SQL reads it empty.
     pub input: bool,
+    /// Its facts are the rows of a view with its name: columns c0, c1, … and the circle and owner of a fact.
+    pub view: bool,
     pub clauses: Vec<Clause>,
 }
 
@@ -2459,7 +2461,8 @@ pub fn order(body: &[Lit], known: &HashSet<String>, rule: &dyn Fn(&str) -> bool)
         out.push(l.clone());
     };
     flush(&mut out, &mut wait, &mut bound);
-    // Next the positive literal with the most places known, a base one before a rule: a rule then gets asked with
+    // Next a positive literal that shares a known variable, so that nothing is multiplied by a constant's matches.
+    // Of those the one with the most places known, a base one before a rule: a rule then gets asked with
     // all that can be known (magic sets), as Soufflé's SIPS does; ties as written.
     let mut todo: Vec<&Lit> = body.iter().filter(|l| !l.negated && !is_op(l)).collect();
     while !todo.is_empty() {
@@ -2472,10 +2475,12 @@ pub fn order(body: &[Lit], known: &HashSet<String>, rule: &dyn Fn(&str) -> bool)
                 })
                 .count()
         };
+        let joined = |l: &Lit| vars_of(l).any(|x| bound.contains(x));
         let i = (0..todo.len())
             .max_by_key(|&i| {
                 let k = known(todo[i]);
                 (
+                    joined(todo[i]),
                     k,
                     usize::from(k > 0 && !rule(&todo[i].pred)),
                     usize::MAX - i,

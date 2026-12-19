@@ -1,7 +1,7 @@
 //! The SQL generator: a query against the rules (the dialect is crate dl), turned into one SQL statement.
 //! Postgres computes: rules become CTEs, recursion WITH RECURSIVE, a known value is pushed in by magic sets.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::*;
 /// A query as one SQL statement, run in the asker's transaction: RLS decides what each base predicate gives.
@@ -17,6 +17,7 @@ struct Gen<'a> {
     v: &'a Vocab,
     places: &'a HashMap<String, usize>,
     binds: Vec<serde_json::Value>,
+    views: BTreeSet<String>,
     error: Option<&'static str>,
 }
 
@@ -95,6 +96,20 @@ impl Gen<'_> {
             .strip_prefix(STORED)
             .and_then(|_| self.v.get(base(&l.pred)))
         {
+            Some(p) if p.view => {
+                self.views.insert(p.name.clone());
+                (
+                    Some(format!("{} {t}", quote(&format!("'v'{}", p.name)))),
+                    circle
+                        .then(|| format!("{t}.private_owner is null"))
+                        .into_iter()
+                        .collect(),
+                    (0..p.places.len())
+                        .map(|j| format!("({t}.c{j})"))
+                        .chain(circle.then(|| format!("to_jsonb({t}.writer_circle)")))
+                        .collect(),
+                )
+            }
             // An input predicate's facts come with each ask elsewhere: here it has none.
             // A private fact belongs to its author, so it has no circle.
             Some(p) => (
@@ -492,6 +507,7 @@ fn to_sql(
         v,
         places,
         binds: vec![],
+        views: BTreeSet::new(),
         error: None,
     };
     let mut ctes = vec![];
@@ -638,6 +654,18 @@ fn to_sql(
         .iter()
         .map(|x| canon.get(x).cloned().ok_or("unbound result variable"))
         .collect::<Result<Vec<_>, _>>()?;
+    // Each view is read once, also by a recursion that would read it every round. Its name is an identifier.
+    let views = g.views.iter().map(|name| {
+        let cte = quote(&format!("'v'{name}"));
+        let places: String = (0..v.get(name).map_or(0, |p| p.places.len()))
+            .map(|j| format!("c{j} jsonb, "))
+            .collect();
+        format!(
+            "{cte} as materialized (select * from datalog.view_rows('{name}') \
+             as v({places}writer_circle text, private_owner text))"
+        )
+    });
+    let ctes: Vec<String> = views.chain(ctes).collect();
     let text = format!(
         "{}select coalesce(jsonb_agg(r), '[]') from (select distinct jsonb_build_array({}) as r{}{} order by r limit {}) q",
         if ctes.is_empty() {
@@ -1059,6 +1087,12 @@ mod tests {
             (q.vars, &q.binds[0]),
             (vec!["Y".to_string()], &serde_json::json!("a"))
         );
+        // A constant in the other literal does not make it first: that would ask from every row it matches.
+        let tagged = sql(
+            "r(X, Y) :- edge(X, \"b\", Y).\nr(X, Z) :- r(X, Y), edge(Y, \"b\", Z).\ndecl edge(a: any, rel: string, b: any).",
+            "?- r(\"a\", Y).",
+        );
+        assert!(!tagged.text.contains("r'bb"), "{}", tagged.text);
         // A chain, asked from either end: the asked value walks it, the exit clause ends it.
         let rtc = sql(
             "r(X, Y) :- depends(X, Y).\nr(X, Y) :- depends(X, Z), r(Z, Y).",

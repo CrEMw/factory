@@ -336,7 +336,7 @@ pub(crate) async fn advance(
     properties: Properties,
 ) -> Result<NodeRecord, AppError> {
     let mut tx = begin(db, actor).await?;
-    let result = advance_in(&mut tx, actor, id, Value::Object(properties), None).await?;
+    let result = advance_in(&mut tx, actor, id, Value::Object(properties)).await?;
     tx.commit().await.map_err(db_error)?;
     Ok(result)
 }
@@ -372,12 +372,10 @@ pub(crate) async fn dispatch(
         .execute(&mut **tx)
         .await?;
     let found: Vec<(String, String)> = sqlx::query_as(
-        "select n.id::text, r.writer_circle from datalog.dispatch_rows r join graph.node n
-         on r.source_key='legacy:graph:dispatch:'||n.id
-         where r.args->>0=$1 and r.private_owner=$2
-           and r.args->>2=$3 and graph.writable(n.circle_labels,n.writer_circle)
-           and graph.fact_visible(r.circle_labels)
-           and (select count(*) from datalog.dispatch_rows x where x.source_key=r.source_key)=1",
+        "select n.id::text, r.writer_circle from datalog.hub_dispatch r join graph.node n on graph.short_id(n.id)=$1
+         where r.c0=to_jsonb($1) and r.private_owner=$2
+           and r.c2=to_jsonb($3) and graph.writable(n.circle_labels,n.writer_circle)
+           and (select count(*) from datalog.hub_dispatch x where x.c0=r.c0)=1",
     )
     .bind(id)
     .bind(&actor.id)
@@ -391,15 +389,7 @@ pub(crate) async fn dispatch(
         .bind(circle)
         .execute(&mut **tx)
         .await?;
-    let native:bool=sqlx::query_scalar("select to_regprocedure('datalog.advance_dispatch(bigint,text,text,text,jsonb)') is not null").fetch_one(&mut **tx).await?;
-    advance_in(
-        tx,
-        actor,
-        id,
-        input,
-        native.then_some((destination, circle)),
-    )
-    .await?;
+    advance_in(tx, actor, id, input).await?;
     Ok(())
 }
 
@@ -408,7 +398,6 @@ async fn advance_in(
     actor: &Actor,
     id: &str,
     value: Value,
-    native: Option<(&str, &str)>,
 ) -> Result<NodeRecord, AppError> {
     let change: Change =
         serde_json::from_value(value.clone()).map_err(|_| bad("invalid handoff transition"))?;
@@ -454,11 +443,11 @@ async fn advance_in(
         return Err(bad("invalid or unauthorized transition evidence"));
     }
     let (kind, from, to) = change.transition.step();
-    let (h, work_ticket, labels, writer, current): (i64,i64,Option<Vec<String>>,Option<String>,String) = sqlx::query_as(&format!(
+    let (h, work_ticket, labels, writer, current): (i64,i64,Option<Vec<String>>,Option<String>,String) = sqlx::query_as(
         "select n.id,n.work_ticket,n.circle_labels,n.writer_circle,o.state from graph.node n join graph.handoff_outbox o on o.node_id=n.id \
          where n.account=public.instance_account() and n.work_owner=$1 and n.retired_at is null \
            and n.id::text=$2 \
-           and graph.writable(n.circle_labels,n.writer_circle) {}",if native.is_none() {"for update of o"} else {""}))
+           and graph.writable(n.circle_labels,n.writer_circle) for update of o")
         .bind(&actor.id).bind(id).fetch_optional(&mut **tx).await.map_err(db_error)?
         .ok_or(AppError::Client(StatusCode::NOT_FOUND, "writable handoff not found"))?;
     let prior: Option<Value> = sqlx::query_scalar(
@@ -484,18 +473,6 @@ async fn advance_in(
     } else {
         return Err(conflict("handoff is not in the required delivery state"));
     };
-    if let Some((destination, circle)) = native {
-        sqlx::query("select datalog.advance_dispatch($1,$2,$3,$4,$5)")
-            .bind(h)
-            .bind(destination)
-            .bind(circle)
-            .bind(kind)
-            .bind(Json(value))
-            .execute(&mut **tx)
-            .await
-            .map_err(db_error)?;
-        return read(tx, h).await;
-    }
     let anchor = Anchor {
         id: work_ticket,
         project: String::new(),
