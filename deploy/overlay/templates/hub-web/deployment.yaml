@@ -3,7 +3,8 @@ spec:
   replicas: '{{= ternary 2 1 .Values.applicationHA }}'
   strategy:
     rollingUpdate:
-      maxUnavailable: 0
+      # Two replicas on distinct hosts: free one host first, so a rollout needs no spare node.
+      maxUnavailable: '{{= ternary 1 0 .Values.applicationHA }}'
   template:
     spec:
       nodeSelector: '{{=- toYaml .Values.nodeSelector | nindent 8 }}{{ include "hub.placement" (list . "hub-web") }}'

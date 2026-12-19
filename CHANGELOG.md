@@ -6,6 +6,11 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+### Fixed
+
+- With `applicationHA: true`, a rolling update of hub and hub-web no longer needs a third eligible node.
+  One old replica stops first and the other one serves until the new pod is ready.
+
 ## [0.24.0] - 2026-12-19
 
 ### Added
