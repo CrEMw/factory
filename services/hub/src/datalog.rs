@@ -261,6 +261,11 @@ async fn run(tx: &mut Tx, sql: dl::Sql) -> Result<(Vec<String>, Vec<Vec<Value>>)
     for bind in sql.binds {
         query = query.bind(bind);
     }
+    // The planner cannot estimate row security: it expects a row or two and would compare every pair of rows.
+    sqlx::query("set local enable_nestloop=off")
+        .execute(&mut **tx)
+        .await
+        .map_err(db_error)?;
     let rows = query
         .fetch_one(&mut **tx)
         .instrument(telemetry::db_span("evaluate Datalog"))

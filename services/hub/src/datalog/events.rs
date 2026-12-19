@@ -1,4 +1,5 @@
 //! Commit-ordered invalidations. Only send the predicate and operation, never a private tuple.
+//! Facts have their own journal. Tickets, links and other objects are in the journal of the graph.
 use async_graphql::{
     Error, Value,
     dynamic::{
@@ -17,15 +18,17 @@ pub(super) struct Feed {
     pub db: PgPool,
     pub actor: Actor,
     pub vocab: Vocab,
-    pub start: (Vec<u8>, i64),
+    pub start: (Vec<u8>, (i64, i64)),
 }
 
-pub(super) async fn position(tx: &mut Tx) -> sqlx::Result<(Vec<u8>, i64)> {
-    sqlx::query_as(
-        "select secret,coalesce((select max(id) from datalog.event),0) from graph.event_cursor_key",
+pub(super) async fn position(tx: &mut Tx) -> sqlx::Result<(Vec<u8>, (i64, i64))> {
+    let (secret, facts, objects) = sqlx::query_as(
+        "select secret,coalesce((select max(id) from datalog.event),0),
+            coalesce((select max(delivery_position) from graph.event),0) from graph.event_cursor_key",
     )
     .fetch_one(&mut **tx)
-    .await
+    .await?;
+    Ok((secret, (facts, objects)))
 }
 
 pub(super) fn cursor_field() -> Field {
@@ -47,7 +50,12 @@ pub(super) fn change_type() -> Object {
         .fold(Object::new("Change"), |obj, name| {
             obj.field(Field::new(
                 name,
-                TypeRef::named_nn(TypeRef::STRING),
+                // A changed object belongs to many predicates and names none.
+                if name == "predicate" {
+                    TypeRef::named(TypeRef::STRING)
+                } else {
+                    TypeRef::named_nn(TypeRef::STRING)
+                },
                 move |ctx| {
                     FieldFuture::new(async move {
                         Ok(Some(Value::from_json(
@@ -63,26 +71,41 @@ async fn next_change(
     db: &PgPool,
     actor: &Actor,
     ids: Option<&[i64]>,
-    last: i64,
-) -> async_graphql::Result<(i64, String, String, String)> {
+    objects: bool,
+    last: (i64, i64),
+) -> async_graphql::Result<((i64, i64), Json)> {
     loop {
-        let mut tx = tx::begin_graph_snapshot(db, actor)
+        let mut tx = tx::begin_graph(db, actor)
             .await
             .map_err(|_| Error::new("Subscription access unavailable"))?;
-        let next = sqlx::query_as(
+        let next: Option<(i64, String, String, String)> = sqlx::query_as(
             "select e.id,p.name,e.kind,e.op from datalog.event e
              join datalog.predicate p on p.id=e.predicate
              where e.id > $1 and ($2::bigint[] is null or e.predicate=any($2))
              order by e.id limit 1",
         )
-        .bind(last)
+        .bind(last.0)
         .bind(ids)
         .fetch_optional(&mut *tx)
         .await
         .map_err(db_error)?;
+        let tail: i64 = if next.is_none() && objects {
+            sqlx::query_scalar("select graph.publish_events()")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db_error)?
+        } else {
+            0
+        };
         tx.commit().await.map_err(db_error)?;
-        if let Some(change) = next {
-            return Ok(change);
+        if let Some((id, predicate, kind, op)) = next {
+            let change = json!({"predicate": predicate, "kind": kind, "op": op});
+            return Ok(((id, last.1), change));
+        }
+        // One read brings every object up to date, so one change stands for all of them.
+        if tail > last.1 {
+            let change = json!({"predicate": null, "kind": "object", "op": "change"});
+            return Ok(((last.0, tail), change));
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
@@ -94,26 +117,45 @@ pub(super) fn subscription() -> Subscription {
             let feed = ctx.data::<Feed>()?;
             let cursor = DatalogCursor::new(&feed.start.0, &feed.actor)?;
             let last = match ctx.args.get("after").filter(|a| !a.is_null()) {
-                Some(a) => cursor.decode(a.string()?).map_err(|_| Error::new("Invalid change cursor"))?,
+                Some(a) => cursor
+                    .decode(a.string()?)
+                    .map_err(|_| Error::new("Invalid change cursor"))?,
                 None => feed.start.1,
             };
             let ids = match ctx.args.get("predicate").filter(|a| !a.is_null()) {
                 Some(p) => {
                     let ids = feed.vocab.needs(p.string()?);
-                    if ids.is_empty() { return Err(Error::new("Unknown predicate")); }
+                    if ids.is_empty() {
+                        return Err(Error::new("Unknown predicate"));
+                    }
                     Some(ids)
                 }
                 None => None,
             };
+            let objects = feed
+                .vocab
+                .0
+                .iter()
+                .any(|p| p.view && ids.as_ref().is_none_or(|ids| ids.contains(&p.id)));
             let state = (feed.db.clone(), feed.actor.clone(), cursor, ids, last);
-            Ok(futures_util::stream::try_unfold(state, |(db, actor, cursor, ids, last)| async move {
-                let (id, predicate, kind, op) = next_change(&db, &actor, ids.as_deref(), last).await?;
-                let change = json!({"predicate": predicate, "kind": kind, "op": op, "cursor": cursor.encode(id)?});
-                Ok(Some((FieldValue::owned_any(change), (db, actor, cursor, ids, id))))
-            }))
+            Ok(futures_util::stream::try_unfold(
+                state,
+                move |(db, actor, cursor, ids, last)| async move {
+                    let (last, mut change) =
+                        next_change(&db, &actor, ids.as_deref(), objects, last).await?;
+                    change["cursor"] = cursor.encode(last)?.into();
+                    Ok(Some((
+                        FieldValue::owned_any(change),
+                        (db, actor, cursor, ids, last),
+                    )))
+                },
+            ))
         })
     })
-    .argument(InputValue::new("predicate", TypeRef::named(TypeRef::STRING)))
+    .argument(InputValue::new(
+        "predicate",
+        TypeRef::named(TypeRef::STRING),
+    ))
     .argument(InputValue::new("after", TypeRef::named(TypeRef::STRING)));
     Subscription::new("Subscription").field(changes)
 }

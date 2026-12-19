@@ -69,10 +69,15 @@ async fn apply(hub: &Router, user: &str, program: &str, private: bool) -> (Statu
     .await
 }
 
-async fn first_change(hub: &Router, user: &str, cursor: &Value) -> Value {
+pub(super) async fn first_change(
+    hub: &Router,
+    user: &str,
+    predicate: &str,
+    cursor: &Value,
+) -> Value {
     let body = json!({"operation":"subscription","request":{
-        "query":"subscription($after:String!){ changes(predicate:\"home_total\", after:$after){predicate kind op cursor} }",
-        "variables":{"after":cursor}
+        "query":"subscription($name:String!,$after:String!){ changes(predicate:$name, after:$after){predicate kind op cursor} }",
+        "variables":{"name":predicate,"after":cursor}
     }});
     let request = Request::post(super::PATH)
         .header("authorization", format!("Bearer {WEB}"))
@@ -450,7 +455,7 @@ async fn native_programs_use_the_readers_facts_even_for_rules_and_events() {
         .await
         .unwrap();
     assert_eq!(count, 256);
-    let event = first_change(&hub, "bob", cursor).await;
+    let event = first_change(&hub, "bob", "home_total", cursor).await;
     assert_eq!(
         event["data"]["changes"]["predicate"], "home_segment",
         "{event}"
@@ -467,7 +472,7 @@ async fn native_programs_use_the_readers_facts_even_for_rules_and_events() {
         .unwrap()
         .decode(event["data"]["changes"]["cursor"].as_str().unwrap())
         .unwrap();
-    assert_eq!(delivered, first_shared);
+    assert_eq!(delivered.0, first_shared);
     let direct = send(
         &hub,
         "bob",
@@ -574,7 +579,7 @@ async fn native_programs_use_the_readers_facts_even_for_rules_and_events() {
     assert_eq!(result["statements"], 4);
     let count:i64=sqlx::query_scalar("select count(*) from datalog.event where kind='fact' and predicate=(select id from datalog.predicate where name='home_discussed')").fetch_one(&owner).await.unwrap();
     assert_eq!(count, 2);
-    let denied = first_change(&hub, "alice", cursor).await;
+    let denied = first_change(&hub, "alice", "home_total", cursor).await;
     assert!(denied["errors"].is_array(), "{denied}");
     sqlx::query("delete from graph.circle_member where principal='user:bob'")
         .execute(&owner)

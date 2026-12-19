@@ -657,13 +657,7 @@ fn to_sql(
     // Each view is read once, also by a recursion that would read it every round. Its name is an identifier.
     let views = g.views.iter().map(|name| {
         let cte = quote(&format!("'v'{name}"));
-        let places: String = (0..v.get(name).map_or(0, |p| p.places.len()))
-            .map(|j| format!("c{j} jsonb, "))
-            .collect();
-        format!(
-            "{cte} as materialized (select * from datalog.view_rows('{name}') \
-             as v({places}writer_circle text, private_owner text))"
-        )
+        format!("{cte} as materialized (table datalog.{})", quote(name))
     });
     let ctes: Vec<String> = views.chain(ctes).collect();
     let text = format!(

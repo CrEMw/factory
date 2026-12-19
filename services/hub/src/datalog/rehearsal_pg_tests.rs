@@ -229,6 +229,16 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
     }
     // A committed source change reaches the authenticated reader without re-seeding.
     let before = previous.unwrap().0;
+    let (_, result) = crate::scoped_domain_pg_tests::call(
+        &hub,
+        "alice",
+        "agent",
+        "POST",
+        super::PATH,
+        serde_json::json!({"operation":"query","request":{"query":"{ changeCursor }"}}),
+    )
+    .await;
+    let cursor = result["data"]["changeCursor"].clone();
     for _ in 0..2 {
         sqlx::raw_sql(
             "begin; set local hub.actor='fixture'; set local hub.actor_kind='seed';
@@ -251,25 +261,17 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
         let count: i64 = sqlx::query_scalar("select count(*) from datalog.event")
             .fetch_one(&owner)
             .await?;
-        // One change of a ticket invalidates each of its nine predicates. A repeated value changes nothing.
-        assert_eq!(count, before + 9);
+        // The journal of facts has only the facts of people.
+        assert_eq!(count, before);
     }
-    // A batch invalidates each predicate once, and a rolled back one none.
-    sqlx::raw_sql(
-        "begin; set local hub.actor='fixture'; set local hub.actor_kind='seed';
-         update public.tickets set status='open' where code='b';
-         update public.tickets set status='doing' where code='b';
-         commit;
-         begin; set local hub.actor='fixture'; set local hub.actor_kind='seed';
-         update public.tickets set status='open' where code='b';
-         rollback;",
-    )
-    .execute(&owner)
-    .await?;
-    let count: i64 = sqlx::query_scalar("select count(*) from datalog.event")
-        .fetch_one(&owner)
-        .await?;
-    assert_eq!(count, before + 18);
+    // The change wakes a reader of a rule over tickets or links, once for all objects.
+    let event = super::pg_tests::first_change(&hub, "alice", "hub_wsjf", &cursor).await;
+    let change = &event["data"]["changes"];
+    assert_eq!(
+        (&change["predicate"], &change["op"]),
+        (&Value::Null, &serde_json::json!("change")),
+        "{event}"
+    );
     // A verified delivery edge is still immutable when the operator classifies it.
     sqlx::raw_sql(r#"begin;
         set local hub.actor='seed:delivery'; set local hub.actor_kind='seed';

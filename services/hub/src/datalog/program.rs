@@ -289,8 +289,9 @@ pub(super) async fn catalog(tx: &mut Tx) -> anyhow::Result<Vocab> {
         }
         // Write authority is checked against the selected fact audience by RLS at write time.
         vocab.0.push(Pred {
-            // Negative IDs have no facts. A managed predicate has a view over its tables or only rules.
-            input: row.id < 0 || (row.managed && !clauses.is_empty()),
+            // Negative IDs have no persisted facts.
+            input: row.id < 0,
+            // A managed predicate has rules or a view over the source tables.
             view: row.id > 0 && row.managed && clauses.is_empty(),
             id: row.id,
             name: row.name,

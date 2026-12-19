@@ -223,10 +223,10 @@ vectors, properties, aliases and historical revisions stay with the source. Grap
 publishes the same declarations under `@datalog`. MCP writers change source facts only as
 described for tickets, links, circles and handoffs. Source rules are immutable. Use separately named native rules to extend them.
 
-A query sees every committed write at once. A commit that changes an object also adds one `change` entry to the journal for
-each predicate of that object, so a subscription with `changes(predicate:)` knows what to read again. The entry has no
-values, and a reader gets it only while the objects are visible. Requery after a policy change. Removing the seed does
-not turn off an existing managed catalog.
+A query sees every committed write at once. A subscription with `changes(predicate:)` also wakes when a visible object
+changes and the predicate reads objects. This entry has no predicate, kind `object` and operation `change`, and stands
+for all objects changed so far. It comes from the journal of the graph. Requery after a policy change. Removing the
+seed does not turn off an existing managed catalog.
 
 ## Planning and dispatch
 

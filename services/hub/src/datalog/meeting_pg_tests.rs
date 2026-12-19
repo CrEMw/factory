@@ -153,10 +153,6 @@ async fn scoped_capture_backfill_rehearsal() -> anyhow::Result<()> {
     .execute(&mut *tx)
     .await?;
     program::refresh_graph(&mut tx).await?;
-    // A change of a part reaches only those who see the part.
-    sqlx::raw_sql("update graph.meeting_capture set embedding=null")
-        .execute(&mut *tx)
-        .await?;
     sqlx::raw_sql("set local role hub; set local hub.actor_kind='human';")
         .execute(&mut *tx)
         .await?;
@@ -188,8 +184,6 @@ async fn scoped_capture_backfill_rehearsal() -> anyhow::Result<()> {
         .await
         .unwrap();
         assert_eq!(evidence["rows"].as_array().unwrap().len(), links);
-        let events:i64=sqlx::query_scalar("select count(*) from datalog.event e join datalog.predicate p on e.predicate=p.id where p.name='hub_capture' and e.kind='fact'").fetch_one(&mut *tx).await?;
-        assert_eq!(events, parts);
     }
     sqlx::raw_sql(
         "reset role;set local hub.actor='fixture';set local hub.actor_kind='seed';
@@ -198,12 +192,9 @@ async fn scoped_capture_backfill_rehearsal() -> anyhow::Result<()> {
     )
     .execute(&mut *tx)
     .await?;
-    let hidden: bool = sqlx::query_scalar(
-        "select not exists(table datalog.hub_capture) and not exists(select from datalog.event
-          join datalog.predicate p on p.id=predicate where p.name='hub_capture' and event.kind='fact')",
-    )
-    .fetch_one(&mut *tx)
-    .await?;
+    let hidden: bool = sqlx::query_scalar("select not exists(table datalog.hub_capture)")
+        .fetch_one(&mut *tx)
+        .await?;
     assert!(hidden);
     tx.rollback().await?;
     db.close().await;

@@ -249,8 +249,7 @@ A successful claim authorizes one send. The handoff is then no longer queued, so
 Record each next step as a fact: `hub_accepted("7re","<destination>","<receipt>").` with the provider receipt, then
 `hub_delivered` and `hub_acknowledged` with a distinct source reference each. `read_datalog` shows the same facts.
 Retry a step with the same program. The handoff keeps its circle, so these facts take no `@`. The outbox and transition evidence commit
-together. Converted copies retain proof in the handoff journal. They do not
-create separate evidence nodes. This adapter covers dispatch of existing work
+together. This adapter covers dispatch of existing work
 through acknowledgement. Queue creation, completion and release still depend
 on the original domain writer.
 
