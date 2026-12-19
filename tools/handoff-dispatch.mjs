@@ -1,20 +1,3 @@
-import { randomUUID } from 'node:crypto';
-
-const READ_HANDOFF = `query DispatchHandoff($id: ID!) {
-  node(id: $id) { id ... on Handoff { deliveryState } }
-  edges(node: $id, label: "handoff_destination", limit: 2) {
-    total
-    items {
-      from
-      ... on HandoffDestinationHandoffToWorkSessionEdge { target { sourceRef } }
-    }
-  }
-}`;
-
-const ADVANCE_HANDOFF = `mutation AdvanceHandoff($id: ID!, $input: UpdateNodeInput!) {
-  updateNode(id: $id, input: $input) { id ... on Handoff { deliveryState } }
-}`;
-
 const handoffId = /^[0-9A-HJKMNP-TV-Z]{1,27}$/i;
 const threadRef = /^codex:\/\/threads\/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/;
 const providerId = /^[a-zA-Z0-9:_.-]{1,128}$/;
@@ -29,24 +12,6 @@ function toolPayload(result) {
     return JSON.parse(text);
   } catch {
     return text;
-  }
-}
-
-function hubData(result, operation) {
-  const payload = toolPayload(result);
-  if (!payload?.data || payload.errors?.length) throw new Error(`Hub rejected handoff ${operation}`);
-  return payload.data;
-}
-
-async function advance(mutate, id, handoff, expected) {
-  const result = await mutate({
-    query: ADVANCE_HANDOFF,
-    variables: { id, input: { typedProperties: { handoff } } },
-    claim: { why: `Record handoff ${handoff.transition} for ${id}.` }
-  });
-  const { updateNode } = hubData(result, handoff.transition);
-  if (updateNode?.id !== id || updateNode.deliveryState !== expected) {
-    throw new Error(`Hub did not confirm handoff ${handoff.transition}`);
   }
 }
 
@@ -78,25 +43,37 @@ function evidenceFrom(snapshot, threadId, prompt, acknowledgement) {
   };
 }
 
-export async function dispatchHandoff(id, { query, mutate, send, read }) {
+export async function dispatchHandoff(id, { read_datalog, write_datalog, send, read }) {
   if (typeof id !== 'string' || !handoffId.test(id)) throw new Error('A canonical Hub handoff ID is required');
-  const { node, edges } = hubData(await query({ query: READ_HANDOFF, variables: { id } }), 'read');
-  if (node?.id?.toLowerCase() !== id.toLowerCase() || !states.has(node.deliveryState)) {
-    throw new Error('Hub handoff is unavailable');
+  id = id.toLowerCase();
+  const result = toolPayload(await read_datalog({
+    program: `?- hub_dispatch(${JSON.stringify(id)},State,Destination,_).`
+  }));
+  if (result?.truncated !== false || result.rows?.length !== 1 || !Array.isArray(result.rows[0])) {
+    throw new Error('Hub handoff destination is unavailable');
   }
-  id = node.id;
-  let state = node.deliveryState;
+  let [[state, destination]] = result.rows;
+  const threadId = typeof destination === 'string' && threadRef.exec(destination)?.[1];
+  if (!states.has(state) || !threadId) {
+    throw new Error('Hub handoff destination is unavailable');
+  }
   if (['acknowledged', 'completed', 'released'].includes(state)) return { id, state };
-
-  const edge = edges?.items?.[0];
-  const threadId = typeof edge?.target?.sourceRef === 'string' && threadRef.exec(edge.target.sourceRef)?.[1];
-  if (edges?.total !== 1 || edge?.from !== id || !threadId) throw new Error('Hub handoff destination is unavailable');
+  async function advance(transition, proof = '') {
+    const terms = (...values) => values.map(value => JSON.stringify(value)).join(',');
+    const reply = toolPayload(await write_datalog({
+      program: transition === 'claim' ? `retract hub_queued(${terms(id, destination)}).`
+        : `hub_${transition}(${terms(id, destination, proof)}).`
+    }));
+    if (reply?.statements !== 1) {
+      throw new Error(`Hub did not confirm handoff ${transition}`);
+    }
+  }
   const marker = id.toLowerCase();
   const acknowledgement = `Hub handoff ${marker} acknowledged.`;
   const prompt = `Hub handoff ${marker}. Read it in Hub. Reply exactly "${acknowledgement}" to acknowledge.`;
 
   if (state === 'queued') {
-    await advance(mutate, id, { transition: 'claim', eventKey: `claim:${randomUUID()}` }, 'dispatching');
+    await advance('claim');
     state = 'dispatching';
     let receipt;
     try {
@@ -105,7 +82,7 @@ export async function dispatchHandoff(id, { query, mutate, send, read }) {
       // Transport failures leave the committed claim available for reconciliation.
     }
     if (receipt) {
-      await advance(mutate, id, { transition: 'accepted', eventKey: 'accepted', receipt }, 'accepted');
+      await advance('accepted', receipt);
       state = 'accepted';
     }
   }
@@ -113,16 +90,11 @@ export async function dispatchHandoff(id, { query, mutate, send, read }) {
   const snapshot = toolPayload(await read({ threadId, turnLimit: 10, maxOutputCharsPerItem: 256, includeOutputs: false }));
   const evidence = evidenceFrom(snapshot, threadId, prompt, acknowledgement);
   if (state !== 'delivered' && evidence.delivery) {
-    await advance(mutate, id, {
-      transition: 'delivered', eventKey: 'delivered', evidence: [{ kind: 'delivery', source_ref: evidence.delivery }]
-    }, 'delivered');
+    await advance('delivered', evidence.delivery);
     state = 'delivered';
   }
   if (state === 'delivered' && evidence.acknowledgement) {
-    await advance(mutate, id, {
-      transition: 'acknowledged', eventKey: 'acknowledged',
-      evidence: [{ kind: 'acknowledgement', source_ref: evidence.acknowledgement }]
-    }, 'acknowledged');
+    await advance('acknowledged', evidence.acknowledgement);
     state = 'acknowledged';
   }
   return { id, state };

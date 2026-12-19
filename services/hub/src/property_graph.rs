@@ -47,8 +47,7 @@ pub(crate) struct Filter {
 pub(crate) fn visible_nodes() -> String {
     format!(
         "with visible as materialized (
-    select n.*, case when graph.scoped() then n.scope_id::text else n.id::text end as public_id,
-        case when graph.scoped() then to_jsonb(n.scope_id) else to_jsonb(n.id) end as link_id
+    select n.*, n.id::text as public_id, to_jsonb(n.id) as link_id
     from graph.node n join graph.node_kind k using (account,kind)
     where n.account = public.instance_account() and n.retired_at is null
       and graph.visible(n.circle_labels) and graph.visible(k.circle_labels) and case n.kind
@@ -72,7 +71,7 @@ const PROJECTED: &str = "
         select coalesce(canonical.public_id, source.public_id)
         from visible source left join node_aliases a on a.source_id = source.id
         left join visible canonical on canonical.id = a.canonical_id
-        where source.public_id = $5 or source.id::text = $5
+        where source.id::text = $5
     ), $5::text) as id
 )";
 
@@ -106,7 +105,7 @@ fn nodes() -> String {
         )
       else n.key = $6 end)
 )
-, page as (select * from filtered order by case when graph.scoped() then public_id end, id limit $3 offset $4)
+, page as (select * from filtered order by id limit $3 offset $4)
 select (select count(*) from filtered), coalesce(jsonb_agg(jsonb_build_object(
     'id', n.public_id, 'label', n.kind,
     'name', coalesce(n.name, t.summary, {meeting_titles}, d.title, c.title, p.name, transcript.name, n.key),
@@ -123,7 +122,7 @@ select (select count(*) from filtered), coalesce(jsonb_agg(jsonb_build_object(
         {flow_fields}
         when d.path is not null then jsonb_build_object('repo', d.repo, 'path', d.path, 'role', d.role)
         else '{{}}'::jsonb end))
-) order by case when graph.scoped() then n.public_id end, n.id), '[]'::jsonb)
+) order by n.id), '[]'::jsonb)
 from page n
 left join graph.ticket gt on (gt.account, gt.node_id) = (n.account, n.id)
 left join public.tickets t on t.seq = gt.ticket_seq
@@ -144,7 +143,7 @@ fn edges() -> String {
     format!(
         "
 , links as (
-    select case when graph.scoped() then e.scope_id::text else e.id::text end as id,
+    select e.id::text as id,
         e.rel as label, coalesce(e.name, e.rel) as name, src.public_id as src, dst.public_id as dst,
         e.src_kind as from_label, e.dst_kind as to_label,
         {properties} as properties
@@ -171,14 +170,6 @@ select (select count(*) from filtered), coalesce(jsonb_agg(jsonb_build_object(
 pub(crate) fn valid_id(id: &str) -> bool {
     id.parse::<i64>()
         .is_ok_and(|value| value > 0 && value.to_string() == id)
-        || (id.len() == 36
-            && id.bytes().enumerate().all(|(index, byte)| {
-                if matches!(index, 8 | 13 | 18 | 23) {
-                    byte == b'-'
-                } else {
-                    byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()
-                }
-            }))
 }
 
 pub(crate) async fn get(

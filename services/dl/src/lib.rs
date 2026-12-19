@@ -16,6 +16,8 @@
 //!   (K, A) = min{K2, A2 : pick(A2, K2)}     min and max of tuples: the least in order, ties broken by what follows
 //!   hash(T, H), rnd(Seed, Key…, U), concat(A…, R), word_of(T, I, W), same(A, B)   builtins: given first, given back last
 //!   decl seed(s: number) input.             an input predicate has no stored facts
+//!   works_at("alice", "acme")@"team".       the circle that shares a fact; works_at(P, O)@C reads it. Such a literal is
+//!                                           the predicate works_at@ with the circle as one more place
 
 pub mod sql;
 pub use sql::{Sql, args_json, compile, lit_from_json};
@@ -118,6 +120,8 @@ pub struct Decl {
     pub writers: Option<String>,
     /// Its facts come with each ask, none are kept: SQL reads it empty.
     pub input: bool,
+    /// The circle that owns the predicate.
+    pub circle: Option<String>,
 }
 
 /// A predicate's place: its name and its type (TYPES or a predicate of one place); None: not declared.
@@ -193,6 +197,79 @@ pub fn inputs(l: &Lit) -> Option<usize> {
         p if ARITH.contains(&p) => 2,
         _ => return None,
     })
+}
+
+/// A literal's predicate, without the marks of its stored facts and its circle.
+pub fn base(pred: &str) -> &str {
+    let name = pred.strip_prefix(STORED).unwrap_or(pred);
+    name.strip_suffix('@').unwrap_or(name)
+}
+
+/// The circle a literal names: C of works_at(P, O)@C.
+pub fn circle_mut(l: &mut Lit) -> Option<&mut Term> {
+    l.pred.ends_with('@').then(|| l.args.last_mut())?
+}
+
+/// The literal without its circle, and the circle.
+pub fn take_circle(l: &mut Lit) -> Option<Term> {
+    l.pred = l.pred.strip_suffix('@')?.into();
+    l.arg_pos.pop();
+    l.args.pop()
+}
+
+/// Only a stored fact has a circle. A rule of one clause that only renames another predicate passes it on:
+/// ticket(T)@C reads kind(T, "ticket")@C.
+fn unfold(l: &Lit, v: &Vocab) -> Result<Lit, String> {
+    let mut l = l.clone();
+    for _ in 0..8 {
+        let Some(name) = l.pred.strip_suffix('@') else {
+            return Ok(l);
+        };
+        let Some(p) = v.get(name).filter(|p| !p.clauses.is_empty()) else {
+            return Ok(l);
+        };
+        let computed = || format!("{name} is a rule: what it computes has no circle");
+        let [Clause { head, body }] = &p.clauses[..] else {
+            return Err(computed());
+        };
+        let [of] = &body[..] else {
+            return Err(computed());
+        };
+        let times = |x: &str, l: &Lit| vars_of(l).filter(|y| *y == x).count();
+        let renames = !of.negated
+            && !is_op(of)
+            && !of.pred.ends_with('@')
+            && head.args.len() + 1 == l.args.len()
+            && head
+                .args
+                .iter()
+                .all(|t| var(t).is_some_and(|x| times(x, head) == 1))
+            && vars_of(of).all(|x| times(x, of) == 1);
+        if !renames {
+            return Err(computed());
+        }
+        let given = |t: &Term| match t {
+            Term::Var(_) => head
+                .args
+                .iter()
+                .position(|h| h == t)
+                .map_or(Term::Var("_".into()), |i| l.args[i].clone()),
+            value => value.clone(),
+        };
+        let args: Vec<Term> = of
+            .args
+            .iter()
+            .map(given)
+            .chain(l.args.last().cloned())
+            .collect();
+        l = Lit {
+            pred: format!("{}@", of.pred),
+            arg_pos: vec![l.pos; args.len()],
+            args,
+            ..l
+        };
+    }
+    Err("too many renaming rules".into())
 }
 
 /// An aggregate's name: count for count{}.
@@ -470,7 +547,7 @@ fn lex(src: &str) -> (Vec<(Tok, Pos)>, Vec<DlError>) {
             {
                 Some(s) => (Some(Tok::Sym(s)), 2),
                 None => match [
-                    "(", ")", ",", ".", "=", "<", ">", ":", "{", "}", "+", "-", "*", "/",
+                    "(", ")", ",", ".", "=", "<", ">", ":", "{", "}", "+", "-", "*", "/", "@",
                 ]
                 .iter()
                 .find(|s| s.starts_with(c))
@@ -575,7 +652,7 @@ impl Parser {
     }
     fn atom(&mut self, negated: bool) -> Result<Lit, DlError> {
         let (t, pos) = self.next();
-        let Tok::Ident(pred) = t else {
+        let Tok::Ident(mut pred) = t else {
             return err(
                 pos,
                 format!("expected a predicate (works_at), found {}", show(&t)),
@@ -603,6 +680,16 @@ impl Parser {
                 }
             } else {
                 self.next();
+            }
+            if self.peek() == &Tok::Sym("@") {
+                self.next();
+                let (circle, p) = self.term()?;
+                if !matches!(circle, Term::Var(_) | Term::Val(Val::Str(_))) {
+                    return err(p, "a circle is a string or a variable: @\"team\" or @C");
+                }
+                pred.push('@');
+                args.push(circle);
+                arg_pos.push(p);
             }
         }
         Ok(Lit {
@@ -893,6 +980,7 @@ impl Parser {
             readers: None,
             writers: None,
             input: false,
+            circle: None,
         };
         self.sym("(", &format!("after decl {}", d.name))?;
         loop {
@@ -919,6 +1007,13 @@ impl Parser {
                         ),
                     );
                 }
+            }
+        }
+        if self.peek() == &Tok::Sym("@") {
+            self.next();
+            match self.term()? {
+                (Term::Val(Val::Str(circle)), _) => d.circle = Some(circle),
+                (_, p) => return err(p, "a circle is a string: @\"team\""),
             }
         }
         loop {
@@ -1178,6 +1273,8 @@ pub struct Pred {
     pub partial: bool,
     /// Its facts come with each ask (decl … input): none are kept, SQL reads it empty.
     pub input: bool,
+    /// Its facts are the rows of a view with its name: columns c0, c1, … and the circle and owner of a fact.
+    pub view: bool,
     pub clauses: Vec<Clause>,
 }
 
@@ -1309,10 +1406,13 @@ impl Vocab {
                                     .args
                                     .iter()
                                     .position(|a| a == t && matches!(a, Term::Var(_)))?;
-                                if self.thing(&l.pred).is_some() && l.pred != p.name {
-                                    return Some(l.pred.clone());
+                                // A circle comes after the declared places and has no type.
+                                let name = base(&l.pred);
+                                let ty = out.get(name)?.get(j)?;
+                                if self.thing(name).is_some() && name != p.name {
+                                    return Some(name.into());
                                 }
-                                out.get(&l.pred)?.get(j)?.clone()
+                                ty.clone()
                             });
                         if let Some(ty) = ty {
                             found.push((p.name.clone(), i, ty));
@@ -1368,8 +1468,8 @@ impl Vocab {
                 .flat_map(|p| &p.clauses)
                 .flat_map(|c| deep(&c.body))
             {
-                if !is_op(l) && !names.contains(&l.pred.as_str()) {
-                    names.push(&l.pred);
+                if !is_op(l) && !names.contains(&base(&l.pred)) {
+                    names.push(base(&l.pred));
                 }
             }
             i += 1;
@@ -1565,7 +1665,7 @@ fn rule_types(
                 }
             }
             _ => {
-                let Some(pred) = v.get(l.pred.strip_prefix(STORED).unwrap_or(&l.pred)) else {
+                let Some(pred) = v.get(base(&l.pred)) else {
                     continue;
                 };
                 pred.places
@@ -1579,6 +1679,7 @@ fn rule_types(
                             _ => None,
                         }
                     })
+                    .chain(l.pred.ends_with('@').then_some(Some("string")))
                     .collect()
             }
         };
@@ -1624,11 +1725,11 @@ fn check_body(
         if is_op(l) {
             continue;
         }
-        let name = l.pred.strip_prefix(STORED).unwrap_or(&l.pred);
+        let name = base(&l.pred);
         let Some(arity) = v.get(name).filter(|p| !p.partial).map(|p| p.places.len()) else {
             let mut all: Vec<String> = v.0.iter().map(|p| p.name.clone()).collect();
             all.sort();
-            let n = near(&l.pred, &all);
+            let n = near(name, &all);
             let mean = if n.is_empty() {
                 String::new()
             } else {
@@ -1637,8 +1738,7 @@ fn check_body(
             errs.push(DlError {
                 pos: l.pos,
                 message: format!(
-                    "no predicate {}: {mean}there are {}",
-                    l.pred,
+                    "no predicate {name}: {mean}there are {}",
                     if all.is_empty() {
                         "none".into()
                     } else {
@@ -1648,15 +1748,19 @@ fn check_body(
             });
             continue;
         };
-        if l.args.len() != arity {
+        let given = l.args.len() - usize::from(l.pred.ends_with('@'));
+        if given != arity {
             errs.push(DlError {
                 pos: l.pos,
                 message: format!(
-                    "{} takes {arity} place{}, here {}",
-                    l.pred,
+                    "{name} takes {arity} place{}, here {given}",
                     if arity == 1 { "" } else { "s" },
-                    l.args.len()
                 ),
+            });
+        } else if let Err(message) = unfold(l, v) {
+            errs.push(DlError {
+                pos: l.pos,
+                message,
             });
         }
     }
@@ -2009,6 +2113,12 @@ pub fn check(stmts: &[Stmt], old: &Vocab, v: &Vocab) -> Result<(), Errs> {
         };
         let head = |h: &Lit, fact: bool| -> Result<&Pred, Errs> {
             gone(&h.pred, h.pos)?;
+            if h.pred.ends_with('@') {
+                return err(
+                    h.pos,
+                    "a circle is for a stored fact, not for a temporary one",
+                );
+            }
             if reserved(&h.pred) {
                 return err(
                     h.pos,
@@ -2080,7 +2190,7 @@ pub fn check(stmts: &[Stmt], old: &Vocab, v: &Vocab) -> Result<(), Errs> {
                         ground(&c.head)?;
                     } else {
                         for (l, _) in deep(&c.body) {
-                            gone(&l.pred, l.pos)?;
+                            gone(base(&l.pred), l.pos)?;
                         }
                         check_body(v, &c.body, Some(&c.head), &HashSet::new())?;
                     }
@@ -2108,7 +2218,7 @@ pub fn check(stmts: &[Stmt], old: &Vocab, v: &Vocab) -> Result<(), Errs> {
                 }
                 Stmt::Ask { body, pos } | Stmt::Constraint { body, pos } => {
                     for (l, _) in deep(body) {
-                        gone(&l.pred, l.pos)?;
+                        gone(base(&l.pred), l.pos)?;
                     }
                     check_body(v, body, None, &HashSet::new())?;
                     if matches!(s, Stmt::Constraint { .. }) {
@@ -2137,11 +2247,35 @@ pub fn check(stmts: &[Stmt], old: &Vocab, v: &Vocab) -> Result<(), Errs> {
     if !errs.is_empty() {
         return Err(Errs(errs));
     }
+    // unfold() knows the kept rules. One of this program computes its rows too.
+    for s in stmts {
+        let (Stmt::Clause(Clause { body, .. })
+        | Stmt::Ask { body, .. }
+        | Stmt::Constraint { body, .. }) = s
+        else {
+            continue;
+        };
+        if let Some((l, _)) = deep(body).into_iter().find(|(l, _)| {
+            l.pred.strip_suffix('@').is_some_and(|name| {
+                stmts.iter().any(
+                    |s| matches!(s, Stmt::Clause(c) if !c.body.is_empty() && c.head.pred == name),
+                )
+            })
+        }) {
+            return err(
+                l.pos,
+                format!(
+                    "{} is a rule: what it computes has no circle",
+                    base(&l.pred)
+                ),
+            );
+        }
+    }
     // A retracted predicate may not stay in use; rules that use each other go in one program.
     for (name, pos) in &retracted {
         if let Some((user, _)) = rules.iter().find(|(_, cs)| {
             cs.iter()
-                .any(|c| deep(&c.body).iter().any(|(l, _)| &l.pred == name))
+                .any(|c| deep(&c.body).iter().any(|(l, _)| base(&l.pred) == name))
         }) {
             errs.push(DlError { pos: *pos, message: format!("{name} is used by the rule {user}: retract or change {user} too, in this program") });
         }
@@ -2153,7 +2287,7 @@ pub fn check(stmts: &[Stmt], old: &Vocab, v: &Vocab) -> Result<(), Errs> {
         }
         if let Some(c) = constraints
             .iter()
-            .find(|c| deep(c).iter().any(|(l, _)| &l.pred == name))
+            .find(|c| deep(c).iter().any(|(l, _)| base(&l.pred) == name))
         {
             errs.push(DlError {
                 pos: *pos,
@@ -2327,7 +2461,8 @@ pub fn order(body: &[Lit], known: &HashSet<String>, rule: &dyn Fn(&str) -> bool)
         out.push(l.clone());
     };
     flush(&mut out, &mut wait, &mut bound);
-    // Next the positive literal with the most places known, a base one before a rule: a rule then gets asked with
+    // Next a positive literal that shares a known variable, so that nothing is multiplied by a constant's matches.
+    // Of those the one with the most places known, a base one before a rule: a rule then gets asked with
     // all that can be known (magic sets), as Soufflé's SIPS does; ties as written.
     let mut todo: Vec<&Lit> = body.iter().filter(|l| !l.negated && !is_op(l)).collect();
     while !todo.is_empty() {
@@ -2340,10 +2475,12 @@ pub fn order(body: &[Lit], known: &HashSet<String>, rule: &dyn Fn(&str) -> bool)
                 })
                 .count()
         };
+        let joined = |l: &Lit| vars_of(l).any(|x| bound.contains(x));
         let i = (0..todo.len())
             .max_by_key(|&i| {
                 let k = known(todo[i]);
                 (
+                    joined(todo[i]),
                     k,
                     usize::from(k > 0 && !rule(&todo[i].pred)),
                     usize::MAX - i,
@@ -2732,11 +2869,14 @@ pub fn print_lit(l: &Lit) -> String {
             _ => format!("{} = {}({})", t(&r[0]), l.pred, ts(x)),
         };
     }
+    let places = l.args.len() - usize::from(l.pred.ends_with('@'));
+    let circle = l.args[places..].iter().map(|c| format!("@{}", t(c)));
     format!(
-        "{}{}({})",
+        "{}{}({}){}",
         if l.negated { "not " } else { "" },
-        l.pred,
-        l.args.iter().map(t).collect::<Vec<_>>().join(", ")
+        l.pred.trim_end_matches('@'),
+        ts(&l.args[..places]),
+        circle.collect::<String>()
     )
 }
 

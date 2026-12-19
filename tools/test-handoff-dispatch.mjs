@@ -13,25 +13,25 @@ function fixture(initialState = 'queued') {
   const sent = [];
   const turns = [{ id: 'target-turn', items: [] }];
   const provider = {
-    query: async ({ query, variables }) => {
-      assert.match(query, /deliveryState/);
-      assert.equal(variables.id.toUpperCase(), id);
-      return envelope({ data: {
-        node: { id, deliveryState: state },
-        edges: { total: 1, items: [{ from: id, target: { sourceRef: `codex://threads/${threadId}` } }] }
-      } });
+    read_datalog: async ({ program }) => {
+      assert.equal(program, '?- hub_dispatch("7re",State,Destination,_).');
+      return envelope({ rows: [[state, `codex://threads/${threadId}`]], truncated: false });
     },
-    mutate: async ({ query, variables, claim }) => {
-      assert.match(query, /updateNode/);
-      assert.equal(variables.id, id);
-      assert.ok(claim.why);
-      const { handoff } = variables.input.typedProperties;
+    write_datalog: async ({ program, ...rest }) => {
+      assert.deepEqual(rest, {});
+      const [, name, args] = /^(retract hub_queued|hub_\w+)\((.*)\)\.$/.exec(program);
+      const transition = name === 'retract hub_queued' ? 'claim' : name.slice(4);
+      const [key, destination, detail] = JSON.parse(`[${args}]`);
+      assert.equal(key, id.toLowerCase());
+      assert.equal(destination, `codex://threads/${threadId}`);
+      const handoff = { transition, receipt: detail, evidence: [{ source_ref: detail,
+        kind: transition === 'delivered' ? 'delivery' : 'acknowledgement' }] };
       if (handoff.transition === 'claim' && state !== 'queued') {
         return envelope({ errors: [{ message: 'Conflict' }] });
       }
       transitions.push(handoff);
       state = handoff.transition === 'claim' ? 'dispatching' : handoff.transition;
-      return envelope({ data: { updateNode: { id, deliveryState: state } } });
+      return envelope({ statements: 1 });
     },
     async send(message) {
       assert.equal(message.threadId, threadId);
@@ -88,7 +88,7 @@ test('ambiguous send resumes without a resend and only exact native evidence adv
 
 test('unavailable claims and mismatched native destinations never authorize sending', async () => {
   const first = fixture();
-  first.provider.mutate = async () => envelope({ data: { updateNode: { id, deliveryState: 'queued' } } });
+  first.provider.write_datalog = async () => envelope({ statements: 0 });
   await assert.rejects(() => dispatchHandoff(id, first.provider), /claim/);
   assert.equal(first.sent.length, 0);
 

@@ -20,9 +20,9 @@ INSERT INTO graph.edge (src, src_kind, rel, dst, dst_kind)
       AND r.rel IN ('policy_link', 'policy_closed');
 UPDATE graph.edge SET valid_to = now(), closed_by = 'fixture', close_reason = 'removed' WHERE rel = 'policy_closed';
 SELECT set_config('fixture.node_id', (SELECT id::text FROM graph.node WHERE key = 'first'), true),
-    set_config('fixture.node_scope', (SELECT scope_id::text FROM graph.node WHERE key = 'second'), true),
-    set_config('fixture.edge_scope', (SELECT scope_id::text FROM graph.edge WHERE rel = 'policy_link'), true),
-    set_config('fixture.closed_scope', (SELECT scope_id::text FROM graph.edge WHERE rel = 'policy_closed'), true);
+    set_config('fixture.second_id', (SELECT id::text FROM graph.node WHERE key = 'second'), true),
+    set_config('fixture.edge_id', (SELECT id::text FROM graph.edge WHERE rel = 'policy_link'), true),
+    set_config('fixture.closed_id', (SELECT id::text FROM graph.edge WHERE rel = 'policy_closed'), true);
 
 SET LOCAL ROLE hub;
 DO $$ BEGIN
@@ -68,11 +68,11 @@ SELECT set_config('fixture.policy', jsonb_build_object(
     'memberships', '[{"circle":"review","userId":"policy-member","canWrite":true,"agentRead":true,"canSchema":false,"isOwner":false}]'::jsonb,
     'classifyNodes', jsonb_build_array(
         jsonb_build_object('recordId', current_setting('fixture.node_id'), 'circleLabels', ARRAY['review'], 'writerCircle', 'review'),
-        jsonb_build_object('recordId', current_setting('fixture.node_scope'), 'circleLabels', ARRAY['review'], 'writerCircle', 'review')
+        jsonb_build_object('recordId', current_setting('fixture.second_id'), 'circleLabels', ARRAY['review'], 'writerCircle', 'review')
     ),
     'classifyEdges', jsonb_build_array(
-        jsonb_build_object('recordId', current_setting('fixture.edge_scope'), 'circleLabels', ARRAY['review','main'], 'writerCircle', 'review'),
-        jsonb_build_object('recordId', current_setting('fixture.closed_scope'), 'circleLabels', ARRAY['review','main'], 'writerCircle', 'review')
+        jsonb_build_object('recordId', current_setting('fixture.edge_id'), 'circleLabels', ARRAY['review','main'], 'writerCircle', 'review'),
+        jsonb_build_object('recordId', current_setting('fixture.closed_id'), 'circleLabels', ARRAY['review','main'], 'writerCircle', 'review')
     )
 )::text, true);
 
@@ -117,8 +117,8 @@ DO $$ BEGIN
     IF (SELECT count(*) FROM graph.node) <> 2 OR (SELECT count(*) FROM graph.edge) <> 2
         OR (SELECT count(*) FROM graph.edge_v) <> 1
         OR NOT EXISTS (SELECT FROM graph.node WHERE id::text = current_setting('fixture.node_id'))
-        OR NOT EXISTS (SELECT FROM graph.edge WHERE scope_id::text = current_setting('fixture.edge_scope'))
-        OR NOT EXISTS (SELECT FROM graph.edge WHERE scope_id::text = current_setting('fixture.closed_scope') AND valid_to IS NOT NULL) THEN
+        OR NOT EXISTS (SELECT FROM graph.edge WHERE id::text = current_setting('fixture.edge_id'))
+        OR NOT EXISTS (SELECT FROM graph.edge WHERE id::text = current_setting('fixture.closed_id') AND valid_to IS NOT NULL) THEN
         RAISE EXCEPTION 'classification did not preserve stable IDs and quarantine unknown facts';
     END IF;
 END $$;

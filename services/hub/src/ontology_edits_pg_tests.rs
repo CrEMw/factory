@@ -385,7 +385,7 @@ async fn ontology_edits_require_independent_grants_and_isolate_circle_fields() {
     );
     let mut writer = editor(&runtime, "user:alice", "human").await;
     let (from, to, target_writable): (String, String, bool) = sqlx::query_as(
-        "select a.scope_id::text,b.scope_id::text,graph.writable(b.circle_labels,b.writer_circle)
+        "select a.id::text,b.id::text,graph.writable(b.circle_labels,b.writer_circle)
          from graph.node a, graph.node b where a.key='inside' and b.key='edge-root'",
     )
     .fetch_one(&mut *writer)

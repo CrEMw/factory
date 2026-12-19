@@ -1,7 +1,7 @@
 //! The SQL generator: a query against the rules (the dialect is crate dl), turned into one SQL statement.
 //! Postgres computes: rules become CTEs, recursion WITH RECURSIVE, a known value is pushed in by magic sets.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::*;
 /// A query as one SQL statement, run in the asker's transaction: RLS decides what each base predicate gives.
@@ -17,6 +17,7 @@ struct Gen<'a> {
     v: &'a Vocab,
     places: &'a HashMap<String, usize>,
     binds: Vec<serde_json::Value>,
+    views: BTreeSet<String>,
     error: Option<&'static str>,
 }
 
@@ -89,16 +90,38 @@ impl Gen<'_> {
                 );
             }
         }
-        match l.pred.strip_prefix(STORED).and_then(|n| self.v.get(n)) {
+        let circle = l.pred.ends_with('@');
+        match l
+            .pred
+            .strip_prefix(STORED)
+            .and_then(|_| self.v.get(base(&l.pred)))
+        {
+            Some(p) if p.view => {
+                self.views.insert(p.name.clone());
+                (
+                    Some(format!("{} {t}", quote(&format!("'v'{}", p.name)))),
+                    circle
+                        .then(|| format!("{t}.private_owner is null"))
+                        .into_iter()
+                        .collect(),
+                    (0..p.places.len())
+                        .map(|j| format!("({t}.c{j})"))
+                        .chain(circle.then(|| format!("to_jsonb({t}.writer_circle)")))
+                        .collect(),
+                )
+            }
             // An input predicate's facts come with each ask elsewhere: here it has none.
+            // A private fact belongs to its author, so it has no circle.
             Some(p) => (
                 Some(format!("fact {t}")),
                 [format!("{t}.predicate = {}", p.id)]
                     .into_iter()
                     .chain(p.input.then(|| "false".into()))
+                    .chain(circle.then(|| format!("{t}.private_owner is null")))
                     .collect(),
                 (0..p.places.len())
                     .map(|j| format!("({t}.args->{j})"))
+                    .chain(circle.then(|| format!("to_jsonb({t}.writer_circle)")))
                     .collect(),
             ),
             None => (
@@ -241,7 +264,7 @@ impl Gen<'_> {
                     a => {
                         let s = self.term(a, &canon);
                         // Use the indexed hash as a prefilter, then compare the full value.
-                        if stored && j < 2 {
+                        if stored && j < 2 && e.ends_with(&format!(".args->{j})")) {
                             own.push(format!("{t}.h{j} = {}", hash_of(&s)));
                         }
                         own.push(format!("{e} = {s}"));
@@ -470,6 +493,7 @@ fn lay(vals: Vec<String>, layout: Option<(usize, usize)>) -> Vec<String> {
 fn to_sql(
     prog: &HashMap<String, Vec<Clause>>,
     q: &[Lit],
+    written: &[Lit],
     places: &HashMap<String, usize>,
     v: &Vocab,
     limit: usize,
@@ -483,6 +507,7 @@ fn to_sql(
         v,
         places,
         binds: vec![],
+        views: BTreeSet::new(),
         error: None,
     };
     let mut ctes = vec![];
@@ -615,6 +640,13 @@ fn to_sql(
             }
         }
     }
+    // Columns come in the order the query names them, not in the order its literals are joined.
+    vars.sort_by_key(|x| {
+        deep(written)
+            .iter()
+            .flat_map(|(l, _)| vars_of(l))
+            .position(|v| v == x)
+    });
     if let Some(message) = g.error {
         return Err(message.into());
     }
@@ -622,6 +654,12 @@ fn to_sql(
         .iter()
         .map(|x| canon.get(x).cloned().ok_or("unbound result variable"))
         .collect::<Result<Vec<_>, _>>()?;
+    // Each view is read once, also by a recursion that would read it every round. Its name is an identifier.
+    let views = g.views.iter().map(|name| {
+        let cte = quote(&format!("'v'{name}"));
+        format!("{cte} as materialized (table datalog.{})", quote(name))
+    });
+    let ctes: Vec<String> = views.chain(ctes).collect();
     let text = format!(
         "{}select coalesce(jsonb_agg(r), '[]') from (select distinct jsonb_build_array({}) as r{}{} order by r limit {}) q",
         if ctes.is_empty() {
@@ -662,7 +700,30 @@ pub fn compile(
         check_body(v, body, head, &HashSet::new()).map_err(|_| "invalid or unavailable predicate")
     };
     check(body, None)?;
+    fn circles(body: &[Lit], v: &Vocab) -> Result<Vec<Lit>, String> {
+        body.iter()
+            .map(|l| {
+                let mut l = unfold(l, v)?;
+                l.body = circles(&l.body, v)?;
+                Ok(l)
+            })
+            .collect()
+    }
+    let written = body;
+    let body = &circles(body, v)?;
+    check(body, None)?;
     let goals: Vec<_> = deep(body).iter().map(|(l, _)| l.pred.clone()).collect();
+    // A rule that cannot pass a circle on stays as written, and the check below refuses it if the query needs it.
+    let rules: &HashMap<String, Vec<Clause>> = &rules
+        .iter()
+        .map(|(name, clauses)| {
+            let clauses = clauses.iter().map(|c| Clause {
+                head: c.head.clone(),
+                body: circles(&c.body, v).unwrap_or_else(|_| c.body.clone()),
+            });
+            (name.clone(), clauses.collect())
+        })
+        .collect();
     let reachable = strata(rules, &goals)?;
     let mut selected = HashMap::new();
     for name in reachable.into_iter().flatten() {
@@ -766,10 +827,10 @@ pub fn compile(
     }
     let rules = &split;
     let (prog, q) = magic(rules, body);
-    match to_sql(&prog, &q, &places, v, limit) {
+    match to_sql(&prog, &q, written, &places, v, limit) {
         Ok(s) => Ok(s),
         // Magic sets can break stratification the program had: then as written.
-        Err(_) => to_sql(rules, body, &places, v, limit),
+        Err(_) => to_sql(rules, body, written, &places, v, limit),
     }
 }
 
@@ -827,6 +888,7 @@ pub fn lit_from_json(pred: &str, negated: bool, args: &serde_json::Value) -> Lit
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     /// What there is: a program's declarations, facts' predicates and rules, as if kept.
     fn vocab(src: &str) -> Vocab {
@@ -889,6 +951,74 @@ mod tests {
         assert!(compile(&v.rules_map(), body, &v, 10).is_ok());
         v.0.retain(|p| p.name != "part");
         assert!(compile(&v.rules_map(), body, &v, 10).is_err());
+
+        let mut v = vocab("decl part(id: string). alias(X) :- part(X).");
+        let Stmt::Ask { body, .. } = &parse("?- alias(X)@C.").unwrap()[0] else {
+            panic!()
+        };
+        assert!(compile(&v.rules_map(), body, &v, 10).is_ok());
+        v.0.retain(|p| p.name != "part");
+        assert!(compile(&v.rules_map(), body, &v, 10).is_err());
+    }
+
+    #[test]
+    fn columns_come_in_the_order_the_query_names_them() {
+        let q = sql(
+            "idle(P) :- person(P).",
+            "?- A = B, person(B), person(C), A = \"a\".",
+        );
+        assert_eq!(q.vars, ["A", "B", "C"]);
+        let v = vocab("decl link(a: string, b: string). back(X,Y) :- link(Y,X).");
+        let Stmt::Ask { body, .. } = &parse("?- back(A,B)@C.").unwrap()[0] else {
+            panic!()
+        };
+        let q = compile(&v.rules_map(), body, &v, 10).unwrap();
+        assert_eq!(q.vars, ["A", "B", "C"]);
+    }
+
+    #[test]
+    fn a_circle_is_read_from_a_stored_fact_and_through_a_renaming_rule() {
+        let q = sql(
+            "idle(P) :- person(P).",
+            r#"?- person(P)@C, not team(P)@"ops"."#,
+        );
+        assert_eq!(q.vars, ["P", "C"]);
+        assert!(q.text.contains("a0.private_owner is null"));
+        assert!(q.text.contains("to_jsonb(b1.writer_circle) = $"));
+        // The circle is not a place, so it must not use the hash column of one.
+        assert!(!q.text.contains(".h1"));
+
+        let v = vocab(
+            r#"decl kind(x: string, k: string). ticket(T) :- kind(T, "ticket"). both(T) :- ticket(T), kind(T, _).
+               linked(X, Y) :- ticket(X)@C, ticket(Y)@C."#,
+        );
+        let run = |q: &str| {
+            let Stmt::Ask { body, .. } = &parse(q).unwrap()[0] else {
+                panic!()
+            };
+            compile(&v.rules_map(), body, &v, 10)
+        };
+        let q = run("?- ticket(T)@C.").unwrap();
+        assert_eq!(
+            (q.vars, q.binds),
+            (vec!["T".into(), "C".into()], vec![json!("ticket")])
+        );
+        assert!(
+            run("?- linked(X, Y).")
+                .unwrap()
+                .text
+                .contains("writer_circle")
+        );
+        assert!(run("?- both(T)@C.").is_err());
+        for bad in [
+            "?- both(T)@C.",
+            "?- ticket(T, X)@C.",
+            r#"tmp("a")@"ops". ?- tmp(X)."#,
+            "tmp(X) :- ticket(X). ?- tmp(X)@C.",
+            "?- ticket(T)@1.",
+        ] {
+            assert!(parse_check(bad, &v).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -951,6 +1081,12 @@ mod tests {
             (q.vars, &q.binds[0]),
             (vec!["Y".to_string()], &serde_json::json!("a"))
         );
+        // A constant in the other literal does not make it first: that would ask from every row it matches.
+        let tagged = sql(
+            "r(X, Y) :- edge(X, \"b\", Y).\nr(X, Z) :- r(X, Y), edge(Y, \"b\", Z).\ndecl edge(a: any, rel: string, b: any).",
+            "?- r(\"a\", Y).",
+        );
+        assert!(!tagged.text.contains("r'bb"), "{}", tagged.text);
         // A chain, asked from either end: the asked value walks it, the exit clause ends it.
         let rtc = sql(
             "r(X, Y) :- depends(X, Y).\nr(X, Y) :- depends(X, Z), r(Z, Y).",

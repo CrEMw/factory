@@ -1,5 +1,5 @@
 import { list, object, required, type DomainOperation } from '#lib/server/graphql-domain';
-import { decodeNodeLookupId } from '#lib/server/node-id';
+import { decodeNodeId } from '#lib/server/node-id';
 
 const circle = object('CirclePolicyCircle', { id: required('string'), home: required('boolean') });
 const parent = object('CirclePolicyParent', { child: required('string'), parent: required('string') });
@@ -27,7 +27,7 @@ export const circlePolicyCommands = {
     run({ expectedRevision, requestKey, policy }, context) {
       const { classifyNodes, classifyEdges, ...rest } = policy as Record<string, unknown>;
       const normalize = (entries: unknown) => Array.isArray(entries)
-        ? entries.map(({ recordId, ...entry }) => ({ ...entry, recordId: decodeNodeLookupId(recordId, true) }))
+        ? entries.map(({ recordId, ...entry }) => ({ ...entry, recordId: decodeNodeId(recordId) }))
         : entries;
       return context.request('POST', '/api/ontology/circle-policy', {
         expected_revision: expectedRevision, request_key: requestKey,

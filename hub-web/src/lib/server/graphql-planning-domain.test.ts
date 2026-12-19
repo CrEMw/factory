@@ -110,7 +110,7 @@ test('planner commands write inputs and generated reads share the planner score 
     }
   }` });
   assert.deepEqual(data(before), { graphCommand: { setWsjf: { costOfDelay: 26, effortSp: null, wsjf: null } } });
-  const view = '{ graphView(input: { backlog: { limit: 1 } }) { backlog { items { wsjf } } } node(id: "42") { ... on Ticket { wsjf } } }';
+  const view = '{ graphView(input: { backlog: { limit: 1 } }) { backlog { items { wsjf } } } node(id: "1a") { ... on Ticket { wsjf } } }';
   assert.deepEqual(data(await graphql({ schema, contextValue: ctx, source: view })), {
     graphView: { backlog: { items: [{ wsjf: null }] } }, node: { wsjf: null }
   });

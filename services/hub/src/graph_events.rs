@@ -68,6 +68,26 @@ impl LegacyPosition {
 }
 
 fn decode(key: &LessSafeKey, reader: &str, cursor: &str) -> Result<Position, AppError> {
+    let versioned = cursor.strip_prefix(CURSOR_PREFIX).is_some();
+    let plain = open(key, reader, cursor)?;
+    if !versioned {
+        return Ok(Position {
+            delivered: 0,
+            legacy: Some(LegacyPosition::decode(&plain)?),
+        });
+    }
+    let (delivered, legacy) = plain.split_at_checked(8).ok_or_else(invalid_cursor)?;
+    Ok(Position {
+        delivered: i64::from_be_bytes(delivered.try_into().map_err(|_| invalid_cursor())?),
+        legacy: legacy
+            .iter()
+            .any(|byte| *byte != 0)
+            .then(|| LegacyPosition::decode(legacy))
+            .transpose()?,
+    })
+}
+
+fn open(key: &LessSafeKey, reader: &str, cursor: &str) -> Result<Vec<u8>, AppError> {
     let versioned = cursor.strip_prefix(CURSOR_PREFIX);
     let mut bytes = URL_SAFE_NO_PAD
         .decode(versioned.unwrap_or(cursor))
@@ -83,22 +103,7 @@ fn decode(key: &LessSafeKey, reader: &str, cursor: &str) -> Result<Position, App
     let plain = key
         .open_in_place(nonce, Aad::from(aad.as_bytes()), data)
         .map_err(|_| invalid_cursor())?;
-
-    if versioned.is_none() {
-        return Ok(Position {
-            delivered: 0,
-            legacy: Some(LegacyPosition::decode(plain)?),
-        });
-    }
-    let (delivered, legacy) = plain.split_at_checked(8).ok_or_else(invalid_cursor)?;
-    Ok(Position {
-        delivered: i64::from_be_bytes(delivered.try_into().map_err(|_| invalid_cursor())?),
-        legacy: legacy
-            .iter()
-            .any(|byte| *byte != 0)
-            .then(|| LegacyPosition::decode(legacy))
-            .transpose()?,
-    })
+    Ok(plain.to_vec())
 }
 
 fn encode(
@@ -135,20 +140,19 @@ impl DatalogCursor {
         })
     }
 
-    pub(crate) fn encode(&self, delivered: i64) -> anyhow::Result<String> {
-        encode(
-            &self.key,
-            &self.reader,
-            &Position {
-                delivered,
-                legacy: None,
-            },
-            false,
-        )
+    /// The last delivered change of a fact and of an object.
+    pub(crate) fn encode(&self, at: (i64, i64)) -> anyhow::Result<String> {
+        let aad = format!("graph-events-v2\0{}", self.reader);
+        let data = [at.0.to_be_bytes(), at.1.to_be_bytes()].concat();
+        Ok(format!("{CURSOR_PREFIX}{}", seal(&self.key, &aad, data)?))
     }
 
-    pub(crate) fn decode(&self, cursor: &str) -> Result<i64, AppError> {
-        Ok(decode(&self.key, &self.reader, cursor)?.delivered)
+    pub(crate) fn decode(&self, cursor: &str) -> Result<(i64, i64), AppError> {
+        let plain: [u8; 16] = open(&self.key, &self.reader, cursor)?
+            .try_into()
+            .map_err(|_| invalid_cursor())?;
+        let at = u128::from_be_bytes(plain);
+        Ok(((at >> 64) as i64, at as i64))
     }
 }
 
@@ -310,7 +314,7 @@ mod pg_tests {
             meta: None,
         };
         let (seq, scoped_id): (i64, String) = sqlx::query_as(
-            "select t.seq, n.scope_id::text from public.tickets t \
+            "select t.seq, n.id::text from public.tickets t \
              join graph.ticket gt on gt.ticket_seq = t.seq \
              join graph.node n on (n.account, n.id) = (gt.account, gt.node_id) \
              where t.code = 'edge-source'",
@@ -461,7 +465,7 @@ mod pg_tests {
         let mut slow = owner.begin().await.unwrap();
         let late_id: String = sqlx::query_scalar(
             "insert into graph.node (kind,key,circle_labels,writer_circle)
-             values ('project','slow',array['home'],'home') returning scope_id::text",
+             values ('project','slow',array['home'],'home') returning id::text",
         )
         .fetch_one(&mut *slow)
         .await
@@ -496,7 +500,7 @@ mod pg_tests {
 
         let fast_id: String = sqlx::query_scalar(
             "insert into graph.node (kind,key,circle_labels,writer_circle)
-             values ('project','fast',array['home'],'home') returning scope_id::text",
+             values ('project','fast',array['home'],'home') returning id::text",
         )
         .fetch_one(&owner)
         .await
@@ -552,7 +556,7 @@ mod pg_tests {
 
         // An older server delivered the slow write first. Its cursor must still find fast.
         let (xid, id): (String, i64) =
-            sqlx::query_as("select e.xid::text,e.id from graph.event e join graph.node n on e.node_id=n.id where n.scope_id::text=$1")
+            sqlx::query_as("select e.xid::text,e.id from graph.event e join graph.node n on e.node_id=n.id where n.id::text=$1")
                 .bind(&late_id)
                 .fetch_one(&owner)
                 .await
@@ -605,7 +609,7 @@ mod pg_tests {
         );
         let denied = poll(&db, "outside", Some(&outside["cursor"]), 100).await;
         let project_id: String = sqlx::query_scalar(
-            "select scope_id::text from graph.node where (kind,key)=('project','sample')",
+            "select id::text from graph.node where (kind,key)=('project','sample')",
         )
         .fetch_one(&owner)
         .await
@@ -648,7 +652,7 @@ mod pg_tests {
         .unwrap();
         let transcript_id: String = sqlx::query_scalar(
             "update graph.node set circle_labels=array['meetings'],writer_circle='meetings'
-             where id=$1 returning scope_id::text",
+             where id=$1 returning id::text",
         )
         .bind(transcript_key)
         .fetch_one(&mut *writer)
@@ -711,12 +715,11 @@ mod pg_tests {
             .execute(&mut *worker)
             .await
             .unwrap();
-        let canonical: String =
-            sqlx::query_scalar("select scope_id::text from graph.node where id=$1")
-                .bind(teams_parts.iter().min().unwrap())
-                .fetch_one(&mut *worker)
-                .await
-                .unwrap();
+        let canonical: String = sqlx::query_scalar("select id::text from graph.node where id=$1")
+            .bind(teams_parts.iter().min().unwrap())
+            .fetch_one(&mut *worker)
+            .await
+            .unwrap();
         worker.commit().await.unwrap();
         let teams_events = poll(&db, "colleague", Some(&before_teams["cursor"]), 100).await;
         let transcript_events: Vec<_> = teams_events["items"]
@@ -776,7 +779,7 @@ mod pg_tests {
         .await
         .unwrap();
         let document_id: String = sqlx::query_scalar(
-            "select n.scope_id::text from graph.document d join graph.node n on n.id=d.node_id \
+            "select n.id::text from graph.document d join graph.node n on n.id=d.node_id \
              where (d.repo,d.path)=('acme/widget','docs/spec.md')",
         )
         .fetch_one(&owner)

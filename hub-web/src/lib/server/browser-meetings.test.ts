@@ -32,7 +32,7 @@ function fixture(reply: (url: URL) => Response) {
   return { fetchImpl, seen };
 }
 
-test('browser meeting lists execute one GraphQL operation and preserve filters and optional series', async () => {
+test('browser meeting lists preserve filters and optional series', async () => {
   const { fetchImpl, seen } = fixture(url => {
     if (url.pathname === '/api/ontology') return Response.json(ontology);
     if (url.pathname === '/api/meetings/series') return new Response(null, { status: 404 });
@@ -74,7 +74,7 @@ test('browser meeting detail preserves pagination and encodes transcript and par
     capture_id: 'A', segment_index: 0, speaker: null, text: 'Synthetic cue',
     properties: [{ key: 'fixture', value: { canonicalKey: true } }]
   });
-  for (const id of ['5ve', '5VE', '5998', 'AAAAAAAAAALW4']) assert.equal(canonicalCaptureId(meeting, id), '5ve');
+  for (const id of ['5ve', '5VE']) assert.equal(canonicalCaptureId(meeting, id), '5ve');
   assert.equal(canonicalCaptureId(meeting, '5VF'), '5vf');
   assert.equal(canonicalCaptureId(meeting, 'A'), 'A', 'source capture IDs remain exact');
   assert.deepEqual(seen, [

@@ -10,7 +10,7 @@ not assert that the entity exists.
 
 ## Send Datalog text over MCP
 
-`read_datalog` takes a `program` string and an optional `limit` (default 100, maximum 1000).
+`read_datalog` takes only a `program` string and returns up to 100 rows.
 End with one `?-` query. Any preceding facts and rules apply only to this request. Use fresh
 predicate names for them. A reader can compute a transitive closure without write or schema
 permissions. For example, this self-contained program returns `b` and `c`.
@@ -25,48 +25,127 @@ The result is `{"columns":["Y"],"rows":[["b"],["c"]],"truncated":false}`. The te
 predicates never enter the catalog or journal. Each stored input is filtered for the caller.
 Declarations, retractions, constraints and overriding visible predicate names are rejected.
 
-`write_datalog` takes a program of declarations, facts, persistent rules or exact withdrawals.
-For a circle `home` with namespace `home`, send the following arguments to create a predicate
-and assert one fact. Reuse the source key on retries.
+When the managed graph catalog is enabled, each visible ontology node kind supplies
+a unary predicate. For example, `?- ticket(T).` returns the same IDs as
+`?- hub_kind(T, "ticket").` with the same row restrictions and result limit.
+Use `{ ticket { id } }` in GraphQL. A visible type with no instances returns no rows.
+A new type such as `flight_ticket` gets its own predicate on the next request.
+Each visible ontology relation is a predicate too: `?- blocks(X, Y).` returns the same rows as
+`?- hub_edge(X, "blocks", Y).`. A link is its two objects and the relation and has no ID.
+Use `hub_kind` and `hub_edge` for names reserved by the language or Hub,
+or when an existing predicate or generated GraphQL name takes precedence.
 
-```json
-{
-  "program": "decl home_link(src:string,dst:string).\nhome_link(\"a\",\"b\").",
-  "circle": "home",
-  "sourceKey": "sample:links",
-  "claim": { "why": "Record the sample dependency" }
-}
+`write_datalog` takes only a program: facts, exact withdrawals, declarations and persistent rules.
+A fact without a circle is private to the signed-in user. `@` names the circle that shares it:
+
+```prolog
+discussed("4r", "6b", 29)@"AI Team".
+discussed("4s", "6b", 30).
 ```
 
-The result is `{"sourceKey":"sample:links","statements":2}`. The count describes accepted
-statements, including replays. For personal facts add `"private": true` and use an existing
-predicate. The owner comes from the signed-in user. Query the stored relation in a subsequent
-`read_datalog` call with `{"program":"?- home_link(X,Y)."}`. A write containing a query fails
-as a whole.
+The first fact goes to the circle of the team `AI Team`. The second stays private. The result is
+`{"statements":2,"private":1}`. `statements` counts accepted statements, including replays, and
+`private` counts the facts that only their author can read.
+
+A query reads the circle in the same way, and a variable finds it: `?- discussed(T, M, _)@C.`
+A private fact has no circle, so it never matches a literal with `@`. A rule can use `@` in its body too.
+A rule computes its facts, so they have no circle of their own. Only a rule that renames one other
+predicate passes the circle on, as in `?- ticket(T)@C.`
+
+Name a circle by its ID or by the name of its team. Results always show the ID. The circle of a team
+or a person has the ID of that object, as in `"5a"`. An ambiguous name is refused.
+Only a circle policy admin can rename a team.
+`?- hub_edit_scope(C, N).` lists the circles where you can declare predicates.
+
+New predicates and rules are always shared, so a declaration or the head of a rule names the circle:
+
+```prolog
+decl link(src: string, dst: string)@"home".
+link("a", "b")@"home".
+meeting_ticket(M, T)@"home" :- discussed(T, M, _).
+```
+
+New short names get the namespace of their circle, here `home_link` and `home_meeting_ticket`.
+An existing short name is looked up in the circle of the statement, then in the other circles that
+`?- hub_edit_scope(C, N).` lists, then among object types and relations. If
+several have it, use the full name from the catalog. Object IDs are quoted Base32 strings, the same as in GraphQL: `"4r"`.
+
+A repeated fact changes nothing. A fact exists once per circle and once per author among private
+facts, whichever program wrote it. `retract` and the replacement of a `one` value act within that
+same audience: without a circle they reach your private facts only. Imported evidence never changes.
+
+A withdrawal must find its fact. Otherwise the program is refused with a conflict and nothing is
+written. So a program can change a value only if nobody else changed it first:
+
+```prolog
+retract state("job", "queued")@"home".
+state("job", "taken")@"home".
+```
+
+Of two such programs one succeeds. A program that repeats a finished withdrawal gets the conflict too.
+
+A write may end with one `?-` query. It runs after the write in the same transaction, under the
+caller's row access, and adds `columns`, `rows` (up to 100) and `truncated` to the result:
+
+```prolog
+link("b", "c")@"home".
+?- link("b", Y).
+```
+
+If the query is invalid or fails, nothing is written. Temporary rules are for `read_datalog` only. A rule in a write is stored.
+
+### Tickets and links
+
+A ticket and its links are written with the predicates that read them:
+
+```prolog
+ticket(T)@"AI Team".
+hub_title(T, "Fix login").
+hub_project(T, "portal").
+blocks(T, "6b").
+?- ticket(T).
+```
+
+- A variable in `ticket(T)@"circle"` is a new ticket. The same variable means that ticket in every fact and in
+  the final query of the program, so the query above returns its ID. The circle is required. A repeated
+  program creates another ticket.
+- `hub_title` and `hub_project` are required. `hub_status` is `open`, `doing`, `done` or `cancelled` and starts as `open`.
+  `hub_priority` is `p0` to `p3`. `hub_body` has the text and `hub_tag` takes many values.
+- A new value replaces the old one: `hub_status("4r", "done").` To take a ticket only if it is still open, name the
+  old value: `retract hub_status("4r", "open"). hub_status("4r", "doing").`
+- A ticket is never withdrawn. Set its status to `cancelled`.
+- `blocks("4r", "6b").` asserts a link and `retract blocks("4r", "6b").` withdraws it. The same goes for every relation
+  that the ontology lets you write. A program can withdraw one `part_of` and assert another.
+- Fields and links belong to the circles of their objects, so they take no `@`. Both objects must be visible to
+  you, and the write needs the right to write in the circle of the ticket or the link.
+  The first ticket of a new project also needs the right to write in the home circle.
+- A link that closes a cycle is refused with `cycle`, also if a part of the cycle is hidden from you. A second link of a
+  relation that allows one, such as `part_of`, is refused with `single_violation`. The refusal does not name a hidden link,
+  but it does show that there is one.
+- Some relations need a person to confirm them. An agent cannot assert those. It also cannot withdraw a link that a
+  person asserted or confirmed.
 
 ## GraphQL compatibility and subscriptions
 
-Select the native catalog with the operation directive `@datalog`. The same syntax works on
+The native catalog is the only public schema. The operation directive `@datalog` is optional. The same syntax works on
 the authenticated GraphQL endpoint. The web transport selects the operation and checks its
 budget. Hub checks the operation kind, caller, actor and permissions, then runs the operation
-with `async-graphql`. Omit the directive to use the current graph during migration.
+with `async-graphql`.
 
 Native GraphQL supports queries and subscriptions only. Send the contents of
-[transcripts.dl](../services/hub/examples/transcripts.dl) to `write_datalog` as `program`
-with `circle: "home"`, `sourceKey: "sample:schema"` and a reason in `claim.why`.
+[transcripts.dl](../services/hub/examples/transcripts.dl) to `write_datalog` as `program`.
 
-Use a stable source key for each import. For example, submit these facts with source
-`sample:shared` after the declarations.
+For example, submit these facts after the declarations.
 
 ```prolog
-home_segment("m","shared","first",0).
-home_segment("m","shared","second",0).
+home_segment("m","shared","first",0)@"home".
+home_segment("m","shared","second",0)@"home".
 ```
 
-Send `home_segment("m","personal","capture",0).` separately with `private: true` and a
-different source. Both parts count toward one shared transcript. The personal fact and
+Send `home_segment("m","personal","capture",0).` without `@`, so
+it stays private. Both parts count toward one shared transcript. The personal fact and
 its events also require the original signed-in actor. Never put personal content in shared
-declarations, rules or a shared assertion. A private program can only change facts.
+declarations, rules or a shared assertion.
 
 ```graphql
 query @datalog {
@@ -103,32 +182,31 @@ up to 20 seconds for one event.
   The access model uses Hub circles. Standalone Datalog access declarations, persisted
   constraints, bulk retractions and writes to derived predicates are rejected.
 - Each `write_datalog` call commits or rolls back as a unit. Replaying a fact
-  with its original audience, source and tuple adds no event. Use `retract home_segment("m","shared","first",0).`
-  with the original source for an exact withdrawal. Omission does not delete data.
+  for the same audience adds no event. Use `retract home_segment("m","shared","first",0).`
+  for an exact withdrawal from that audience. Omission does not delete data.
   Supply at most one change per key in a program. For `one`, a replacement affects only this
-  source and audience. Conflicting visible values from different sources fail a single-value
+  audience. Conflicting visible values from different audiences fail a single-value
   read instead of silently picking a winner.
 - Hub limits writes to 256 KiB, reads to 32,000 UTF-8 bytes and programs to 4096 statements.
-  Recursive steps cannot concatenate strings. Keep opaque IDs as strings. Scope UUIDs use the existing
-  lowercase Crockford codec.
+  Recursive steps cannot concatenate strings. IDs are strings. Graph objects use the short
+  Crockford Base32 ID.
 
 ## Existing installations
 
 The native catalog starts empty. With baseline migration 1042, put the following
-in `datalog.json` in the installation seed directory to reconcile classified graph records
-on each `hub migrate`. Leave the file out to skip this step.
+in `datalog.json` in the installation seed directory to declare the predicates of the graph
+on `hub migrate`. Leave the file out to skip this step.
 
 ```json
 {"graph":"classified"}
 ```
 
-The owner imports one repeatable snapshot after the domain seeds. The
-[declarations and rules](../services/hub/src/datalog/graph.dl) use the regular compiler.
-The [source mapping](../services/hub/baseline/1042_graph_facts.sql) preserves scoped Crockford
-IDs and source keys. It reads active nodes, confirmed open edges with both endpoints,
-ticket status, captures, timed segments and ticket evidence. Records without labels or writer
-circles stay in the original store, invisible until explicitly classified. Neither membership
-nor classification is granted by the import.
+The [declarations and rules](../services/hub/src/datalog/graph.dl) use the regular compiler.
+Nothing is copied. Tickets, links, handoffs, plans and meetings stay in their tables, and each predicate that begins
+with `hub_` and has no rules is a [view](../services/hub/baseline/1054_read_tables.sql) over them. The table
+`datalog.fact` holds only the facts that people add. A view shows active nodes and confirmed open edges with both
+endpoints, under the row security of the reader. Records without labels or writer circles stay invisible until
+explicitly classified.
 
 Use `read_datalog` to find transitive dependencies or count Teams segments across parts.
 
@@ -140,43 +218,85 @@ Use `read_datalog` to find transitive dependencies or count Teams segments acros
 ?- hub_teams_total(Meeting,Count).
 ```
 
+Find an object by name. `hub_name` has the name or title and the key of an object, and the code and the old key of a ticket:
+
+```prolog
+?- hub_name(X,"ABC-1"), hub_kind(X,Kind).
+```
+
 Count only visible rows. Absence of a visible dependency is not proof of readiness.
-An evidence tuple joins to a segment by part and zero-based index. Original text,
+An evidence tuple joins to a segment by part and zero-based index. Original transcript text,
 vectors, properties, aliases and historical revisions stay with the source. GraphQL
-publishes the same declarations under `@datalog`. Source facts and rules are immutable
-to MCP writers. Use separately named native rules to extend them.
+publishes the same declarations under `@datalog`. MCP writers change source facts only as
+described for tickets, links, circles and handoffs. Source rules are immutable. Use separately named native rules to extend them.
 
-Each refresh removes obsolete tuples before inserting differences. An identical replay
-emits no new events. The database checks the current source tuple under reader RLS
-for facts and event payloads, including private captures and both edge endpoints.
-Revocation and source changes can hide old tuples immediately. New values appear on
-the next refresh. A withdrawn or invisible tuple cannot deliver a delete notification
-through this filter. Requery after a refresh or policy change. This is snapshot import,
-not continuous change capture. Removing the seed stops refreshes and retains imported facts.
+A query sees every committed write at once. A subscription with `changes(predicate:)` also wakes when a visible object
+changes and the predicate reads objects. This entry has no predicate, kind `object` and operation `change`, and stands
+for all objects changed so far. It comes from the journal of the graph. Requery after a policy change. Removing the
+seed does not turn off an existing managed catalog.
 
-Before switching an existing domain, reconcile both directions on an authorized snapshot and
-its subsequent changes. Check IDs, aliases, evidence, vectors, subscriptions and the results
-seen by each audience after revocation. Switch one writer at a time only after proving how to
-replay subsequent native changes back into the previous writer. Until then keep existing
-clients on the original contract. Rolling back the image preserves the native tables but
-an older server cannot serve new native data.
+## Planning and dispatch
+
+Migration 1047 projects the initiating user’s active handoff destination and
+delivery state as `hub_dispatch(H,State,Destination,Circle)`. See
+[dispatch and retries](configuration.md#cross-session-handoffs).
+
+Migration 1048 publishes the current story points as `hub_effort(T,P)` and
+the three delay inputs as `hub_delay(T,B,C,O)`. The read-only rule
+`hub_wsjf(T,S)` returns the planning score in hundredths when both inputs
+are present. The same value is available in GraphQL through `hubWsjf`.
+No calculated score is stored. The planning forms still edit the inputs.
 
 ## Circle ownership
 
-Read `{ ontology { circlePolicyRevision } }` with MCP query. Send one ground fact per
-`write_datalog` call with a non-private target `circle`, a reason in `claim.why` and a unique
-`sourceKey` (1–128 characters, starting with a letter or digit, then letters, digits or `._:-`).
-For example, for circle `design` in an installation whose home is `home`:
+Migration 1049 lets a signed-in reader join their own membership and visible hierarchy
+with authorized graph data. Use the same `read_datalog` tool. For example, find tickets
+whose responsible circle is one of your effective circles:
 
-- `hub_circle_create(19,"home").` creates a fresh unanchored circle under home. The verified
-  creator owns it and may write, delegate agent access and declare predicates in its
-  namespace (see ontology editScopes). No existing records are reclassified.
-- `hub_circle_member(20,"bob",true,true,false,true,false).` replaces Bob's direct grant.
-  Flags are canWrite, agentRead, agentWrite, canSchema, isOwner, in that order. Use the Hub
-  login ID. The recipient must already have the corresponding read access to ancestors.
-- `hub_circle_revoke(21,"bob").` removes the direct grant. Other memberships still apply.
+```prolog
+mine(T, C) :- hub_belongs(_, C), hub_ticket_circle(T, C).
+?- mine(T, C).
+```
 
-Use the returned revision for the next change. Replay the same key and fact on an uncertain
-outcome. On conflict read the current revision and review the change before submitting again.
-Only a direct owner can change grants. MCP also requires agent read and write on the target.
-Home, personal circles, roster bindings, topology and recovery remain installation controls.
+- `hub_member(Principal, Circle)` is direct membership: your own, and everyone's in a circle you own.
+  Your own includes eligible team rosters, personal-circle ownership and agent read restrictions.
+- `hub_grant(Principal, Circle, Right)` has the rights of the same direct members: `write`, `agent_read`,
+  `agent_write`, `schema` and `owner`. A member without rights reads as a human.
+  Rights from a team roster are listed under the `person:` principal.
+- `hub_parent(Child, Parent)` requires visibility of both endpoints.
+- `hub_belongs(Principal, Circle)` follows the parent relation recursively from direct
+  membership. A parent has no implicit read access to a child.
+- `hub_ticket_circle(Ticket, Circle)` identifies the writer circle. The ticket's labels,
+  owner and source checks still apply. The writer circle alone grants no permission.
+
+The predicates about members, rights and parents are request-local and have no independent
+change feed. Query again after a grant or revocation. After conversion membership lives in
+protected internal facts, with no second roster. Reader rules cannot change RLS or grant
+permissions.
+
+Change a circle by writing the same facts with `write_datalog`. They name their circle, so they take no `@`:
+
+```prolog
+hub_parent("design", "home").
+hub_grant("user:bob", "design", "write").
+hub_grant("user:bob", "design", "agent_read").
+```
+
+- `hub_parent("design", "home").` creates a circle under home. Its author owns it with every right and
+  may declare predicates in its namespace (see `?- hub_edit_scope(C,N).`). The same program can already
+  write into the new circle. No existing records are reclassified. A parent link cannot be withdrawn.
+- `hub_member("user:bob", "design").` adds a member who only reads. A right adds the membership too.
+- `owner` needs `write`, and `agent_write` needs `agent_read`.
+- `retract hub_grant("user:bob", "design", "write").` withdraws one right.
+  `retract hub_member("user:bob", "design").` withdraws the direct membership with all its rights.
+  Other memberships still apply.
+- Name a member by the Hub login ID after `user:`. The recipient must already have the corresponding
+  read access to ancestors. `person:` rows of a team roster are read-only here.
+
+All changes of a program commit together, new circles and additions first, so one program can hand a circle over.
+Add a member to a nested circle in a later program than to its parent. A
+repeated grant changes nothing, but repeating an old one after a withdrawal grants it again. A withdrawal of
+a right or a member that is not there is a conflict. If
+someone else changes a circle at the same moment, the program is refused with a conflict: read and retry.
+Only a direct owner can change members, and a circle always keeps one owner. MCP also requires agent read
+and write on the target. Home, personal circles, roster bindings, topology and recovery remain installation controls.

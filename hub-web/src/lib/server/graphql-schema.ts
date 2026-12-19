@@ -9,7 +9,7 @@ import { contentCommands, contentViews } from '#lib/server/graphql-content-domai
 import { meetingCommands, meetingViews } from '#lib/server/graphql-meeting-domain';
 import { planningCommands, planningViews } from '#lib/server/graphql-planning-domain';
 import { recordMutations, type WritableProperty } from '#lib/server/graphql-records';
-import { decodeNodeLookupId, encodeEdgeId, encodeNodeId, GraphId } from '#lib/server/node-id';
+import { decodeNodeId, encodeEdgeId, encodeNodeId, GraphId } from '#lib/server/node-id';
 
 type NodeKind = { name: string; label: string; writable?: boolean; parent_writable?: boolean; properties: Record<string, unknown> };
 type EdgeShape = NodeKind & {
@@ -346,7 +346,7 @@ export function createGraphqlSchema(ontology: Ontology): GraphQLSchema {
       nodes: { type: new GraphQLNonNull(pageType('NodePage', Node)), args: pagination,
         resolve: (_, filters, context) => graph(context.request, 'node', filters) },
       node: { type: Node, args: { id: { type: new GraphQLNonNull(GraphId) } },
-        resolve: (_, { id }, context) => readGraphNode(context.request, decodeNodeLookupId(id, scoped)) },
+        resolve: (_, { id }, context) => readGraphNode(context.request, decodeNodeId(id)) },
       nodeByReference: { type: Node, args: {
         label: { type: new GraphQLNonNull(GraphQLString) }, code: { type: new GraphQLNonNull(GraphQLString) }
       }, description: 'Read a visible node by its label and established reference code.',
@@ -356,7 +356,7 @@ export function createGraphqlSchema(ontology: Ontology): GraphQLSchema {
         } },
       edges: { type: new GraphQLNonNull(pageType('EdgePage', Edge)), args: { ...pagination, node: { type: GraphId } },
         resolve: (_, { node, ...filters }, context) => graph(context.request, 'edge', {
-          ...filters, node: node == null ? undefined : decodeNodeLookupId(node, scoped)
+          ...filters, node: node == null ? undefined : decodeNodeId(node)
         }) }
     } }),
     mutation: mutations && new GraphQLObjectType<unknown, GraphqlContext>({ name: 'Mutation', fields: mutations }),

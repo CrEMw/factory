@@ -41,52 +41,37 @@ against that row at startup.
 
 ### GraphQL and MCP
 
-Use `query` and `subscribe` on `/mcp`. During migration, `mutate` remains available for the original graph.
-These tools accept a GraphQL operation as `query`,
-plus optional `variables` and `operationName`. Agent mutations require `claim.why`, which the Hub records with the write.
-The authenticated web endpoint also accepts same-origin JSON POST requests at `/api/graphql` and serves subscriptions as SSE.
+GraphQL on HTTP and MCP reads the authorized [Datalog catalog](datalog.md).
+Use `query` and `subscribe` on `/mcp`, with optional `variables` and `operationName`.
+The same-origin endpoint `/api/graphql` accepts JSON POSTs and serves subscriptions as SSE.
+The optional `@datalog` operation directive remains valid. Unknown fields never fall back
+to the old graph. Discover fields with `__schema`, `__type` or
+`{ predicates { name declaration rules } }`. Use the Datalog change cursor for subscriptions.
 
-Use [native Datalog](datalog.md) directly with `read_datalog` for temporary rules and one final query,
-and `write_datalog` to persist a program. Both take Datalog text in `program`. GraphQL clients can select
-the native schema with `@datalog` for queries and subscriptions. Only `write_datalog` persists native data.
+Use `read_datalog` for temporary rules and one final query. `write_datalog` also
+takes only `program`. A fact is private to its author unless `@"circle"` follows it. GraphQL mutations and MCP
+`mutate` are unavailable regardless of environment settings. The historical examples
+below that use the old graph API apply only to earlier releases.
 
-After migrating all original graph writers, set `HUB_GRAPHQL_READ_ONLY=true` on `hub-web` and reconnect MCP
-clients. This removes `mutate` and disables GraphQL mutations over both HTTP and MCP. Leave it unset while
-clients such as `tools/handoff-dispatch.mjs` still use `updateNode` or operators need `graphCommand`.
-The switch does not migrate data, change grants or disable REST endpoints.
+Datalog graph predicates show nodes with the same Base32 IDs as GraphQL, as in `hub_status("4r",S)`.
+Local assertions can also use business keys as literal strings. Datalog compares strings exactly, so use the
+spelling that GraphQL or Datalog returns.
 
-Use standard `__schema` and `__type` to inspect types generated from the installed ontology. The `ontology` field gives
-the graph labels, directed shapes, confirmation rules, generic write capabilities and property descriptors. Use `node`,
-`nodes`, and `edges` for typed graph records. An edge has `from` and `to` node IDs and can resolve its `source` and `target`.
-The shared Hub boundary checks access before returning rows or counts.
+### Graph references
 
-For `subscribe`, get `changeCursor` with `query` and pass that cursor to `subscription { changes(after: ...) { cursor
-kind nodeId } }`. Keep the cursor of the last event applied and use it to resume. The MCP call waits up to 20 seconds
-for one event. An SSE request can keep receiving events. Events carry visible graph identities. Optionally select
-`changes { node { id ... on Ticket { wsjf } } }` for typed current values from the same graph read path. A node that
-has become unavailable resolves to null. Edge events invalidate an endpoint, and clients can refetch its edges.
-Hidden objects and their edges stay out of the stream.
-The Hub checks current access for each event before handing it to the transport. A committed access change takes effect
-at the next check. A frame already handed to the transport may still arrive at the client.
-Events are delivered in publication order. A committed change can be delivered while an earlier transaction is still open.
-Upgraded servers accept cursors from the previous release and preserve their history cutoff. While replicas are upgrading,
-a request routed to an older replica may reject a new cursor. Reuse the last cursor after the rollout completes.
+GraphQL shows the number of a node in lowercase Crockford Base32 (`0123456789abcdefghjkmnpqrstvwxyz`). For example,
+the number `5998` is published as `5ve`. The same format applies to edge endpoints, node IDs in mutation results and
+`GraphChange.nodeId`. Edge IDs use uppercase. An all-digit spelling with two or more digits has a leading `0`, so `010`
+is the number 32. Treat these IDs as opaque strings. Reuse them in `node`, `edges`, `updateNode`, `connectNodes` and
+`disconnectEdge`. Resolve an established graph reference with `nodeByReference(label:, code:)`. Derived read-only
+edges have stable IDs that start with `0` and contain 21 characters.
 
-GraphQL and MCP publish node IDs in lowercase positional Crockford Base32 (`0123456789abcdefghjkmnpqrstvwxyz`).
-For example, the integer key `5998` is published as `5ve`. The same format applies to edge endpoints,
-node IDs in mutation results and `GraphChange.nodeId`. Edge IDs use uppercase Crockford Base32.
-Treat these IDs as opaque strings. Reuse them in `node`, `edges`, `updateNode`, `connectNodes` and
-`disconnectEdge`. Resolve an established graph reference with `nodeByReference(label:, code:)`.
+Tickets and all other nodes share one counter, so a ticket and its node have the same number and no other node has it.
 
-Previously issued uppercase Crockford IDs, RFC 4648 IDs, decimal integer keys and raw UUIDs still work as inputs. An all-digit Crockford
-integer with two or more digits has a leading `0`, so `010` identifies decimal 32 and `10` still identifies
-decimal 10. A scoped ID whose Crockford spelling would also be a valid old UUID encoding has the same leading
-`0` discriminator. Crockford input also accepts lowercase, groups separated by hyphens and the lookalikes
-`O` for `0` and `I` or `L` for `1` when the spelling is unambiguous. Derived read-only edges have stable IDs
-that start with `0` and contain 21 characters.
-
-After circle provisioning, `node(id:)` and `edges(node:)` accept historical integer IDs for visible records.
-Read results return their current IDs. Use those IDs for scoped writes.
+This is the only accepted spelling, in either case. Since migration 1051 decimal numbers, RFC 4648 IDs, UUIDs and the
+IDs made from them are refused as invalid, and records have no UUID any more. The migration also renumbered ticket
+nodes and any node whose number belonged to a ticket, so a short ID saved before it can name another object. An older
+Hub cannot run on the migrated database. To go back, restore a backup taken before the migration.
 
 #### Extending the ontology
 
@@ -255,23 +240,18 @@ circle-aware native planning before these project declarations can be enabled th
 
 #### Cross-session handoffs
 
-Use the existing `createNode` mutation with the `handoff` label and a caller-stable `requestKey`. Supply the existing
-ticket code, source and destination session references, and the requesting message's reference, timestamp and text.
-Historical records may supply a verified `messageSha256` in place of text retained in its source.
-Include the source author when verified. The Hub separately records the signed-in submitting identity. An optional
-decision with its source reference links to the project, ticket and requesting message. The handoff and delivery
-outbox commit together. Submitting the same request returns the same handoff.
+For an existing queued handoff, the initiating user can read
+`?- hub_dispatch("7re",State,Destination,Circle).` through `read_datalog`. The
+projection checks the ticket, both endpoints and the destination edge. Require exactly one result. Keep the original destination for each transition.
 
-Use `edges(node: ...)` to read the handoff's work, sessions, request and evidence. The ticket's scope and the submitting
-identity apply to the handoff, its related source records, and change events. The legacy ticket history excludes these
-private edges. The Hub requires a write reason from the MCP claim or the authenticated graph input.
-
-A dispatcher uses `updateNode` with the handoff ID, a distinct `eventKey` and the transition. A successful `claim` on
-a queued record grants one dispatch attempt. A replayed claim returns a conflict. Record the provider's receipt as
-`accepted`. Record `delivered` only with evidence from the destination, followed by `acknowledged` with a separate
-source reference. Record `completed` and `released` with evidence. Use `attach_evidence` to link source artifacts
-without advancing delivery. Verification and deployment evidence require the exact revision. An optional
-`observedAt` preserves the original event time when backfilling.
+Send `retract hub_queued("7re","<destination>").` with `write_datalog` to claim it.
+A successful claim authorizes one send. The handoff is then no longer queued, so a repeated or competing claim conflicts.
+Record each next step as a fact: `hub_accepted("7re","<destination>","<receipt>").` with the provider receipt, then
+`hub_delivered` and `hub_acknowledged` with a distinct source reference each. `read_datalog` shows the same facts.
+Retry a step with the same program. The handoff keeps its circle, so these facts take no `@`. The outbox and transition evidence commit
+together. This adapter covers dispatch of existing work
+through acknowledgement. Queue creation, completion and release still depend
+on the original domain writer.
 
 After an uncertain send, check the destination for the handoff marker before changing state. A confirmed match can
 record delivery even when the provider's acceptance response was lost. Keep an unconfirmed attempt in `dispatching`.
@@ -320,8 +300,9 @@ circle, as the human does. It requires `canWrite: true` in the same entry. Witho
 requests stay equal to their retries.
 
 A personal scope is anchored to the existing `person` node. A team scope is anchored to a `virtual_team` node.
-Use `node-` followed by the canonical scoped Crockford ID of that node in the existing circle `id` and scope
-references. The policy validates the anchor against the active graph node in the current installation. The personal
+Use the ID of that node as the circle `id` and in scope references, for example `7re`. Migration 1051 renames existing
+anchored circles to it. An ordinary circle keeps its name. It cannot start with a digit or
+`node-`, or be the ID of another object. The policy validates the anchor against the active graph node in the current installation. The personal
 scope is available to the verified login bound to its person. MCP also requires an explicit `agentRead` grant for
 that login. Personal scopes are leaves. Team access uses explicit memberships, with no automatic grant on account
 creation. Original source and ownership checks still apply to every protected fact.
@@ -329,7 +310,7 @@ creation. Original source and ownership checks still apply to every protected fa
 The circle policy operator can register a `virtual_team` node with `createNode`. Supply a stable `key`, a `name`,
 and the same existing circle for its sole `circleLabels` entry and its `writerCircle`. Use the returned node ID for
 the node-anchored team scope. A read-only team roster can reference an existing `person` node by supplying `person-`
-followed by its canonical scoped ID in the existing membership `userId` field. The Person must already exist, and
+followed by its GraphQL ID in the existing membership `userId` field. The Person must already exist, and
 the grant becomes usable through that Person's active verified login. Use the same identifier to revoke the grant.
 
 #### Declaring the circle policy in the seed
@@ -388,9 +369,8 @@ nullable so a query can return records from several circles at once. The databas
 
 The graph API serves scoped data. Humans with `canWrite` write records, and MCP agents also need `agentWrite`. MCP
 readers need an explicit `agent_read` grant. Polling a saved subscription cursor checks current membership and source
-access. Relations with account-wide cycle or cardinality rules (`blocks`, `part_of`, `duplicates`, `assigned_to`,
-`component_of`) are writable only by an actor who sees every active circle. Their checks could otherwise reveal hidden
-facts. A personal or team circle that the actor does not see keeps these relations read-only for that actor.
+access. Every writer may link what they see. The cycle and single-link checks (`blocks`, `part_of`, `duplicates`,
+`assigned_to`, `component_of`) read all links, so a refusal can show that a hidden link exists, but does not name it.
 
 The domain routes (tickets, ticket fields, estimates, WSJF, scopes, plans, `next`, backlog, ticket pages and statistics,
 the ticket graph, the delivery graph, edges, documents, people, components, meetings and the mailbox) work under circle

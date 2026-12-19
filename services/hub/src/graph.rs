@@ -77,8 +77,6 @@ const GENERIC_EDGE_LINKABLE: &str = "
         ('meeting', 'plans_sprint', 'jira_sprint'),
         ('meeting', 'reviews_sprint', 'jira_sprint')
     )
-    and (not graph.scoped() or not (r.single or r.acyclic
-        or r.rel in ('assigned_to', 'part_of', 'duplicates', 'component_of')))
     and not exists (
         select from graph.property_definition d
         where (d.account,d.rel,d.src_kind,d.dst_kind) = (r.account,r.rel,r.src_kind,r.dst_kind)
@@ -115,7 +113,6 @@ pub(crate) struct NewEdgeById {
 
 #[derive(sqlx::FromRow)]
 struct LinkEndpoint {
-    public_id: String,
     id: i64,
     kind: String,
     key: String,
@@ -536,12 +533,11 @@ pub(crate) async fn write_edge_by_id(
         "null::bigint"
     };
     let nodes: Vec<LinkEndpoint> = sqlx::query_as(&format!(
-        "select case when graph.scoped() then n.scope_id::text else n.id::text end as public_id, \
-            n.id,n.kind,graph.node_label(n.id) as key,{meeting_parent} as meeting_parent \
+        "select n.id,n.kind,graph.node_label(n.id) as key,{meeting_parent} as meeting_parent \
          from graph.node n join graph.node_kind k using (account,kind) \
          left join graph.meeting_occurrence o on (o.account,o.node_id) = (n.account,n.id) \
          where n.account = public.instance_account() and n.retired_at is null \
-         and (case when graph.scoped() then n.scope_id::text else n.id::text end) in ($1,$2) \
+         and n.id::text in ($1,$2) \
          and graph.visible(n.circle_labels) and graph.visible(k.circle_labels) \
          and n.kind not in ('meeting_series','transcript') \
          and ($3 or o.node_id is null)",
@@ -555,7 +551,7 @@ pub(crate) async fn write_edge_by_id(
     let endpoint = |id: &str| {
         nodes
             .iter()
-            .find(|node| node.public_id == id)
+            .find(|node| node.id.to_string() == id)
             .ok_or(AppError::Client(StatusCode::NOT_FOUND, "no such node"))
     };
     let src = endpoint(&new.from)?;
@@ -644,7 +640,7 @@ pub(crate) async fn write_edge_by_id(
     check_edge_shape(tx, &link, support).await?;
     let (edge_id, created) = insert_edge(tx, src.id, dst.id, &link, replay).await?;
     let (id, properties): (String, Value) = sqlx::query_as(&format!(
-        "select case when graph.scoped() then e.scope_id::text else e.id::text end, \
+        "select e.id::text, \
             case when $2 then {EDGE_PROPERTIES} \
                 else graph.project_properties(e.rel, e.src_kind, e.dst_kind, e.circle_labels, e.properties) end \
          from graph.edge e where e.account = public.instance_account() and e.id = $1",
@@ -656,13 +652,101 @@ pub(crate) async fn write_edge_by_id(
     .context("project graph link")?;
     let mut result = json!({
         "id": id, "label": link.rel, "name": link.name.as_deref().unwrap_or(&link.rel),
-        "from": new.from, "to": new.to, "properties": properties
+        "from": src.id.to_string(), "to": dst.id.to_string(), "properties": properties
     });
     if graph_representation {
         result["from_label"] = json!(src.kind);
         result["to_label"] = json!(dst.kind);
     }
     Ok((created, result))
+}
+
+/// Asserts or withdraws one link between two objects, as a fact of a program.
+pub(crate) async fn write_link(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &Actor,
+    src: i64,
+    relation: &str,
+    dst: i64,
+    assert: bool,
+) -> Result<(), AppError> {
+    let linkable = edge_linkable_catalog();
+    let find = format!(
+        "select e.id, graph.writable(e.circle_labels,e.writer_circle) and ({linkable})
+                and graph.meeting_knowledge_edge_writable(e.account,e.src,e.dst)
+         from graph.edge e join graph.rel_shape r using(account,rel,src_kind,dst_kind)
+         where e.account=public.instance_account() and (e.src,e.rel,e.dst)=($1,$2,$3)
+           and e.state='confirmed' and e.valid_to is null"
+    );
+    let live = async |tx: &mut Transaction<'_, Postgres>| -> Result<Vec<(i64, bool)>, AppError> {
+        Ok(sqlx::query_as(&find)
+            .bind(src)
+            .bind(relation)
+            .bind(dst)
+            .fetch_all(&mut **tx)
+            .await
+            .context("find link")?)
+    };
+    let found = live(tx).await?;
+    if !assert {
+        let missing = AppError::Client(StatusCode::CONFLICT, "nothing to withdraw");
+        if found.is_empty() {
+            return Err(missing);
+        }
+        for (id, writable) in found {
+            if !writable {
+                return Err(AppError::Client(
+                    StatusCode::FORBIDDEN,
+                    "the link is not writable",
+                ));
+            }
+            if !close_edge_row(tx, actor, id, "removed").await? {
+                return Err(missing);
+            }
+        }
+        return Ok(());
+    }
+    if !found.is_empty() {
+        return Ok(());
+    }
+    if actor.is_human() {
+        // A person who asserts a proposed link confirms it.
+        let confirmed = sqlx::query(
+            "update graph.edge set state='confirmed',confirmed_at=now(),confirmed_by=$4
+             where account=public.instance_account() and (src,rel,dst)=($1,$2,$3) and state='proposed' and valid_to is null",
+        )
+        .bind(src)
+        .bind(relation)
+        .bind(dst)
+        .bind(&actor.id)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| db_error(e, "confirm link"))?;
+        if confirmed.rows_affected() > 0 {
+            return Ok(());
+        }
+    }
+    let new = NewEdgeById {
+        from: src.to_string(),
+        to: dst.to_string(),
+        label: relation.into(),
+        expected_from_label: None,
+        expected_to_label: None,
+        state: None,
+        name: None,
+        properties: None,
+        evidence: None,
+        expected_revision: None,
+    };
+    write_edge_by_id(tx, new, true).await?;
+    // Some relations only become proposals until a person confirms them, and a proposal is not a fact.
+    if live(tx).await?.is_empty() {
+        return Err(AppError::Client(
+            StatusCode::FORBIDDEN,
+            "only a person can assert this link",
+        ));
+    }
+    Ok(())
 }
 
 pub async fn confirm_edge(
@@ -770,7 +854,7 @@ pub(crate) async fn close_edge_by_id(
         "select e.id, graph.writable(e.circle_labels,e.writer_circle) and ({linkable}) and ({occurrence_policy})
          from graph.edge e join graph.rel_shape r using(account,rel,src_kind,dst_kind)
          where e.account=public.instance_account()
-           and (case when graph.scoped() then e.scope_id::text else e.id::text end)=$1"
+           and e.id::text=$1"
     ))
     .bind(&id)
     .fetch_optional(&mut *tx)
@@ -793,7 +877,7 @@ pub(crate) async fn close_edge_by_id(
         return Err(err(StatusCode::CONFLICT, json!({"error":"closed"})));
     }
     tx.commit().await.context("commit graph edge closure")?;
-    Ok(Json(json!({"id":id,"changed":changed})))
+    Ok(Json(json!({"id":internal.to_string(),"changed":changed})))
 }
 
 pub async fn ticket_links(

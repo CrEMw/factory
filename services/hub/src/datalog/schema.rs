@@ -345,29 +345,29 @@ fn ask_datalog(shape: Arc<Shape>) -> Field {
     )
 }
 
+const ROOTS: [&str; 3] = ["predicates", "changeCursor", "askDatalog"];
+const TYPES: [&str; 11] = [
+    "Query",
+    "Mutation",
+    "Subscription",
+    "Predicate",
+    "Change",
+    "String",
+    "Float",
+    "Boolean",
+    "Int",
+    "ID",
+    "JSON",
+];
+
+pub(super) fn reserved_names() -> impl Iterator<Item = String> {
+    ROOTS.into_iter().chain(TYPES).map(str::to_ascii_lowercase)
+}
+
 #[tracing::instrument(name = "datalog.graphql.schema", skip_all, fields(predicates = vocab.0.len()))]
 pub(super) fn build(vocab: Vocab) -> Result<Schema, SchemaError> {
-    let mut roots = HashSet::from([
-        "predicates".to_owned(),
-        "changeCursor".to_owned(),
-        "askDatalog".to_owned(),
-    ]);
-    let mut types: HashSet<_> = [
-        "Query",
-        "Mutation",
-        "Subscription",
-        "Predicate",
-        "Change",
-        "String",
-        "Float",
-        "Boolean",
-        "Int",
-        "ID",
-        "JSON",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect();
+    let mut roots = HashSet::from(ROOTS.map(String::from));
+    let mut types = HashSet::from(TYPES.map(String::from));
     for pred in &vocab.0 {
         if pred.places.is_empty()
             || pred

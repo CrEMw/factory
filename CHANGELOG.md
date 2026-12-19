@@ -6,6 +6,60 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-19
+
+### Added
+
+- End a `write_datalog` program with one `?-` query to read the result in the same transaction.
+  If the query fails, the write is rolled back.
+- Name the circle in the fact: `discussed("4r", "6b")@"AI Team".` shares it, and `?- discussed(X, Y)@C.` reads it.
+  A declaration and the head of a rule name their circle in the same way.
+- Create and change tickets, and assert or withdraw links, as the facts you read: `ticket(T)@"home". hub_title(T, "Fix login").
+  hub_project(T, "portal"). blocks(T, "6b").` A variable names a new ticket. Migration 1053.
+- Read the title, project, text, priority and tags of a ticket with `hub_title`, `hub_project`, `hub_body`, `hub_priority` and `hub_tag`.
+- Find an object by its name, title or key, and a ticket by its code or old key, with `hub_name(X, "ABC-1")`.
+- Read each ontology relation as its own predicate, as in `?- blocks(X, Y).`
+- Read the members and rights of a circle you own with `hub_member(U, C)` and `hub_grant(U, C, Right)`. Migration 1052.
+
+### Changed
+
+- Datalog reads tickets, links, handoffs, plans and meetings from their tables. Migrations 1051 and 1054 replace the stored copy
+  of them with views and remove the comparison of the whole graph after each write. `datalog.fact` holds only the facts
+  that people add. In the change feed one entry without a predicate, with the operation `change`,
+  now stands for all changed objects. Read `changeCursor` again after the upgrade: an older cursor is refused.
+- Follow links from a named object first, so that `?- hub_precedes("4r", Y).` no longer starts from every link.
+- **Breaking:** `read_datalog` and `write_datalog` accept only `program`. The fields `limit`, `circle`, `sourceKey`,
+  `private` and `claim` are gone, as is the text/plain form of the internal Datalog API.
+- **Breaking:** a fact written without a circle is private to its author. It used to be shared. The result counts
+  such facts in `private` and no longer has `sourceKey`.
+- Withdraw or replace a fact whichever program wrote it, within the named circle or your own private facts.
+- Number tickets and all other graph objects from one counter. A ticket and its node now have the same number.
+  Migration 1051 moves the ticket nodes and the nodes that held a ticket number, and keeps every link, event and right.
+  Saved decimal or short IDs of moved nodes can now name another object. New ticket numbers have gaps.
+- **Breaking:** the number is the only ID of a node or an edge. GraphQL shows it in short Base32 and accepts no other
+  spelling: decimal, RFC 4648 and UUID inputs are refused. Migration 1051 drops the UUIDs. An older Hub cannot run on
+  the migrated database and the image cannot be rolled back. Back up the database first, stop the old Hub, migrate,
+  then start the new one. The circle of a team or a person
+  takes the ID of that object, without the `node-` prefix. Migration 1051 renames it in the database. Replace `node-` circle IDs
+  in `circle-policy.json` in the same rollout, the old form is refused.
+- Use the same short Base32 ID in Datalog as in GraphQL, as in `hub_status("4r",S)`. The migration rewrites existing
+  facts and rules.
+- **Breaking:** GraphQL serves only the Datalog catalog, and MCP `mutate` and all GraphQL mutations are gone. `nodes`, `nodeByReference`,
+  `graphView` and `graphCommand` no longer exist. Agents write tickets, links and circles with `write_datalog`. Ticket history,
+  the next task, plans, estimates, documents and the mailbox stay on the web pages and have no MCP replacement yet.
+  An agent can no longer create or complete a handoff or register a team.
+- **Breaking:** a link has no ID in Datalog: `hub_edge(X, "blocks", Y)` has three places. Migration 1051 rewrites stored
+  facts and rules, and stops if a rule uses the ID of a link.
+- **Breaking:** change circles with the facts you read: `hub_parent`, `hub_member` and `hub_grant`, or `retract`. The
+  commands `hub_circle_create`, `hub_circle_member` and `hub_circle_revoke` and the predicate `hub_policy_revision` are gone.
+- A circle in a program is its ID or the name of its team. Only a circle policy admin can rename a team.
+- **Breaking:** a withdrawal of a fact that is not there is a conflict, and nothing of the program is written. A program
+  can use it to change a value only if nobody else did.
+- **Breaking:** claim a handoff with `retract hub_queued(H, Destination).` and record its delivery with `hub_accepted`, `hub_delivered`
+  and `hub_acknowledged`. `hub_handoff_step` is gone.
+- Every writer may link what they can see, also with relations that allow no cycle or only one link, such as `blocks` and `part_of`.
+  Before, this needed sight of every circle. A refused cycle shows its path only to those who see every circle.
+
 ## [0.23.1] - 2026-12-17
 
 ### Fixed

@@ -47,10 +47,10 @@ END $$;
 
 RESET ROLE;
 INSERT INTO graph.circle_parent (child, parent) VALUES ('beta', 'main');
-CREATE TEMP TABLE unclassified_id AS SELECT id, scope_id FROM graph.node WHERE key = 'unknown-a';
+CREATE TEMP TABLE unclassified_id AS SELECT id FROM graph.node WHERE key = 'unknown-a';
 UPDATE graph.node SET circle_labels = ARRAY['alpha'], writer_circle = 'alpha' WHERE key = 'unknown-a';
 DO $$ BEGIN
-    IF NOT EXISTS (SELECT FROM graph.node n JOIN unclassified_id i USING (id, scope_id)) THEN
+    IF NOT EXISTS (SELECT FROM graph.node n JOIN unclassified_id i USING (id)) THEN
         RAISE EXCEPTION 'reviewed classification changed identity';
     END IF;
 END $$;

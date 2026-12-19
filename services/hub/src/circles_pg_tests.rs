@@ -203,7 +203,7 @@ async fn another_circle_does_not_change_the_visible_graph() {
 
     let schema = read(&hub, "alice", "/api/ontology").await;
     let shapes = schema["edge_types"].as_array().unwrap();
-    for (label, linkable) in [("ordered_after", false), ("related_record", true)] {
+    for (label, linkable) in [("ordered_after", true), ("related_record", true)] {
         let shape = shapes.iter().find(|r| r["label"] == label).unwrap();
         assert_eq!(shape["linkable"], linkable, "{label}");
     }
@@ -277,24 +277,9 @@ async fn another_circle_does_not_change_the_visible_graph() {
         && record["properties"]["private_rank"] == 2));
 
     let hidden = format!("/api/property-graph?id={private_id}");
-    let missing = "/api/property-graph?id=00000000-0000-4000-8000-000000000001";
+    let missing = "/api/property-graph?id=999999999";
     assert_eq!(
         read(&hub, "alice", &hidden).await,
-        read(&hub, "alice", missing).await
-    );
-    let historical_id: i64 =
-        sqlx::query_scalar("select id from graph.node where scope_id = $1::uuid")
-            .bind(private_id)
-            .fetch_one(&owner)
-            .await
-            .unwrap();
-    let historical = format!("/api/property-graph?id={historical_id}");
-    assert_eq!(
-        read(&hub, "bob", &historical).await,
-        read(&hub, "bob", &hidden).await
-    );
-    assert_eq!(
-        read(&hub, "alice", &historical).await,
         read(&hub, "alice", missing).await
     );
     let outside = request(&hub, "outside", "GET", "/api/property-graph", Value::Null).await;
@@ -330,29 +315,21 @@ async fn another_circle_does_not_change_the_visible_graph() {
     assert_eq!(alice_changes["items"], json!([]));
     let (created, detail) = request(&hub, "alice", "POST", NODES, alice_record).await;
     assert_eq!(created, StatusCode::CREATED, "{detail}");
-    let acyclic = request(
-        &hub,
-        "alice",
-        "POST",
-        "/api/property-graph/edges",
-        json!({"from":first_alpha,"to":detail["id"],"label":"ordered_after"}),
-    )
-    .await;
-    assert_eq!(acyclic.0, StatusCode::FORBIDDEN, "{acyclic:?}");
-    let unsupported = request(
-        &hub,
-        "alice",
-        "POST",
-        "/api/property-graph/edges?representation=graph",
-        json!({"from":first_alpha,"to":detail["id"],"label":"ordered_after"}),
-    )
-    .await;
-    assert_eq!(
-        unsupported,
-        (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            json!({"error":"read_only_shape"})
+    let ordered = |from: &Value, to: &Value| {
+        request(
+            &hub,
+            "alice",
+            "POST",
+            "/api/property-graph/edges?representation=graph",
+            json!({"from":from,"to":to,"label":"ordered_after"}),
         )
+    };
+    let acyclic = ordered(&first_alpha, &detail["id"]).await;
+    assert_eq!(acyclic.0, StatusCode::CREATED, "{acyclic:?}");
+    // The refusal names the path only to an actor who sees every circle.
+    assert_eq!(
+        ordered(&detail["id"], &first_alpha).await,
+        (StatusCode::CONFLICT, json!({"error":"cycle","path":[]}))
     );
     let (status, typed) = request(
         &hub,

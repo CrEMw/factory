@@ -3,12 +3,13 @@
 mod events;
 #[cfg(test)]
 mod meeting_pg_tests;
+mod objects;
 #[cfg(test)]
 mod pg_tests;
 mod program;
-pub(crate) use program::refresh_graph;
+pub(crate) use program::declare_graph;
 #[cfg(test)]
-mod rehearsal_pg_tests;
+mod graph_pg_tests;
 mod schema;
 
 use std::{sync::Arc, time::Duration};
@@ -58,19 +59,8 @@ pub(crate) struct Operation {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Read {
+pub(crate) struct Program {
     program: String,
-    limit: Option<i64>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct Write {
-    program: String,
-    circle: String,
-    source_key: String,
-    #[serde(default)]
-    private: bool,
 }
 
 impl From<Error> for AppError {
@@ -83,17 +73,11 @@ pub(crate) async fn read(
     State(db): State<PgPool>,
     Extension(caller): Extension<Caller>,
     actor: Actor,
-    Json(input): Json<Read>,
+    Json(Program { program }): Json<Program>,
 ) -> Result<Json<Value>, AppError> {
     let mut tx = begin(&db, &caller, &actor, false).await?;
     let vocab = program::catalog(&mut tx).await?;
-    let result = program::ask(
-        &mut tx,
-        &vocab,
-        &input.program,
-        input.limit.unwrap_or(DEFAULT_LIMIT),
-    )
-    .await?;
+    let result = program::ask(&mut tx, &vocab, &program, DEFAULT_LIMIT).await?;
     tx.commit().await?;
     Ok(Json(result))
 }
@@ -102,18 +86,10 @@ pub(crate) async fn write(
     State(db): State<PgPool>,
     Extension(caller): Extension<Caller>,
     actor: Actor,
-    Json(input): Json<Write>,
+    Json(Program { program }): Json<Program>,
 ) -> Result<Json<Value>, AppError> {
     let mut tx = begin(&db, &caller, &actor, true).await?;
-    let result = program::apply_program(
-        &mut tx,
-        &actor,
-        &input.program,
-        &input.circle,
-        input.private,
-        &input.source_key,
-    )
-    .await?;
+    let result = program::apply_program(&mut tx, &actor, &program).await?;
     tx.commit().await?;
     Ok(Json(result))
 }
@@ -170,7 +146,7 @@ async fn begin(db: &PgPool, caller: &Caller, actor: &Actor, write: bool) -> Resu
     };
     sqlx::query(
         "select set_config('search_path','pg_catalog,datalog,pg_temp',true),
-        set_config('statement_timeout','5s',true), set_config('transaction_timeout','30s',true)",
+        set_config('jit','off',true), set_config('statement_timeout','5s',true), set_config('transaction_timeout','30s',true)",
     )
     .execute(&mut *transaction)
     .await?;
@@ -248,6 +224,12 @@ fn db_error(error: sqlx::Error) -> Error {
             );
         }
         Some("GRCFL") => return Error(StatusCode::CONFLICT, "Circle policy conflict".into()),
+        Some("40P01") => {
+            return Error(
+                StatusCode::CONFLICT,
+                "Another program writes the same objects. Send the program again".into(),
+            );
+        }
         Some("23505") => {
             return Error(StatusCode::CONFLICT, "Conflicting Datalog assertion".into());
         }
@@ -279,6 +261,11 @@ async fn run(tx: &mut Tx, sql: dl::Sql) -> Result<(Vec<String>, Vec<Vec<Value>>)
     for bind in sql.binds {
         query = query.bind(bind);
     }
+    // The planner cannot estimate row security: it expects a row or two and would compare every pair of rows.
+    sqlx::query("set local enable_nestloop=off")
+        .execute(&mut **tx)
+        .await
+        .map_err(db_error)?;
     let rows = query
         .fetch_one(&mut **tx)
         .instrument(telemetry::db_span("evaluate Datalog"))

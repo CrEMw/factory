@@ -22,7 +22,7 @@ const TENANT: &str = "aa000000-0000-4000-8000-000000000001";
 const DORA: &str = "bb000000-0000-4000-8000-000000000001";
 const ERIN: &str = "bb000000-0000-4000-8000-000000000002";
 
-async fn send(hub: &Router, request: Request<Body>) -> (StatusCode, Value) {
+pub(crate) async fn send(hub: &Router, request: Request<Body>) -> (StatusCode, Value) {
     let response = hub.clone().oneshot(request).await.unwrap();
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
@@ -113,6 +113,14 @@ async fn login(hub: &Router, user: &str, path: &str, object_id: &str) -> (Status
 }
 
 pub(crate) async fn fixture(prefix: &str) -> (PgPool, String, PgPool, PgPool, Router) {
+    fixture_at(prefix, None).await
+}
+
+/// With a version, stop at that migration and own the schema as an ordinary role, as an installation does.
+pub(crate) async fn fixture_at(
+    prefix: &str,
+    version: Option<i64>,
+) -> (PgPool, String, PgPool, PgPool, Router) {
     let _ = tracing_subscriber::fmt().with_test_writer().try_init();
     let uri = std::env::var("HUB_TEST_DB_URI").unwrap();
     let admin = PgPool::connect(&uri).await.unwrap();
@@ -123,8 +131,35 @@ pub(crate) async fn fixture(prefix: &str) -> (PgPool, String, PgPool, PgPool, Ro
         .unwrap();
     let (base, _) = uri.rsplit_once('/').unwrap();
     let scoped_uri = format!("{base}/{database}");
-    let owner = PgPool::connect(&scoped_uri).await.unwrap();
-    migrations::baseline().run(&owner).await.unwrap();
+    let mut owner = PgPool::connect(&scoped_uri).await.unwrap();
+    let mut migrator = migrations::baseline();
+    if let Some(version) = version {
+        let role = format!("{database}_owner");
+        sqlx::raw_sql(&format!(
+            "create role {role} nosuperuser createrole; grant hub, hub_web to {role} with admin option;
+             alter database {database} owner to {role}"
+        ))
+        .execute(&owner)
+        .await
+        .unwrap();
+        owner = PgPoolOptions::new()
+            .after_connect(move |conn, _| {
+                let set = format!("set role {role}");
+                Box::pin(async move {
+                    sqlx::query(&set).execute(conn).await?;
+                    Ok(())
+                })
+            })
+            .connect(&scoped_uri)
+            .await
+            .unwrap();
+        migrator.migrations = migrator
+            .iter()
+            .filter(|m| m.version <= version)
+            .cloned()
+            .collect();
+    }
+    migrator.run(&owner).await.unwrap();
     sqlx::query("select public.seed_instance('acme', 'Etc/UTC', 20, null, '{docs/superpowers}')")
         .execute(&owner)
         .await
@@ -335,7 +370,7 @@ async fn domain_routes_follow_circle_grants() {
     let edge = json!({"src": {"kind": "ticket", "key": agent}, "rel": "part_of", "dst": {"kind": "ticket", "key": human}});
     ok(&hub, "alice", "agent", "POST", "/api/edges", edge).await;
 
-    // Relations with account-wide cycle or cardinality checks stay closed to an actor who does not see every circle.
+    // The refusal of a cycle does not name its path to an actor who does not see every circle.
     let side = json!({"expected_revision": 1, "request_key": "side-circle", "policy": {
         "circles": [{"id": "side", "home": false}], "parents": [{"child": "side", "parent": "home"}]
     }});
@@ -345,7 +380,10 @@ async fn domain_routes_follow_circle_grants() {
     );
     let blocks = json!({"src": {"kind": "ticket", "key": human}, "rel": "blocks", "dst": {"kind": "ticket", "key": agent}});
     let (status, out) = call(&hub, "carol", "human", "POST", "/api/edges", blocks).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{out}");
+    assert_eq!(
+        (status, out),
+        (StatusCode::CONFLICT, json!({"error": "cycle", "path": []}))
+    );
 
     // An agent without agentWrite reads, but every write is refused. A human with the same membership writes.
     // The scope seed also created the root ticket of its example scope in the home circle.

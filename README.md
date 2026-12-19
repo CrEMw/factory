@@ -16,12 +16,12 @@ each other, and it exposes all of that to agents over MCP.
   the feed and the mailbox keys.
 - **GraphQL and MCP**: the Hub serves `query` and `subscribe` at `<origin>/mcp` (Streamable HTTP with
   OAuth sign-in). [Native Datalog](docs/datalog.md) uses `read_datalog` and `write_datalog` on that connection.
-  Legacy graph writers can use `mutate` until [cutover](docs/configuration.md#graphql-and-mcp).
+  GraphQL reads the native Datalog catalog. Persistent MCP writes use `write_datalog`.
   GraphQL clients can also use `<origin>/api/graphql` for authenticated same-origin requests and SSE.
   Use `__schema` to inspect types derived from the graph ontology.
 - **Write provenance**: every write records its actor, the person who owns it (the sign-in bound on `/people`) and,
-  for MCP, the OAuth client and the reason the agent states (`claim.why`, required on every write tool). The ticket
-  page shows this as History; the GraphQL `ticketHistory` field returns it.
+  for MCP, the OAuth client and the tool as the reason (`claim.why`). The ticket
+  page shows this as History.
 - **Plan views**: estimates and WSJF per ticket, plan scopes, a critical chain with a fever chart per scope
   (`/plan`), the next task per person (`/next`) and a ranked backlog (`/backlog`).
 - **UI language**: English by default, Russian with `HUB_LOCALE=ru`.

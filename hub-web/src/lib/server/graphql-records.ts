@@ -89,7 +89,7 @@ export function recordMutations(
     const { circleLabels, writerCircle, parent, expectedRevision, evidence, directoryIdentity, ...fields } = body;
     const identity = directoryIdentity as DirectoryIdentity | null | undefined;
     return { ...fields,
-      ...(parent != null && { parent: decodeNodeId(parent, scoped) }),
+      ...(parent != null && { parent: decodeNodeId(parent) }),
       ...(expectedRevision != null && { expected_revision: expectedRevision }),
       ...(evidence != null && { evidence: coordinate(evidence) }),
       ...(circleLabels !== undefined && { circle_labels: circleLabels }),
@@ -109,10 +109,9 @@ export function recordMutations(
       ...(kind && { expected_from_label: kind.from, expected_to_label: kind.to })
     };
   };
-  const decodeId = (value: unknown) => decodeNodeId(value, scoped);
   const decodeEndpoint = (value: unknown) => {
     const { id, ref } = value as { id?: string; ref?: string };
-    return id === undefined ? { ref } : { id: decodeId(id) };
+    return id === undefined ? { ref } : { id: decodeNodeId(id) };
   };
   return {
     createNode: { type: node, args: { input: input(new GraphQLInputObjectType({
@@ -122,7 +121,7 @@ export function recordMutations(
       name: 'UpdateNodeInput', fields: { name, properties, ...nodeInput.typedProperties }
     })) }, async resolve(_, { id, input }, context) {
       const { body, kind } = writeProperties(input, nodeInput.definitions);
-      const key = decodeNodeId(id, scoped);
+      const key = decodeNodeId(id);
       if (kind && kind.label !== await nodeLabel(context, key)) {
         throw new GraphQLError('Typed properties do not match a visible node');
       }
@@ -131,7 +130,7 @@ export function recordMutations(
     ...(connectSupported && { connectNodes: { type: edge, args: { input: input(new GraphQLInputObjectType({
       name: 'Graph_ConnectNodesInput', fields: { ...linkFields, from: id, to: id, ...edgeInput.typedProperties }
     })) }, resolve: (_, { input }, context) => context.request('POST', '/api/property-graph/edges?representation=graph', {
-      expected_from_label: null, expected_to_label: null, ...linkBody(input, decodeId)
+      expected_from_label: null, expected_to_label: null, ...linkBody(input, decodeNodeId)
     }) } }),
     ...(connectSupported && { disconnectEdge: {
       type: new GraphQLObjectType({ name: 'Graph_DisconnectResult', fields: {
@@ -141,7 +140,7 @@ export function recordMutations(
       args: { id, reason: { type: new GraphQLNonNull(new GraphQLEnumType({ name: 'Graph_EdgeCloseReason', values: {
         REMOVED: { value: 'removed' }, REJECTED: { value: 'rejected' }
       } })) } },
-      resolve: (_, { id, reason }, context) => context.request('PATCH', `/api/property-graph/edges/${decodeEdgeId(id, scoped)}`, { reason })
+      resolve: (_, { id, reason }, context) => context.request('PATCH', `/api/property-graph/edges/${decodeEdgeId(id)}`, { reason })
     } }),
     writeGraph: {
       description: 'Create graph nodes and directed edges in one transaction. Batch nodes require stable keys or verified directory identities.',
@@ -175,7 +174,7 @@ export function recordMutations(
         meeting: id, person: id, enabled: { type: new GraphQLNonNull(GraphQLBoolean) }
       }, description: 'Grant or revoke additive writes for an active registered reader of one imported occurrence.',
       resolve: (_, { meeting, person, enabled }, context) => context.request('POST', '/api/property-graph/meeting-write-grants', {
-        meeting: decodeId(meeting), person: decodeId(person), enabled
+        meeting: decodeNodeId(meeting), person: decodeNodeId(person), enabled
       }) }
     })
   };

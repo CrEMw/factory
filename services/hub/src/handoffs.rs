@@ -167,7 +167,7 @@ async fn link(tx: &mut Tx<'_>, src: i64, dst: i64, rel: &str) -> Result<(), AppE
 }
 
 async fn read(tx: &mut Tx<'_>, id: i64) -> Result<NodeRecord, AppError> {
-    sqlx::query_as("select case when graph.scoped() then scope_id::text else id::text end as id, \
+    sqlx::query_as("select id::text as id, \
         name, kind as label, graph.project_properties(kind,null,null,circle_labels,properties) as properties \
         from graph.node where id=$1")
         .bind(id).fetch_one(&mut **tx).await.map_err(db_error)
@@ -335,10 +335,69 @@ pub(crate) async fn advance(
     id: &str,
     properties: Properties,
 ) -> Result<NodeRecord, AppError> {
-    let value = Value::Object(properties);
+    let mut tx = begin(db, actor).await?;
+    let result = advance_in(&mut tx, actor, id, Value::Object(properties)).await?;
+    tx.commit().await.map_err(db_error)?;
+    Ok(result)
+}
+
+#[tracing::instrument(name = "handoff.dispatch", skip_all)]
+pub(crate) async fn dispatch(
+    tx: &mut Tx<'_>,
+    actor: &Actor,
+    id: &str,
+    destination: &str,
+    action: &str,
+    detail: &str,
+) -> Result<(), AppError> {
+    // Every claim is a new attempt, also after a proven unsent retry. The other steps replay by content.
+    let key: String = if action == "claim" {
+        sqlx::query_scalar("select 'claim:'||gen_random_uuid()")
+            .fetch_one(&mut **tx)
+            .await?
+    } else {
+        use sha2::Digest;
+        format!("{action}:{:x}", sha2::Sha256::digest(detail))
+    };
+    let mut input = json!({"transition":action,"event_key":key});
+    match action {
+        "claim" if detail.is_empty() => (),
+        "accepted" => input["receipt"] = json!(detail),
+        "delivered" | "acknowledged" => {
+            input["evidence"] = json!([{"kind":if action=="delivered" {"delivery"}else{"acknowledgement"},"source_ref":detail}])
+        }
+        _ => return Err(bad("invalid dispatch step")),
+    }
+    sqlx::query("select set_config('hub.handoff_write','on',true)")
+        .execute(&mut **tx)
+        .await?;
+    let found: Vec<String> = sqlx::query_scalar(
+        "select n.id::text from datalog.hub_dispatch r join graph.node n on graph.short_id(n.id)=$1
+         where r.c0=to_jsonb($1) and r.private_owner=$2
+           and r.c2=to_jsonb($3) and graph.writable(n.circle_labels,n.writer_circle)
+           and (select count(*) from datalog.hub_dispatch x where x.c0=r.c0)=1",
+    )
+    .bind(id)
+    .bind(&actor.id)
+    .bind(destination)
+    .fetch_all(&mut **tx)
+    .await?;
+    let [id] = found.as_slice() else {
+        return Err(conflict("handoff destination unavailable"));
+    };
+    advance_in(tx, actor, id, input).await?;
+    Ok(())
+}
+
+async fn advance_in(
+    tx: &mut Tx<'_>,
+    actor: &Actor,
+    id: &str,
+    value: Value,
+) -> Result<NodeRecord, AppError> {
     let change: Change =
         serde_json::from_value(value.clone()).map_err(|_| bad("invalid handoff transition"))?;
-    let (kind, from, to) = change.transition.step();
+
     if !bounded(&change.event_key, 128)
         || !has_reason(actor, change.reason.as_deref())
         || change.event_key == "queued"
@@ -379,29 +438,27 @@ pub(crate) async fn advance(
     {
         return Err(bad("invalid or unauthorized transition evidence"));
     }
-    let mut tx = begin(db, actor).await?;
+    let (kind, from, to) = change.transition.step();
     let (h, work_ticket, labels, writer, current): (i64,i64,Option<Vec<String>>,Option<String>,String) = sqlx::query_as(
         "select n.id,n.work_ticket,n.circle_labels,n.writer_circle,o.state from graph.node n join graph.handoff_outbox o on o.node_id=n.id \
          where n.account=public.instance_account() and n.work_owner=$1 and n.retired_at is null \
-           and (case when graph.scoped() then n.scope_id::text else n.id::text end)=$2 \
+           and n.id::text=$2 \
            and graph.writable(n.circle_labels,n.writer_circle) for update of o")
-        .bind(&actor.id).bind(id).fetch_optional(&mut *tx).await.map_err(db_error)?
+        .bind(&actor.id).bind(id).fetch_optional(&mut **tx).await.map_err(db_error)?
         .ok_or(AppError::Client(StatusCode::NOT_FOUND, "writable handoff not found"))?;
     let prior: Option<Value> = sqlx::query_scalar(
         "select input from graph.handoff_event where node_id=$1 and event_key=$2",
     )
     .bind(h)
     .bind(&change.event_key)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await
     .map_err(db_error)?;
     if let Some(prior) = prior {
         if prior != value || change.transition == Transition::Claim {
             return Err(conflict("handoff event was already recorded"));
         }
-        let record = read(&mut tx, h).await?;
-        tx.commit().await.map_err(db_error)?;
-        return Ok(record);
+        return read(tx, h).await;
     }
     let to = if change.transition == Transition::AttachEvidence {
         current.as_str()
@@ -426,11 +483,11 @@ pub(crate) async fn advance(
             change.observed_at
         ])
         .to_string();
-        let item = node(&mut tx,&actor.id,&anchor,"work_evidence",&key,&evidence.kind,json!({
+        let item = node(tx,&actor.id,&anchor,"work_evidence",&key,&evidence.kind,json!({
                 "source_ref":evidence.source_ref,"evidence_kind":evidence.kind,"revision":evidence.revision,
                 "observed_at":change.observed_at
         })).await?;
-        link(&mut tx, h, item, "handoff_evidence").await?;
+        link(tx, h, item, "handoff_evidence").await?;
     }
     sqlx::query(
         "update graph.handoff_outbox set state=$2, receipt=coalesce($3,receipt) where node_id=$1",
@@ -438,7 +495,7 @@ pub(crate) async fn advance(
     .bind(h)
     .bind(to)
     .bind(&change.receipt)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await
     .map_err(db_error)?;
     sqlx::query(
@@ -448,13 +505,11 @@ pub(crate) async fn advance(
     .bind(&change.event_key)
     .bind(kind)
     .bind(Json(value))
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await
     .map_err(db_error)?;
     sqlx::query("update graph.node set properties=properties || jsonb_build_object('delivery_state',$2::text) \
         || case when $3::text is null then '{}'::jsonb else jsonb_build_object('receipt',$3::text) end where id=$1")
-        .bind(h).bind(to).bind(&change.receipt).execute(&mut *tx).await.map_err(db_error)?;
-    let record = read(&mut tx, h).await?;
-    tx.commit().await.map_err(db_error)?;
-    Ok(record)
+        .bind(h).bind(to).bind(&change.receipt).execute(&mut **tx).await.map_err(db_error)?;
+    read(tx, h).await
 }

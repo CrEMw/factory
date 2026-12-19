@@ -173,7 +173,7 @@ export const meetingCommands = {
     output: object('PrivateTranscriptEmbeddingReceipt', { nodeId, dimensions: required('integer') }),
     description: 'Attach a capture embedding to your private transcript if its source text still matches.',
     async run({ series, occurrence, capture, vector }, { request }) {
-      const path = `${meetingPath(String(series), String(occurrence))}/private-transcripts/${decodeNodeId(capture, false)}/embedding`;
+      const path = `${meetingPath(String(series), String(occurrence))}/private-transcripts/${decodeNodeId(capture)}/embedding`;
       return receipt(await request('PATCH', path, snapshotBody(vector)));
     }
   }
