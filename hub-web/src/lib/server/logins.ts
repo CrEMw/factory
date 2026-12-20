@@ -87,11 +87,11 @@ function directoryHeaders(d: DirectoryIdentity): Record<string, string> {
 }
 
 /**
- * Registers and binds the person of this sign-in by the directory identity. False when the account belongs to another
- * directory identity. Any other failure does not block the sign-in.
+ * Registers and binds the person of this sign-in by the directory identity. A failure is logged and does not block
+ * the sign-in.
  */
-export async function registerSignIn(fetch: typeof globalThis.fetch, userId: string, who: Identity): Promise<boolean> {
-  if (!who.directoryIdentity) return true;
+export async function registerSignIn(fetch: typeof globalThis.fetch, userId: string, who: Identity): Promise<void> {
+  if (!who.directoryIdentity) return;
   const path = '/api/people/sign-in';
   try {
     const res = await hubFetch(fetch, path, {
@@ -104,11 +104,10 @@ export async function registerSignIn(fetch: typeof globalThis.fetch, userId: str
       body: JSON.stringify({ name: who.name }),
       signal: AbortSignal.timeout(5000)
     });
-    if (!res.ok) return !(await refused(`POST ${path}`, res)).includes('"not_your_login"');
+    if (!res.ok) await refused(`POST ${path}`, res);
   } catch (e) {
     console.error(`hub POST ${path}: ${e instanceof Error ? e.message : String(e)}`);
   }
-  return true;
 }
 
 export async function bindLogin(fetch: typeof globalThis.fetch, locals: App.Locals, handle: string, directoryIdentity?: DirectoryIdentity, now = Date.now()): Promise<FormOutcome> {

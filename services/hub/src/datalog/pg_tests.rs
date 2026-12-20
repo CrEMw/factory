@@ -913,6 +913,10 @@ async fn everyone_writes_their_own_facts() {
     )
     .await["data"]["changeCursor"]
         .clone();
+    // Nothing to deliver is a wait, not a refusal.
+    let idle = first_change(&hub, "mallory", "hub_title", &cursor);
+    let idle = tokio::time::timeout(std::time::Duration::from_secs(1), idle).await;
+    assert!(idle.is_err(), "{idle:?}");
     let notes = "?- hub_note(X,T).";
     // The same note of two people does not collide, and a repeat adds nothing.
     for user in ["bob", "mallory", "mallory"] {

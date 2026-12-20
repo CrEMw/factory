@@ -72,6 +72,10 @@ BEGIN
     SELECT handle INTO v_handle FROM graph.person_directory_identity
     WHERE (account, tenant_id, object_id) = (v_account, v_tenant, v_object);
     IF NOT FOUND THEN
+        -- A new person changes the owner of a mailbox key, so somebody who already has one links by hand.
+        IF EXISTS (SELECT FROM mailbox.keys WHERE id = v_actor) THEN
+            RETURN NULL;
+        END IF;
         -- A person added earlier without a directory identity is not duplicated, and an email does not prove who they are.
         IF EXISTS (SELECT FROM graph.person p JOIN auth."user" u ON lower(u.email) = lower(p.email)
                    WHERE p.account = v_account AND u.id = v_user
@@ -91,6 +95,10 @@ END
 $$;
 REVOKE ALL ON FUNCTION graph.bind_directory_login(text) FROM PUBLIC, hub_web;
 GRANT EXECUTE ON FUNCTION graph.bind_directory_login(text) TO hub;
+
+-- Hub Web links a directory identity to one account, and an account to one directory identity.
+CREATE UNIQUE INDEX account_entra_identity ON auth.account ("accountId") WHERE "providerId" = 'entra';
+CREATE UNIQUE INDEX account_entra_user ON auth.account ("userId") WHERE "providerId" = 'entra';
 
 -- People see and retire their own link even while their person has no circle.
 ALTER POLICY person_login_scope ON graph.person_login USING ('user:' || user_id = current_setting('hub.actor', true));

@@ -309,9 +309,32 @@ test('edgeUser: the entrance person gets one account, created on first sight, al
   // Only the three methods edgeUser calls.
   const adapter = fake as unknown as Parameters<typeof edgeUser>[0];
   const who = { email: 'a@example.org', name: 'A', named: true, provider: 'tailscale' as const };
-  assert.equal((await edgeUser(adapter, who)).id, 'u1');
-  assert.equal((await edgeUser(adapter, { ...who, name: 'A B' })).name, 'A B');
+  assert.equal((await edgeUser(adapter, who))?.id, 'u1');
+  assert.equal((await edgeUser(adapter, { ...who, name: 'A B' }))?.name, 'A B');
   assert.equal(users.size, 1);
   raced = true;
-  assert.equal((await edgeUser(adapter, { ...who, email: 'b@example.org' })).id, 'other');
+  assert.equal((await edgeUser(adapter, { ...who, email: 'b@example.org' }))?.id, 'other');
+});
+
+test('edgeUser: a directory identity is linked once and then selects the account', async () => {
+  const users = new Map([['a@example.org', { id: 'a', email: 'a@example.org', name: 'A' }]]);
+  const links: { userId: string; providerId: string; accountId: string }[] = [];
+  const fake = {
+    findUserByEmail: async (email: string) => (users.has(email) ? { user: users.get(email) } : null),
+    findUserById: async (id: string) => [...users.values()].find((u) => u.id === id),
+    findAccountByKey: async (k: { accountId: string }) => links.find((l) => l.accountId === k.accountId) ?? null,
+    findAccounts: async (id: string) => links.filter((l) => l.userId === id),
+    // The unique indexes of migration 1055.
+    async linkAccount(l: (typeof links)[number]) {
+      if (links.some((x) => x.userId === l.userId || x.accountId === l.accountId)) throw new Error('duplicate key');
+      links.push(l);
+    }
+  };
+  const adapter = fake as unknown as Parameters<typeof edgeUser>[0];
+  const who = (email: string, objectId: string) =>
+    ({ email, name: '', named: false, provider: 'cloudflare-access' as const, directoryIdentity: { tenantId: 't', objectId } });
+  assert.equal((await edgeUser(adapter, who('a@example.org', '1')))?.id, 'a');
+  assert.equal((await edgeUser(adapter, who('renamed@example.org', '1')))?.id, 'a', 'a new address keeps the account');
+  assert.equal(await edgeUser(adapter, who('a@example.org', '2')), null, 'a reassigned address does not give it away');
+  assert.equal(links.length, 1);
 });

@@ -178,12 +178,18 @@ export function addressMatcher(cidrs: readonly string[]): (ip: string) => boolea
   };
 }
 
+export const FOREIGN_ACCOUNT = 'This account belongs to another directory identity';
+
 /**
  * The Better Auth account of an entrance identity, created on first sight; the entrance name updates it. A
- * concurrent first request may create it first: then it is read again.
+ * concurrent first request may create it first: then it is read again. A verified directory identity is linked on first
+ * sight and then selects the account instead of the email. Null: the address belongs to another directory identity.
  */
 export async function edgeUser(adapter: AuthContext['internalAdapter'], who: Identity) {
-  let user = (await adapter.findUserByEmail(who.email))?.user;
+  const d = who.directoryIdentity;
+  const key = d && { providerId: 'entra', accountId: `${d.tenantId}:${d.objectId}` };
+  const linked = key && (await adapter.findAccountByKey(key));
+  let user = linked ? await adapter.findUserById(linked.userId) : (await adapter.findUserByEmail(who.email))?.user;
   if (!user) {
     try {
       user = await adapter.createUser({ email: who.email, name: who.name, emailVerified: true }, { method: who.provider });
@@ -194,6 +200,17 @@ export async function edgeUser(adapter: AuthContext['internalAdapter'], who: Ide
   } else if (who.named && user.name !== who.name) {
     user = (await adapter.updateUser(user.id, { name: who.name })) ?? user;
   }
+  if (key && !linked) {
+    try {
+      await adapter.linkAccount({ userId: user.id, ...key });
+    } catch (e) {
+      // Unique indexes: a concurrent request made the same link, or the account has another identity.
+      const account = await adapter.findAccountByKey(key);
+      if (account?.userId === user.id) return user;
+      if ((await adapter.findAccounts(user.id)).some((a) => a.providerId === key.providerId)) return null;
+      throw e;
+    }
+  }
   return user;
 }
 
@@ -203,8 +220,8 @@ export async function edgeUser(adapter: AuthContext['internalAdapter'], who: Ide
  * provider sent to /login with. The provider hook parses it: after setting the session it continues the authorization
  * itself and answers { redirect, url } instead of the body below.
  */
-/** Runs before the session is created; false refuses the sign-in. */
-export type OnSignIn = (userId: string, who: Identity) => Promise<boolean>;
+/** Runs after the sign-in; it must not throw. */
+export type OnSignIn = (userId: string, who: Identity) => Promise<void>;
 
 export function edgeLogin(providers: readonly EdgeProvider[], onSignIn?: OnSignIn) {
   const signInEdge = createAuthEndpoint(
@@ -215,12 +232,11 @@ export function edgeLogin(providers: readonly EdgeProvider[], onSignIn?: OnSignI
       if (!who) throw new APIError('UNAUTHORIZED', { message: 'No identity from the hub entrance (tailnet user device or Cloudflare Access)' });
       const adapter = ctx.context.internalAdapter;
       const user = await edgeUser(adapter, who);
-      if (onSignIn && !(await onSignIn(user.id, who))) {
-        throw new APIError('FORBIDDEN', { message: 'This account belongs to another directory identity' });
-      }
+      if (!user) throw new APIError('FORBIDDEN', { message: FOREIGN_ACCOUNT });
       const session = await adapter.createSession(user.id);
       if (!session) throw new APIError('INTERNAL_SERVER_ERROR', { message: 'session was not created' });
       await setSessionCookie(ctx, { session, user });
+      await onSignIn?.(user.id, who);
       return ctx.json({ user: { id: user.id, email: user.email, name: user.name } });
     }
   );

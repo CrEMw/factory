@@ -17,7 +17,8 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ### Changed
 
-- Refuse a browser sign-in to an account that is bound to another verified directory identity.
+- A verified directory identity selects the sign-in account instead of the email. Somebody who gets a reassigned
+  address is refused.
 - People see and retire their own sign-in link even while their person has no circle.
 
 ## [0.24.1] - 2026-12-19

@@ -22,7 +22,7 @@ export type AuthSettings = {
   trustedProxies?: string[];
   /** MCP client registration without sign-in (MCP_OPEN_CLIENT_REGISTRATION), open by default. */
   openClientRegistration?: boolean;
-  /** Runs on a sign-in through an entrance; false refuses it. */
+  /** Runs after a sign-in through an entrance; it must not throw. */
   onSignIn?: OnSignIn;
   plugins?: BetterAuthOptions['plugins'];
 };

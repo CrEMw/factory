@@ -92,22 +92,20 @@ test('forms without a fresh session are refused before hub; fresh ones reach hub
   }
 });
 
-test('a sign-in registers the verified directory identity and fails only for a foreign account', async () => {
+test('a sign-in registers the verified directory identity and never throws', async () => {
   const restore = quiet();
   try {
     const who = { email: 'alice@example.com', name: 'Alice', named: true, provider: 'cloudflare-access' as const };
     const hub = fakeHub(() => new Response('{}', { status: 403 }));
-    assert.equal(await registerSignIn(hub.fetch, 'u1', who), true);
+    await registerSignIn(hub.fetch, 'u1', who);
     assert.equal(hub.seen.length, 0, 'no verified identity, no call');
-    assert.equal(await registerSignIn(hub.fetch, 'u1', { ...who, directoryIdentity }), true);
+    await registerSignIn(hub.fetch, 'u1', { ...who, directoryIdentity });
     assert.equal(hub.seen[0].url, 'http://hub.test/api/people/sign-in');
     assert.equal(hub.seen[0].body, '{"name":"Alice"}');
     assert.equal(hub.seen[0].headers['x-hub-actor'], 'user:u1');
     assert.equal(hub.seen[0].headers['x-hub-fresh'], '1');
     assert.equal(hub.seen[0].headers['x-hub-entra-object-id'], directoryIdentity.objectId);
-    assert.equal(await registerSignIn(async () => { throw new Error('down'); }, 'u1', { ...who, directoryIdentity }), true);
-    const foreign = fakeHub(() => new Response('{"error":"not_your_login"}', { status: 403 }));
-    assert.equal(await registerSignIn(foreign.fetch, 'u1', { ...who, directoryIdentity }), false);
+    await registerSignIn(async () => { throw new Error('down'); }, 'u1', { ...who, directoryIdentity });
   } finally {
     restore();
   }
