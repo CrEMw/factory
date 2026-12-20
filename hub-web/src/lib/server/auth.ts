@@ -3,6 +3,7 @@ import { building } from '$app/env';
 import { getRequestEvent } from '$app/server';
 import { createAuth, envFlag } from './auth-config';
 import { readIdentityConfig, trustedProxyCidrs } from './identity/index';
+import { registerSignIn } from './logins';
 
 // During the build SvelteKit loads server modules without the environment: placeholders are used then
 // (the pg pool does not connect until asked).
@@ -39,6 +40,7 @@ export const auth = createAuth({
   appName: env.HUB_APP_NAME?.trim() || hubName,
   trustedProxies: trustedProxyCidrs(env),
   openClientRegistration: envFlag(env.MCP_OPEN_CLIENT_REGISTRATION, true),
+  onSignIn: (userId, who) => registerSignIn(fetch, userId, who),
   plugins: [sveltekitCookies(getRequestEvent)]
 });
 

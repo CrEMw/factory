@@ -287,6 +287,22 @@ pub(crate) async fn begin_graph_snapshot(
     Ok(tx)
 }
 
+/// Check that the circle policy is valid, for a path where the actor may have no circle.
+pub(crate) async fn require_policy(tx: &mut Transaction<'_, Postgres>) -> Result<(), AppError> {
+    let ready: bool = sqlx::query_scalar("select graph.scope_ready()")
+        .fetch_one(&mut **tx)
+        .instrument(telemetry::db_span("check graph policy"))
+        .await
+        .context("check graph policy")?;
+    if !ready {
+        return Err(AppError::Client(
+            StatusCode::FORBIDDEN,
+            "graph access is not authorized",
+        ));
+    }
+    Ok(())
+}
+
 /// Check policy and membership in the transaction that will read or write graph records.
 pub(crate) async fn require_graph_scope(
     tx: &mut Transaction<'_, Postgres>,

@@ -9,6 +9,8 @@ decl hub_body(ticket: hub_node, body: string) one.
 decl hub_priority(ticket: hub_node, priority: string) one.
 decl hub_tag(ticket: hub_node, tag: string).
 decl hub_status(ticket: hub_node, status: string) one.
+% People write facts of this one themselves.
+decl hub_note(about: hub_node, text: string).
 decl hub_dispatch(handoff: hub_node, state: string, destination: string, circle: string).
 decl hub_accepted(handoff: hub_node, destination: string, receipt: string).
 decl hub_delivered(handoff: hub_node, destination: string, source: string).

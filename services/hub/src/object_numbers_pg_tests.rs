@@ -31,7 +31,8 @@ const REFERENCES: &str = "select jsonb_build_object(
     'constraints',(select jsonb_agg(jsonb_build_array(conrelid::regclass,conname,pg_get_constraintdef(oid),convalidated) order by conrelid::regclass::text,conname)
         from pg_constraint where connamespace='graph'::regnamespace and pg_get_constraintdef(oid) !~ 'scope_id' and conname<>'circle_id_check'),
     'triggers',(select jsonb_agg(jsonb_build_array(tgrelid::regclass,tgname,pg_get_triggerdef(oid),tgenabled) order by tgrelid::regclass::text,tgname)
-        from pg_trigger where not tgisinternal and tgname not in ('check_circle_node_collision','bind_circle_node','check_team_name') and pg_get_triggerdef(oid) !~ 'datalog.(mark|flush)_graph'))";
+        from pg_trigger where not tgisinternal and tgname not in ('check_circle_node_collision','bind_circle_node','check_team_name')
+            and not (tgrelid='graph.node'::regclass and tgname in ('check_fact_scope','check_new_fact_scope')) and pg_get_triggerdef(oid) !~ 'datalog.(mark|flush)_graph'))";
 
 async fn facts(owner: &PgPool, name: &str) -> Value {
     sqlx::query_scalar("select coalesce(jsonb_agg(f.args order by f.id),'[]') from datalog.fact f join datalog.predicate p on p.id=f.predicate where p.name=$1")

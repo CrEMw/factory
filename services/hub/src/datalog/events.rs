@@ -78,7 +78,7 @@ async fn next_change(
         let denied = |_| Error::new("Subscription access unavailable");
         let mut tx = db.begin().await.map_err(db_error)?;
         tx::set_actor(&mut tx, actor).await.map_err(denied)?;
-        tx::require_graph_scope(&mut tx)
+        tx::require_policy(&mut tx)
             .await
             .map_err(|_| Error::new("Subscription access unavailable"))?;
         let next: Option<(i64, String, String, String)> = sqlx::query_as(
@@ -105,7 +105,8 @@ async fn next_change(
         };
         if next.is_none() && objects && tail == 0 {
             // Number the new changes last: the lock is held until the commit.
-            sqlx::query("select graph.publish_event_delivery_positions()")
+            // A reader without a circle has none of them.
+            sqlx::query("select graph.publish_event_delivery_positions() where cardinality(graph.visible_circles()) > 0")
                 .execute(&mut *tx)
                 .await
                 .map_err(db_error)?;

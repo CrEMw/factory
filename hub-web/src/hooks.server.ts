@@ -5,7 +5,7 @@ import { sequence } from '@sveltejs/kit/hooks';
 import { building } from '$app/env';
 import { svelteKitHandler } from 'better-auth/svelte-kit';
 import { auth, hubName, identity } from '#lib/server/auth';
-import { addressMatcher, edgeIdentity, edgeProviders, edgeUser, openPath, trustedProxyCidrs } from '#lib/server/identity/index';
+import { addressMatcher, edgeIdentity, edgeProviders, edgeUser, FOREIGN_ACCOUNT, openPath, trustedProxyCidrs } from '#lib/server/identity/index';
 import { locale } from '#lib/server/locale';
 import { unauthenticatedResponse } from '#lib/server/logins';
 
@@ -66,6 +66,7 @@ const authHandle: Handle = async ({ event, resolve }) => {
     const who = await edgeIdentity(event.request.headers, providers);
     if (!who) return unauthenticatedResponse(event.request, event.url, !!identity.oidc);
     const user = await edgeUser((await auth.$context).internalAdapter, who);
+    if (!user) return new Response(FOREIGN_ACCOUNT, { status: 403 });
     event.locals.user = { id: user.id, email: user.email, name: user.name };
   }
   // Sign-in freshness: linking on /people and key decisions on /agents need a sign-in no older than 5 minutes.

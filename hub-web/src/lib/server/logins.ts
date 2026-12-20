@@ -4,7 +4,7 @@
 // and hub answers in human words. hub-web rolls out before hub: an empty 404 means "still rolling out".
 import { t, type Key } from '#lib/i18n/index';
 import { actorHeaders, formActor, hubFetch, missingRoute, refused, sendJson, type Actor } from '#lib/server/hub';
-import type { DirectoryIdentity } from '#lib/server/identity/index';
+import type { DirectoryIdentity, Identity } from '#lib/server/identity/index';
 
 /** A live link from GET /api/people/logins. */
 export type Login = { user_id: string; handle: string; actor: string; created_at: string };
@@ -82,6 +82,34 @@ function freshHuman(locals: App.Locals, now: number) {
   return { actor };
 }
 
+function directoryHeaders(d: DirectoryIdentity): Record<string, string> {
+  return { 'x-hub-entra-tenant-id': d.tenantId, 'x-hub-entra-object-id': d.objectId };
+}
+
+/**
+ * Registers and binds the person of this sign-in by the directory identity. A failure is logged and does not block
+ * the sign-in.
+ */
+export async function registerSignIn(fetch: typeof globalThis.fetch, userId: string, who: Identity): Promise<void> {
+  if (!who.directoryIdentity) return;
+  const path = '/api/people/sign-in';
+  try {
+    const res = await hubFetch(fetch, path, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        ...actorHeaders({ kind: 'human', id: `user:${userId}`, fresh: true }),
+        ...directoryHeaders(who.directoryIdentity)
+      },
+      body: JSON.stringify({ name: who.name }),
+      signal: AbortSignal.timeout(5000)
+    });
+    if (!res.ok) await refused(`POST ${path}`, res);
+  } catch (e) {
+    console.error(`hub POST ${path}: ${e instanceof Error ? e.message : String(e)}`);
+  }
+}
+
 export async function bindLogin(fetch: typeof globalThis.fetch, locals: App.Locals, handle: string, directoryIdentity?: DirectoryIdentity, now = Date.now()): Promise<FormOutcome> {
   const h = handle.trim().toLowerCase();
   if (!/^(?!none$)[a-z][a-z0-9-]{0,39}$/.test(h)) return { ok: false, status: 400, message: t('auth.logins.pickPerson') };
@@ -94,8 +122,7 @@ export async function bindLogin(fetch: typeof globalThis.fetch, locals: App.Loca
     headers: {
       'content-type': 'application/json',
       ...actorHeaders(who.actor),
-      'x-hub-entra-tenant-id': directoryIdentity.tenantId,
-      'x-hub-entra-object-id': directoryIdentity.objectId
+      ...directoryHeaders(directoryIdentity)
     },
     body: JSON.stringify({ handle: h })
   }));

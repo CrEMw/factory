@@ -51,7 +51,7 @@ function registerDatalogTools(server: McpServer, userId?: string, clientId?: str
   }, (input, ctx) => run('read', input, ctx.mcpReq.signal));
   server.registerTool('write_datalog', {
     description: 'Write facts, rules and declarations, or withdraw a fact with retract. A fact without a circle is private to the signed-in user, ' +
-      'and the result counts them in private. note("a")@"circle". shares it, and ?- note(X)@C. reads its circle. ' +
+      'and needs no right in any circle: hub_note("4r", "Call back"). The result counts them in private. note("a")@"circle". shares it, and ?- note(X)@C. reads its circle. ' +
       'A new predicate or rule needs a circle: decl note(text: string)@"circle". A circle is its ID or the name of its team. IDs are quoted Base32 strings, as in GraphQL. ' +
       'retract of a fact that is not there is a conflict, so retract hub_status("4r", "open"). hub_status("4r", "doing"). takes a ticket only once. ' +
       'ticket(T)@"circle". hub_title(T, "Title"). hub_project(T, "project"). creates a ticket, and T is its ID in the whole program. ' +
