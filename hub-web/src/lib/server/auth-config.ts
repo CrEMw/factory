@@ -5,7 +5,7 @@ import { APIError, createAuthMiddleware } from 'better-auth/api';
 import { jwt } from 'better-auth/plugins';
 import { mcp } from '@better-auth/mcp';
 import { Pool } from 'pg';
-import { DEFAULT_TRUSTED_PROXY_CIDRS, edgeLogin, edgeProviders, trustedOrigins, type IdentityConfig } from '#lib/server/identity/index';
+import { DEFAULT_TRUSTED_PROXY_CIDRS, edgeLogin, edgeProviders, trustedOrigins, type IdentityConfig, type OnSignIn } from '#lib/server/identity/index';
 import { oidcPlugin } from '#lib/server/identity/oidc';
 
 export type AuthSettings = {
@@ -22,6 +22,8 @@ export type AuthSettings = {
   trustedProxies?: string[];
   /** MCP client registration without sign-in (MCP_OPEN_CLIENT_REGISTRATION), open by default. */
   openClientRegistration?: boolean;
+  /** Runs on a sign-in through an entrance; false refuses it. */
+  onSignIn?: OnSignIn;
   plugins?: BetterAuthOptions['plugins'];
 };
 
@@ -80,7 +82,7 @@ export function authOptions(s: AuthSettings) {
         clientRegistrationDefaultApplicationType: 'infer',
         scopes: ['openid', 'profile', 'email', 'offline_access'],
       }),
-      edgeLogin(edgeProviders(s.identity ?? {}, { nodeEnv: s.nodeEnv })),
+      edgeLogin(edgeProviders(s.identity ?? {}, { nodeEnv: s.nodeEnv }), s.onSignIn),
       ...(s.identity?.oidc ? [oidcPlugin(s.identity.oidc)] : []),
       ...(s.plugins ?? []),
     ],

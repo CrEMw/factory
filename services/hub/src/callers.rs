@@ -298,6 +298,7 @@ pub fn route_allowed(caller: &str, method: &Method, path: &str) -> bool {
     }
     if method == Method::POST
         && (path == "/api/people/logins"
+            || path == crate::logins::SIGN_IN_PATH
             || (path.starts_with("/api/people/logins/") && path.ends_with("/retire")))
     {
         return caller == "hub-web";

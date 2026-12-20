@@ -6,6 +6,20 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-20
+
+### Added
+
+- Write private notes without a right in any circle: `hub_note("4r", "Call back").` A fact without a circle now needs
+  only a visible predicate, and everyone who signs in sees the predicates that come with the Hub. Migration 1055.
+- Register and bind a person by their verified Entra tenant and object IDs on the first sign-in through `/login`.
+  This needs `AUTH_CF_ACCESS_ENTRA_TENANT_ID` and the `tid` and `oid` claims in the Cloudflare Access token.
+
+### Changed
+
+- Refuse a browser sign-in to an account that is bound to another verified directory identity.
+- People see and retire their own sign-in link even while their person has no circle.
+
 ## [0.24.1] - 2026-12-19
 
 ### Fixed

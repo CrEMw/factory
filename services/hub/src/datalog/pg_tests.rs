@@ -585,7 +585,8 @@ async fn native_programs_use_the_readers_facts_even_for_rules_and_events() {
         .execute(&owner)
         .await
         .unwrap();
-    let (status, _) = call(
+    // Without a circle the predicates of the circle no longer exist for the reader.
+    let (status, result) = call(
         &hub,
         "bob",
         "agent",
@@ -594,7 +595,11 @@ async fn native_programs_use_the_readers_facts_even_for_rules_and_events() {
         json!({"operation":"query","request":ask}),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert!(
+        result["errors"].is_array() && result["data"].is_null(),
+        "{result}"
+    );
     db.close().await;
     owner.close().await;
     sqlx::query(&format!("drop database {database} with (force)"))
@@ -851,6 +856,262 @@ async fn circle_owner_controls_only_their_team() {
     db.close().await;
     owner.close().await;
     sqlx::query(&format!("drop database {database} with (force)"))
+        .execute(&admin)
+        .await
+        .unwrap();
+}
+
+/// A person without any right, and one without any circle, keep facts that only they and their agent read.
+#[tokio::test]
+#[ignore = "needs Aspire PostgreSQL"]
+async fn everyone_writes_their_own_facts() {
+    let (admin, database, owner, db, hub) = fixture("private").await;
+    sqlx::raw_sql(
+        "begin; set local hub.actor='fixture'; set local hub.actor_kind='seed';
+         insert into graph.circle values ('home',true),('team',false);
+         insert into graph.circle_parent values ('team','home');
+         insert into graph.circle_ontology(circle,namespace) values ('team','crew');
+         insert into graph.circle_member(circle,principal,can_write,agent_read,agent_write,can_schema,is_owner) values
+           ('team','user:alice',true,true,true,true,true),('home','user:bob',false,true,false,false,false);
+         insert into public.tickets(code,project,summary) values ('a','demo','Hidden');
+         update graph.node set circle_labels=array['home'],writer_circle='home' where kind='ticket';
+         commit;",
+    )
+    .execute(&owner)
+    .await
+    .unwrap();
+    // A repeated seed keeps the predicate and the notes.
+    for _ in 0..2 {
+        let mut tx = owner.begin().await.unwrap();
+        sqlx::raw_sql("set local hub.actor='fixture';set local hub.actor_kind='seed'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        super::declare_graph(&mut tx).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+    let post = |user: &'static str, path, program: &str| {
+        call(
+            &hub,
+            user,
+            "agent",
+            "POST",
+            path,
+            json!({"program":program}),
+        )
+    };
+    let write = |user, program: &str| post(user, super::WRITE_PATH, program);
+    let read = |user, program: &str| post(user, super::READ_PATH, program);
+    let made = write("alice", r#"decl plan(x:string)@"team"."#).await;
+    assert_eq!(made.0, StatusCode::OK, "{made:?}");
+
+    let cursor = send(
+        &hub,
+        "mallory",
+        "query",
+        json!({"query":"{ changeCursor }"}),
+    )
+    .await["data"]["changeCursor"]
+        .clone();
+    let notes = "?- hub_note(X,T).";
+    // The same note of two people does not collide, and a repeat adds nothing.
+    for user in ["bob", "mallory", "mallory"] {
+        let (status, result) =
+            write(user, &format!(r#"hub_note("4r","call back"). {notes}"#)).await;
+        assert_eq!(status, StatusCode::OK, "{user} {result}");
+        assert_eq!(result["private"], 1, "{result}");
+        assert_eq!(result["rows"], json!([["4r", "call back"]]), "{result}");
+    }
+    let change = first_change(&hub, "mallory", "hub_note", &cursor).await;
+    assert_eq!(
+        change["data"]["changes"]["predicate"], "hub_note",
+        "{change}"
+    );
+    let events: i64 = sqlx::query_scalar("select count(*) from datalog.event where kind='fact'")
+        .fetch_one(&owner)
+        .await
+        .unwrap();
+    assert_eq!(events, 2);
+    assert_eq!(read("alice", notes).await.1["rows"], json!([]));
+
+    // The vocabulary gives a person without a circle no data of the installation.
+    for program in [
+        "?- hub_title(X,T).",
+        "?- hub_name(X,N).",
+        "?- hub_kind(X,K).",
+        "?- hub_member(U,C).",
+        "?- hub_precedes(X,Y).",
+    ] {
+        let (status, result) = read("mallory", program).await;
+        assert_eq!(status, StatusCode::OK, "{program} {result}");
+        assert_eq!(result["rows"], json!([]), "{program}");
+    }
+    assert_eq!(
+        read("bob", "?- hub_title(X,T).").await.1["rows"][0][1],
+        "Hidden"
+    );
+    for (user, program) in [
+        // A shared fact, a ticket and a circle still need their rights. A hidden predicate stays unknown.
+        ("bob", r#"hub_note("4r","all")@"home"."#),
+        ("mallory", r#"hub_note("4r","all")@"home"."#),
+        (
+            "bob",
+            r#"ticket(T)@"home". hub_title(T,"x"). hub_project(T,"demo")."#,
+        ),
+        ("mallory", r#"hub_parent("mine","home")."#),
+        ("mallory", r#"decl own(x:string)@"home"."#),
+        ("bob", r#"crew_plan("x")."#),
+        ("mallory", r#"hub_status("4r","done")."#),
+        ("bob", r#"retract hub_note("4r","call back")@"home"."#),
+        ("alice", r#"retract hub_note("4r","call back")."#),
+    ] {
+        let (status, result) = write(user, program).await;
+        assert!(
+            status.is_client_error(),
+            "{user} {program} {status} {result}"
+        );
+    }
+    // The database refuses a fact of somebody else, whatever the service sends.
+    let mut tx = db.begin().await.unwrap();
+    sqlx::raw_sql("set local hub.actor='user:mallory'; set local hub.actor_kind='agent'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let forged = sqlx::query(
+        "insert into datalog.fact(predicate,args,circle_labels,writer_circle,private_owner,source_key)
+         select id,'[\"4r\",\"forged\"]',circle_labels,writer_circle,'user:bob','program' from datalog.predicate where name='hub_note'",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap_err();
+    assert_eq!(
+        forged.as_database_error().unwrap().code().as_deref(),
+        Some("42501")
+    );
+    drop(tx);
+    let gone = write(
+        "mallory",
+        &format!(r#"retract hub_note("4r","call back"). {notes}"#),
+    )
+    .await;
+    assert_eq!(gone.1["rows"], json!([]), "{gone:?}");
+    assert_eq!(
+        read("bob", notes).await.1["rows"],
+        json!([["4r", "call back"]])
+    );
+    // Other routes still need a circle.
+    let closed = call(&hub, "mallory", "human", "GET", "/api/people", Value::Null).await;
+    assert_eq!(closed.0, StatusCode::FORBIDDEN, "{closed:?}");
+
+    let sign_in = |user: &'static str, object: Option<&'static str>, fresh: bool| {
+        let mut request = Request::post(crate::logins::SIGN_IN_PATH)
+            .header("authorization", format!("Bearer {WEB}"))
+            .header(callers::CALLER_HEADER, "hub-web")
+            .header(tx::ACTOR_HEADER, format!("user:{user}"))
+            .header(tx::ACTOR_KIND_HEADER, "human")
+            .header("content-type", "application/json");
+        if fresh {
+            request = request.header(tx::FRESH_HEADER, "1");
+        }
+        if let Some(object) = object {
+            request = request
+                .header(
+                    "x-hub-entra-tenant-id",
+                    "ab000000-0000-4000-8000-000000000000",
+                )
+                .header("x-hub-entra-object-id", object);
+        }
+        let request = request
+            .body(Body::from(r#"{"name":"New Person"}"#))
+            .unwrap();
+        let hub = hub.clone();
+        async move {
+            let response = hub.oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 16)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or_default(),
+            )
+        }
+    };
+    let (one, two) = (
+        "ab000000-0000-4000-8000-000000000001",
+        "ab000000-0000-4000-8000-000000000002",
+    );
+    assert_eq!(
+        sign_in("mallory", None, true).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        sign_in("mallory", Some(one), false).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (a, b) = tokio::join!(
+        sign_in("mallory", Some(one), true),
+        sign_in("mallory", Some(one), true)
+    );
+    assert_eq!(a.0, StatusCode::OK, "{a:?}");
+    assert_eq!(a, b);
+    // One directory identity is one person, and another identity does not get the account of the first.
+    assert_eq!(
+        sign_in("carol", Some(one), true).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        sign_in("mallory", Some(two), true).await,
+        (StatusCode::FORBIDDEN, json!({"error":"not_your_login"}))
+    );
+    // The link of a person without a circle is their own provenance.
+    let mut tx = db.begin().await.unwrap();
+    let mallory = tx::Actor {
+        id: "user:mallory".into(),
+        kind: "agent".into(),
+        meta: None,
+    };
+    let handle = tx::set_actor(&mut tx, &mallory).await.unwrap();
+    assert_eq!(a.1["handle"].as_str(), handle.as_deref());
+    drop(tx);
+    // Somebody added by hand earlier is not registered twice.
+    sqlx::raw_sql(
+        "begin; set local hub.actor='fixture'; set local hub.actor_kind='seed';
+         insert into graph.node(kind,key) values ('person','bob');
+         insert into graph.person(node_id,handle,name,email) select id,'bob','Bob','Bob@example.com' from graph.node where key='bob';
+         commit;",
+    )
+    .execute(&owner)
+    .await
+    .unwrap();
+    assert_eq!(
+        sign_in("bob", Some(two), true).await,
+        (StatusCode::OK, json!({"handle":null}))
+    );
+    let state: (i64, i64, bool) = sqlx::query_as(
+        "select (select count(*) from graph.person), (select count(*) from graph.person_login),
+            exists(select from graph.circle_member where principal in ('user:mallory','user:carol'))",
+    )
+    .fetch_one(&owner)
+    .await
+    .unwrap();
+    assert_eq!(state, (2, 1, false));
+    let hidden: bool = sqlx::query_scalar(
+        "select bool_and(circle_labels is null and writer_circle is null) from graph.node where kind='person'",
+    )
+    .fetch_one(&owner)
+    .await
+    .unwrap();
+    assert!(hidden);
+    assert_eq!(
+        read("mallory", "?- hub_name(X,N).").await.1["rows"],
+        json!([])
+    );
+
+    drop(hub);
+    db.close().await;
+    owner.close().await;
+    sqlx::query(&format!("drop database {database}"))
         .execute(&admin)
         .await
         .unwrap();

@@ -203,7 +203,10 @@ export async function edgeUser(adapter: AuthContext['internalAdapter'], who: Ide
  * provider sent to /login with. The provider hook parses it: after setting the session it continues the authorization
  * itself and answers { redirect, url } instead of the body below.
  */
-export function edgeLogin(providers: readonly EdgeProvider[]) {
+/** Runs before the session is created; false refuses the sign-in. */
+export type OnSignIn = (userId: string, who: Identity) => Promise<boolean>;
+
+export function edgeLogin(providers: readonly EdgeProvider[], onSignIn?: OnSignIn) {
   const signInEdge = createAuthEndpoint(
     '/sign-in/edge',
     { method: 'POST', requireHeaders: true, body: z.object({ oauth_query: z.string().max(8000).optional() }) },
@@ -212,6 +215,9 @@ export function edgeLogin(providers: readonly EdgeProvider[]) {
       if (!who) throw new APIError('UNAUTHORIZED', { message: 'No identity from the hub entrance (tailnet user device or Cloudflare Access)' });
       const adapter = ctx.context.internalAdapter;
       const user = await edgeUser(adapter, who);
+      if (onSignIn && !(await onSignIn(user.id, who))) {
+        throw new APIError('FORBIDDEN', { message: 'This account belongs to another directory identity' });
+      }
       const session = await adapter.createSession(user.id);
       if (!session) throw new APIError('INTERNAL_SERVER_ERROR', { message: 'session was not created' });
       await setSessionCookie(ctx, { session, user });

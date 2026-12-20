@@ -4,6 +4,7 @@
 //! GET  /api/people/logins[?user_id=]       live bindings (with `user_id`: zero or one)
 //! POST /api/people/logins                  `{handle}` -> 201: "this is me", bind one's own account
 //! POST /api/people/logins/{handle}/retire  retire one's own binding
+//! POST /api/people/sign-in                 `{name}`: register and bind the verified directory identity of this sign-in
 //!
 //! Both writes only from a human (`human`, hub-web form) with a fresh sign-in (`x-hub-fresh: 1`, signed in no more than 5
 //! minutes ago): otherwise 403 `requires_human` or `fresh_session_required`. The account comes from the actor `user:<id>`, not from
@@ -189,6 +190,39 @@ pub async fn bind_login(
     tx.commit().await.context("commit login")?;
     tracing::info!(handle = login.handle.as_str(), "login bound to a person");
     Ok((StatusCode::CREATED, Json(login)))
+}
+
+/// Hub Web calls this on sign-in, before the person has any circle. It registers and binds them by the directory identity.
+pub const SIGN_IN_PATH: &str = "/api/people/sign-in";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignIn {
+    name: String,
+}
+
+pub async fn sign_in(
+    State(db): State<PgPool>,
+    actor: Actor,
+    Fresh(fresh): Fresh,
+    VerifiedDirectoryIdentity(identity): VerifiedDirectoryIdentity,
+    Json(SignIn { name }): Json<SignIn>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    require_fresh_human(&actor, fresh)?;
+    let Some(identity) = identity.filter(|_| migrations::uses_baseline()) else {
+        return Err(err(StatusCode::FORBIDDEN, "directory_identity_required"));
+    };
+    let mut tx = tx::begin(&db, &actor).await?;
+    tx::set_fresh(&mut tx).await?;
+    identity.set_verified(&mut tx).await?;
+    let handle: Option<String> = sqlx::query_scalar("select graph.bind_directory_login($1)")
+        .bind(name.trim())
+        .fetch_one(&mut *tx)
+        .instrument(telemetry::db_span("bind directory login"))
+        .await
+        .map_err(|e| identity_error(e, "bind directory login"))?;
+    tx.commit().await.context("commit sign-in")?;
+    Ok(Json(json!({ "handle": handle })))
 }
 
 pub async fn retire_login(

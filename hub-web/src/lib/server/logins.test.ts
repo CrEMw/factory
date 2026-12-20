@@ -4,7 +4,7 @@ import { mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { actorHeaders, formActor, FRESH_MS, isFresh } from '#lib/server/hub';
 import { setLocale, t } from '#lib/i18n/index';
-import { bindLogin, fingerprint, listLogins, myHandle, reloginHref, retireLogin, reviewKey, safeNext, unauthenticatedResponse } from '#lib/server/logins';
+import { bindLogin, fingerprint, listLogins, myHandle, reloginHref, registerSignIn, retireLogin, reviewKey, safeNext, unauthenticatedResponse } from '#lib/server/logins';
 import { personFor } from '#lib/plan/person';
 import type { Person } from '#lib/server/hub';
 
@@ -87,6 +87,27 @@ test('forms without a fresh session are refused before hub; fresh ones reach hub
     assert.equal((await bindLogin(hub.fetch, locals(NOW - 1000), 'none', directoryIdentity, NOW)).ok, false);
     assert.equal((await reviewKey(hub.fetch, locals(NOW - 1000), 'x', 'maybe', NOW)).ok, false);
     assert.equal(hub.seen.length, 3, 'bad input does not reach hub');
+  } finally {
+    restore();
+  }
+});
+
+test('a sign-in registers the verified directory identity and fails only for a foreign account', async () => {
+  const restore = quiet();
+  try {
+    const who = { email: 'alice@example.com', name: 'Alice', named: true, provider: 'cloudflare-access' as const };
+    const hub = fakeHub(() => new Response('{}', { status: 403 }));
+    assert.equal(await registerSignIn(hub.fetch, 'u1', who), true);
+    assert.equal(hub.seen.length, 0, 'no verified identity, no call');
+    assert.equal(await registerSignIn(hub.fetch, 'u1', { ...who, directoryIdentity }), true);
+    assert.equal(hub.seen[0].url, 'http://hub.test/api/people/sign-in');
+    assert.equal(hub.seen[0].body, '{"name":"Alice"}');
+    assert.equal(hub.seen[0].headers['x-hub-actor'], 'user:u1');
+    assert.equal(hub.seen[0].headers['x-hub-fresh'], '1');
+    assert.equal(hub.seen[0].headers['x-hub-entra-object-id'], directoryIdentity.objectId);
+    assert.equal(await registerSignIn(async () => { throw new Error('down'); }, 'u1', { ...who, directoryIdentity }), true);
+    const foreign = fakeHub(() => new Response('{"error":"not_your_login"}', { status: 403 }));
+    assert.equal(await registerSignIn(foreign.fetch, 'u1', { ...who, directoryIdentity }), false);
   } finally {
     restore();
   }

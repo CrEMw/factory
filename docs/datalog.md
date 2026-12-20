@@ -47,6 +47,16 @@ The first fact goes to the circle of the team `AI Team`. The second stays privat
 `{"statements":2,"private":1}`. `statements` counts accepted statements, including replays, and
 `private` counts the facts that only their author can read.
 
+A private fact needs no right in any circle. It is enough to see the predicate, and everyone who signs in sees
+the predicates that come with the Hub. People write `hub_note(About, Text)` themselves:
+
+```prolog
+hub_note("4r", "Call back on Monday").
+```
+
+The agent of a person reads, adds and withdraws the private facts of that person. To share a note, name a circle
+in which you can write: `hub_note("4r", "Call back on Monday")@"AI Team".` Migration 1055.
+
 A query reads the circle in the same way, and a variable finds it: `?- discussed(T, M, _)@C.`
 A private fact has no circle, so it never matches a literal with `@`. A rule can use `@` in its body too.
 A rule computes its facts, so they have no circle of their own. Only a rule that renames one other
@@ -203,7 +213,7 @@ on `hub migrate`. Leave the file out to skip this step.
 
 The [declarations and rules](../services/hub/src/datalog/graph.dl) use the regular compiler.
 Nothing is copied. Tickets, links, handoffs, plans and meetings stay in their tables, and each predicate that begins
-with `hub_` and has no rules is a [view](../services/hub/baseline/1054_read_tables.sql) over them. The table
+with `hub_` and has no rules, except `hub_note`, is a [view](../services/hub/baseline/1054_read_tables.sql) over them. The table
 `datalog.fact` holds only the facts that people add. A view shows active nodes and confirmed open edges with both
 endpoints, under the row security of the reader. Records without labels or writer circles stay invisible until
 explicitly classified.

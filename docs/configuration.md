@@ -455,7 +455,10 @@ people keep their IDs and existing sign-in links.
 New self-bindings require a fresh session and a signed application token for that same directory identity. For a
 Cloudflare Access application restricted to the installation's Entra provider, forward the signed OIDC claims
 `tid` and `oid` and set `AUTH_CF_ACCESS_ENTRA_TENANT_ID` in the Hub Web environment. Without that proof the Hub
-refuses new self-bindings. People can retire their own links. Retiring a legacy link without a registered directory
+refuses new self-bindings. With that proof Hub Web also registers and binds a person on their first sign-in through
+`/login`, as an MCP client does when it connects. It adds no membership or grants, and it keeps an existing binding.
+The email never selects the person: somebody added earlier without a directory identity is neither linked nor
+registered twice. Hub Web refuses a sign-in to an account that is bound to another directory identity. People can retire their own links. Retiring a legacy link without a registered directory
 identity leaves the profile without a self-binding path.
 
 ### Scheduled meeting import

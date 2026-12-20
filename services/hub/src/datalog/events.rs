@@ -78,7 +78,7 @@ async fn next_change(
         let denied = |_| Error::new("Subscription access unavailable");
         let mut tx = db.begin().await.map_err(db_error)?;
         tx::set_actor(&mut tx, actor).await.map_err(denied)?;
-        tx::require_graph_scope(&mut tx)
+        tx::require_policy(&mut tx)
             .await
             .map_err(|_| Error::new("Subscription access unavailable"))?;
         let next: Option<(i64, String, String, String)> = sqlx::query_as(

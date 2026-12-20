@@ -1015,7 +1015,7 @@ async fn write_program(
     rules(tx, &vocab, clauses, &introduced).await?;
     for ((circle, personal), changes) in changes {
         if personal {
-            lock(tx, &circle).await?;
+            serialize(tx, &actor.id).await?;
         }
         let owner = personal.then_some(actor.id.as_str());
         write_facts(tx, changes, &circle, owner).await?;
@@ -1042,13 +1042,21 @@ pub(super) async fn lock(tx: &mut Tx, circle: &str) -> Result<()> {
             "Circle write access required".into(),
         ));
     }
+    serialize(tx, circle).await
+}
+
+/// One writer at a time for a circle, or for the private facts of a person.
+async fn serialize(tx: &mut Tx, audience: &str) -> Result<()> {
     sqlx::query("select pg_advisory_xact_lock(hashtext('datalog.write'),hashtext($1))")
-        .bind(circle)
+        .bind(audience)
         .execute(&mut **tx)
         .await
         .map_err(db_error)?;
     Ok(())
 }
+
+/// The only declaration of the seed that people write facts for.
+const NOTE: &str = "hub_note";
 
 // Owner-only seed. The source schema and all rules use the ordinary Datalog compiler.
 #[tracing::instrument(name = "datalog.declare_graph", skip_all)]
@@ -1067,7 +1075,7 @@ pub(crate) async fn declare_graph(tx: &mut Tx) -> anyhow::Result<()> {
         match stmt {
             Stmt::Decl(d) => {
                 anyhow::ensure!(
-                    !old.get(&d.name).is_some_and(|p| p.writes),
+                    d.name == NOTE || !old.get(&d.name).is_some_and(|p| p.writes),
                     "graph predicate already in use: {}",
                     d.name
                 );
@@ -1091,7 +1099,7 @@ pub(crate) async fn declare_graph(tx: &mut Tx) -> anyhow::Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!(e))?;
     sqlx::query("update datalog.predicate set managed=true where name=any($1) and not managed")
-        .bind(&names)
+        .bind(names.iter().filter(|n| **n != NOTE).collect::<Vec<_>>())
         .execute(&mut **tx)
         .await?;
     let valid: bool = sqlx::query_scalar(

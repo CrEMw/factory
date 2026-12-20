@@ -140,10 +140,17 @@ async fn begin(db: &PgPool, caller: &Caller, actor: &Actor, write: bool) -> Resu
                 "a write claim is required",
             ));
         }
-        tx::begin_graph(db, actor).await?
+        tx::begin(db, actor).await?
     } else {
-        meetings::read_graph_scope(db, caller, actor).await?.0
+        let (tx, reader) = meetings::read_scope(db, caller, actor).await?;
+        reader.ok_or(AppError::Client(
+            StatusCode::FORBIDDEN,
+            "a verified sign-in is required",
+        ))?;
+        tx
     };
+    // A person without a circle still has their private facts. Row security hides the rest.
+    tx::require_policy(&mut transaction).await?;
     sqlx::query(
         "select set_config('search_path','pg_catalog,datalog,pg_temp',true),
         set_config('jit','off',true), set_config('statement_timeout','5s',true), set_config('transaction_timeout','30s',true)",
