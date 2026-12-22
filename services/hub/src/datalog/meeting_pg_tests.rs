@@ -64,7 +64,7 @@ async fn a_meeting_part_needs_its_reader() -> anyhow::Result<()> {
             .execute(&mut *tx)
             .await?;
         let vocab = program::catalog(&mut tx).await?;
-        let total = program::ask(&mut tx, &vocab, "?- hub_teams_total(M,N).", 10)
+        let total = program::ask(&mut tx, &vocab, "?- hub_teams_total(M,N).", 10, None)
             .await
             .unwrap();
         if parts == 0 {
@@ -78,6 +78,7 @@ async fn a_meeting_part_needs_its_reader() -> anyhow::Result<()> {
             &vocab,
             "?- hub_evidence(T,P,I,R), hub_segment(P,I,S,E).",
             10,
+            None,
         )
         .await
         .unwrap();

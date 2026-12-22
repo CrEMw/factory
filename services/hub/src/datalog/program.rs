@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use axum::http::StatusCode;
 use dl::{Pred, Stmt, Term, Vocab};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tracing::Instrument;
 
 use super::{Actor, MAX_LIMIT, Tx, db_error, objects, schema};
@@ -130,7 +131,13 @@ impl<'a> Names<'a> {
 }
 
 #[tracing::instrument(name = "datalog.ask", skip_all)]
-pub(super) async fn ask(tx: &mut Tx, old: &Vocab, program: &str, limit: i64) -> Result<Value> {
+pub(super) async fn ask(
+    tx: &mut Tx,
+    old: &Vocab,
+    program: &str,
+    limit: i64,
+    after: Option<&[Value]>,
+) -> Result<Value> {
     if program.len() > 32_000 || !(1..=MAX_LIMIT).contains(&limit) {
         return Err(Error::new("Invalid query length or row limit"));
     }
@@ -175,7 +182,7 @@ pub(super) async fn ask(tx: &mut Tx, old: &Vocab, program: &str, limit: i64) -> 
         rules.entry(name.clone()).or_default().push(clause.clone());
     }
 
-    let sql = super::compile(&rules, body, &vocab, limit as usize).map_err(Error::new)?;
+    let sql = dl::sql::compile(&rules, body, &vocab, limit as usize, after).map_err(Error::new)?;
     answer(tx, sql, limit as usize).await
 }
 
@@ -452,7 +459,9 @@ async fn write_facts(
 fn predicate(statement: &mut Stmt) -> Option<&mut String> {
     match statement {
         Stmt::Decl(d) => Some(&mut d.name),
-        Stmt::Clause(dl::Clause { head: lit, .. }) | Stmt::RetractFact(lit) => Some(&mut lit.pred),
+        Stmt::Clause(dl::Clause { head: lit, .. })
+        | Stmt::Derive(dl::Clause { head: lit, .. })
+        | Stmt::RetractFact(lit) => Some(&mut lit.pred),
         _ => None,
     }
 }
@@ -461,7 +470,9 @@ fn predicate(statement: &mut Stmt) -> Option<&mut String> {
 fn target(statement: &mut Stmt) -> Result<Option<String>> {
     let lit = match statement {
         Stmt::Decl(d) => return Ok(d.circle.take()),
-        Stmt::Clause(dl::Clause { head: lit, .. }) | Stmt::RetractFact(lit) => lit,
+        Stmt::Clause(dl::Clause { head: lit, .. })
+        | Stmt::Derive(dl::Clause { head: lit, .. })
+        | Stmt::RetractFact(lit) => lit,
         _ => return Ok(None),
     };
     match dl::take_circle(lit) {
@@ -490,7 +501,7 @@ async fn resolve_circles(tx: &mut Tx, statements: &mut [Stmt]) -> Result<()> {
     for statement in statements {
         match statement {
             Stmt::Decl(d) => circles.extend(&mut d.circle),
-            Stmt::Clause(c) => {
+            Stmt::Clause(c) | Stmt::Derive(c) => {
                 named(std::slice::from_mut(&mut c.head), &mut circles);
                 named(&mut c.body, &mut circles);
             }
@@ -538,7 +549,8 @@ pub(super) async fn apply_program(
     tx: &mut Tx,
     actor: &Actor,
     program: &str,
-) -> Result<(Value, objects::New)> {
+    operation_id: Option<&str>,
+) -> Result<Value> {
     if program.len() > 256 * 1024 {
         return Err(Error::new("Invalid program size"));
     }
@@ -551,25 +563,52 @@ pub(super) async fn apply_program(
     if !(1..=4096).contains(&count) {
         return Err(Error::new("Expected 1 to 4096 Datalog statements"));
     }
+    let digest = format!("{:x}", Sha256::digest(program));
+    let done = match operation_id {
+        Some(id) => receipt(tx, actor, id, &digest).await?,
+        None => None,
+    };
     // Circles come first, so the rest of the program can use them.
     let (policy, statements): (Vec<_>, Vec<_>) = statements.into_iter().partition(is_policy);
-    change_circles(tx, actor, policy).await?;
+    if done.is_none() {
+        change_circles(tx, actor, policy).await?;
+    }
     let (steps, mut statements): (Vec<_>, Vec<_>) = statements
         .into_iter()
         .partition(|s| handoff_step(s).is_some());
     for (action, fact) in steps.iter().filter_map(handoff_step) {
+        if done.is_some() {
+            break;
+        }
         advance_handoff(tx, actor, action, &tuple(fact)?).await?;
     }
     statements.extend(question);
     resolve_circles(tx, &mut statements).await?;
     let question = statements.pop_if(|s| matches!(s, Stmt::Ask { .. }));
     let targets: Vec<_> = statements.iter_mut().map(target).collect::<Result<_>>()?;
-    let (private, new) = if statements.is_empty() {
+    let replayed = done.is_some();
+    let (private, new) = if let Some(result) = done {
+        result
+    } else if statements.is_empty() {
         (0, objects::New::new())
     } else {
         write_program(tx, actor, program, statements, &targets).await?
     };
     let mut result = json!({"statements":count,"private":private});
+    if let Some(id) = operation_id {
+        if !replayed {
+            sqlx::query("insert into datalog.receipt(actor,actor_kind,operation_id,digest,result) values($1,$2,$3,$4,$5)")
+                .bind(&actor.id)
+                .bind(&actor.kind)
+                .bind(id)
+                .bind(&digest)
+                .bind(sqlx::types::Json((private, &new)))
+                .execute(&mut **tx)
+                .await
+                .map_err(db_error)?;
+        }
+        result["replayed"] = replayed.into();
+    }
     if let Some(Stmt::Ask { mut body, pos }) = question {
         let vocab = catalog(tx)
             .await
@@ -603,13 +642,149 @@ pub(super) async fn apply_program(
             unreachable!()
         };
         let limit = super::DEFAULT_LIMIT as usize;
-        let sql = super::compile(&vocab.rules_map(), body, &vocab, limit).map_err(Error::new)?;
+        let sql =
+            dl::sql::compile(&vocab.rules_map(), body, &vocab, limit, None).map_err(Error::new)?;
         let Value::Object(rows) = answer(tx, sql, limit).await? else {
             unreachable!()
         };
         result.as_object_mut().expect("write result").extend(rows);
     }
-    Ok((result, new))
+    Ok(result)
+}
+
+/// What an earlier call of this actor with the same operation ID wrote: the count of private facts and the new
+/// objects. The final query of a retry runs again, under the access that the actor has now.
+async fn receipt(
+    tx: &mut Tx,
+    actor: &Actor,
+    id: &str,
+    digest: &str,
+) -> Result<Option<(usize, objects::New)>> {
+    if !(1..=128).contains(&id.len())
+        || !id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.:".contains(&c))
+    {
+        return Err(Error::new(
+            "operation_id: 1 to 128 letters, digits, dots, underscores, colons or dashes",
+        ));
+    }
+    // A parallel retry waits here and then reads the receipt.
+    serialize(tx, &format!("{}/{}/{id}", actor.kind, actor.id)).await?;
+    let saved: Option<(String, sqlx::types::Json<(usize, objects::New)>)> = sqlx::query_as(
+        "select digest,result from datalog.receipt where (actor,actor_kind,operation_id)=($1,$2,$3)",
+    )
+    .bind(&actor.id)
+    .bind(&actor.kind)
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db_error)?;
+    match saved {
+        Some((saved, _)) if saved != digest => Err(Error(
+            StatusCode::CONFLICT,
+            "This operation_id belongs to another program".into(),
+        )),
+        saved => Ok(saved.map(|(_, result)| result.0)),
+    }
+}
+
+/// Replaces each `+head :- body.` with the facts that its body gives. The body reads the state before the program.
+async fn derive(
+    tx: &mut Tx,
+    actor: &Actor,
+    old: &Vocab,
+    program: &str,
+    statements: Vec<(Stmt, Option<String>)>,
+) -> Result<Vec<(Stmt, Option<String>)>> {
+    let rules: Vec<_> = statements
+        .iter()
+        .filter(|(s, _)| matches!(s, Stmt::Derive(_)))
+        .cloned()
+        .collect();
+    if rules.is_empty() {
+        return Ok(statements);
+    }
+    for (rule, _) in &rules {
+        dl::check(std::slice::from_ref(rule), old, old).map_err(|e| Error::new(e.show(program)))?;
+    }
+    // Lock what the facts are about and read again, so a value computed from the old one never loses an update.
+    let subjects = |facts: &[(Stmt, Option<String>)]| -> BTreeSet<String> {
+        facts
+            .iter()
+            .filter_map(|(s, _)| match s {
+                Stmt::Clause(c) => match c.head.args.first() {
+                    Some(Term::Val(dl::Val::Str(id))) => Some(id.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    };
+    let before = subjects(&derived(tx, old, &rules).await?);
+    if rules.iter().any(|(_, circle)| circle.is_none()) {
+        serialize(tx, &actor.id).await?;
+    }
+    objects::lock(tx, &before).await?;
+    let facts = derived(tx, old, &rules).await?;
+    if subjects(&facts) != before {
+        return Err(Error(
+            StatusCode::CONFLICT,
+            "Another program changed the same objects. Send the program again".into(),
+        ));
+    }
+    Ok(statements
+        .into_iter()
+        .filter(|(s, _)| !matches!(s, Stmt::Derive(_)))
+        .chain(facts)
+        .collect())
+}
+
+async fn derived(
+    tx: &mut Tx,
+    old: &Vocab,
+    rules: &[(Stmt, Option<String>)],
+) -> Result<Vec<(Stmt, Option<String>)>> {
+    let mut facts = vec![];
+    for (rule, circle) in rules {
+        let Stmt::Derive(dl::Clause { head, body }) = rule else {
+            continue;
+        };
+        let limit = MAX_LIMIT as usize;
+        let (vars, rows) = super::evaluate(tx, old, body, limit).await?;
+        if rows.is_empty() {
+            return Err(Error(
+                StatusCode::CONFLICT,
+                format!("+{}: the condition matches nothing", head.pred),
+            ));
+        }
+        if rows.len() > limit {
+            return Err(Error::new(format!(
+                "+{}: more than {limit} matches",
+                head.pred
+            )));
+        }
+        // Several matches can give one fact.
+        let mut seen = HashSet::new();
+        for row in rows {
+            let mut fact = head.clone();
+            for arg in &mut fact.args {
+                if let Term::Var(name) = arg {
+                    let column = vars.iter().position(|v| v == name);
+                    let column = column.ok_or_else(|| Error::new("Unbound variable"))?;
+                    *arg = Term::Val(dl::Val::from_json(&row[column]));
+                }
+            }
+            if seen.insert(dl::print_lit(&fact)) {
+                let fact = dl::Clause {
+                    head: fact,
+                    body: vec![],
+                };
+                facts.push((Stmt::Clause(fact), circle.clone()));
+            }
+        }
+    }
+    Ok(facts)
 }
 
 /// The facts that move a handoff on. Withdrawing it from the queue claims it, so only one worker sends it.
@@ -859,7 +1034,7 @@ async fn write_program(
                     }
                 }
             }
-            Stmt::Clause(c) => names.qualify(&mut c.body, prefix)?,
+            Stmt::Clause(c) | Stmt::Derive(c) => names.qualify(&mut c.body, prefix)?,
             _ => {}
         }
     }
@@ -868,9 +1043,13 @@ async fn write_program(
     for circle in shared {
         lock(tx, circle).await?;
     }
-    let (found, rest): (Vec<_>, Vec<_>) = statements
+    let statements = statements
         .into_iter()
-        .zip(targets)
+        .zip(targets.iter().cloned())
+        .collect();
+    let (found, rest): (Vec<_>, Vec<_>) = derive(tx, actor, &old, program, statements)
+        .await?
+        .into_iter()
         .partition(|(s, _)| objects::is_fact(s, &old));
     let new = objects::write(tx, actor, found).await?;
     let (mut statements, targets): (Vec<_>, Vec<_>) = rest.into_iter().unzip();

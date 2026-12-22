@@ -67,10 +67,10 @@ async fn each_reader_sees_their_tickets_and_links() -> anyhow::Result<()> {
         let vocab = program::catalog(&mut tx).await?;
         super::schema::build(vocab.clone()).unwrap();
         assert!(vocab.get("ask_datalog").is_none());
-        let tickets = program::ask(&mut tx, &vocab, "?- ticket(T).", 100)
+        let tickets = program::ask(&mut tx, &vocab, "?- ticket(T).", 100, None)
             .await
             .unwrap();
-        let kind = program::ask(&mut tx, &vocab, r#"?- hub_kind(T,"ticket")."#, 100)
+        let kind = program::ask(&mut tx, &vocab, r#"?- hub_kind(T,"ticket")."#, 100, None)
             .await
             .unwrap();
         assert_eq!(tickets, kind);
@@ -79,10 +79,10 @@ async fn each_reader_sees_their_tickets_and_links() -> anyhow::Result<()> {
             if actor == "user:alice" { 3 } else { 2 }
         );
         assert!(dl::parse_check(r#"ticket("fake")."#, &vocab).is_err());
-        let sample = program::ask(&mut tx, &vocab, "?- flight_ticket(X).", 100).await;
+        let sample = program::ask(&mut tx, &vocab, "?- flight_ticket(X).", 100, None).await;
         if actor == "user:alice" {
             assert_eq!(sample.unwrap()["rows"].as_array().unwrap().len(), 1);
-            let empty = program::ask(&mut tx, &vocab, "?- task(X).", 100)
+            let empty = program::ask(&mut tx, &vocab, "?- task(X).", 100, None)
                 .await
                 .unwrap();
             assert_eq!(empty["rows"], serde_json::json!([]));
@@ -90,7 +90,7 @@ async fn each_reader_sees_their_tickets_and_links() -> anyhow::Result<()> {
             assert!(sample.is_err());
             assert!(vocab.get("task").is_none());
         }
-        let result = program::ask(&mut tx, &vocab, "?- hub_precedes(X,Y).", 100)
+        let result = program::ask(&mut tx, &vocab, "?- hub_precedes(X,Y).", 100, None)
             .await
             .unwrap();
         assert_eq!(result["rows"].as_array().unwrap().len(), paths);
@@ -103,11 +103,11 @@ async fn each_reader_sees_their_tickets_and_links() -> anyhow::Result<()> {
          set local jit=off; set local statement_timeout='5s';",
     ).execute(&mut *tx).await?;
     let child = program::catalog(&mut tx).await?;
-    let direct = program::ask(&mut tx, &child, "?- hub_member(U,C).", 100)
+    let direct = program::ask(&mut tx, &child, "?- hub_member(U,C).", 100, None)
         .await
         .unwrap();
     assert_eq!(direct["rows"], serde_json::json!([["user:child", "team"]]));
-    let inherited = program::ask(&mut tx, &child, r#"?- hub_belongs(U,"home")."#, 100)
+    let inherited = program::ask(&mut tx, &child, r#"?- hub_belongs(U,"home")."#, 100, None)
         .await
         .unwrap();
     assert_eq!(inherited["rows"], serde_json::json!([["user:child"]]));
@@ -119,7 +119,7 @@ async fn each_reader_sees_their_tickets_and_links() -> anyhow::Result<()> {
     .execute(&mut *tx)
     .await?;
     let vocab = program::catalog(&mut tx).await?;
-    let live = program::ask(&mut tx, &vocab, "?- hub_status(X,Y).", 100)
+    let live = program::ask(&mut tx, &vocab, "?- hub_status(X,Y).", 100, None)
         .await
         .unwrap();
     let rows = live["rows"].as_array().unwrap();
@@ -226,7 +226,7 @@ async fn each_reader_sees_their_tickets_and_links() -> anyhow::Result<()> {
     sqlx::raw_sql("set local role hub; set local hub.actor='user:alice'; set local hub.actor_kind='agent';set local jit=off;set local statement_timeout='5s';set local search_path=pg_catalog,datalog,pg_temp")
         .execute(&mut *tx).await?;
     let vocab = program::catalog(&mut tx).await?;
-    let live = program::ask(&mut tx, &vocab, "?- hub_status(X,Y).", 100)
+    let live = program::ask(&mut tx, &vocab, "?- hub_status(X,Y).", 100, None)
         .await
         .unwrap();
     assert_eq!(live["rows"].as_array().unwrap().len(), 3);
@@ -235,6 +235,7 @@ async fn each_reader_sees_their_tickets_and_links() -> anyhow::Result<()> {
         &vocab,
         "mine(T) :- hub_belongs(_,C), ticket(T)@C. ?- mine(T).",
         100,
+        None,
     )
     .await
     .unwrap();
@@ -354,13 +355,14 @@ async fn tickets_and_links_are_written_as_facts() -> anyhow::Result<()> {
         insert into graph.circle_member(circle,principal,can_write,agent_read,agent_write) values
           ('home','user:alice',true,true,true),('team','user:alice',true,true,true),
           ('home','user:bob',true,true,true),('home','user:carol',false,true,false),('team','user:dave',true,true,true);
+        insert into graph.circle_ontology(circle,namespace) values ('home','home');
+        update graph.circle_member set can_schema=true where (circle,principal)=('home','user:alice');
         commit;").execute(&owner).await?;
     let mut tx = owner.begin().await?;
     sqlx::raw_sql("set local hub.actor='fixture';set local hub.actor_kind='seed'")
         .execute(&mut *tx)
         .await?;
     program::declare_graph(&mut tx).await?;
-    let vocab = program::catalog(&mut tx).await?;
     tx.commit().await?;
     let send = |who, path, program: &str| {
         call(&hub, who, "agent", "POST", path, json!({"program":program}))
@@ -389,27 +391,6 @@ async fn tickets_and_links_are_written_as_facts() -> anyhow::Result<()> {
         ("Fix login".into(), "team".into(), "open".into())
     );
     let (t, s, e) = (value("T"), value("S"), value("E"));
-    let post = |who, path, input| call(&hub, who, "agent", "POST", path, input);
-    let get = "/api/datalog/get_ticket";
-    let search = "/api/datalog/search_tickets";
-    let create = "/api/datalog/create_ticket";
-    let (status, card) = post("alice", get, json!({"ticket":s})).await;
-    assert_eq!(status, 200, "{card}");
-    assert!(card.get("body").is_none());
-    assert!(
-        card["links"]
-            .as_array()
-            .unwrap()
-            .contains(&json!([t, "blocks", s]))
-    );
-    assert_eq!(post("dave", get, json!({"ticket":e})).await.0, 200);
-    assert_eq!(post("bob", get, json!({"ticket":s})).await.0, 404);
-    assert!(
-        !post("bob", get, json!({"ticket":e})).await.1["links"]
-            .as_array()
-            .unwrap()
-            .contains(&json!([s, "blocks", e]))
-    );
     assert_eq!(
         read(
             "alice",
@@ -428,25 +409,6 @@ async fn tickets_and_links_are_written_as_facts() -> anyhow::Result<()> {
         .1["rows"],
         json!([[s, "Part"]])
     );
-    assert_eq!(
-        post("bob", search, json!({"project":"demo","title":"Part"}))
-            .await
-            .1["items"],
-        json!([])
-    );
-    let page = post("alice", search, json!({"project":"demo","limit":1}))
-        .await
-        .1;
-    assert_eq!(page["items"][0]["ticket"], page["next"], "{page}");
-    assert!(page["next"].is_string(), "{page}");
-    let more = post(
-        "alice",
-        search,
-        json!({"project":"demo","after":page["next"]}),
-    )
-    .await
-    .1;
-    assert_eq!(more["items"].as_array().unwrap().len(), 2, "{more}");
     let score = format!(r#"?- hub_wsjf("{e}",W)."#);
     assert_eq!(read("alice", &score).await.1["rows"], json!([[300]]));
     // A planner has already scheduled the ticket. An effort change is not a reschedule.
@@ -495,12 +457,6 @@ async fn tickets_and_links_are_written_as_facts() -> anyhow::Result<()> {
         read("alice", &inputs).await.1["rows"],
         json!([[5, 8, 3, 2, 260]])
     );
-    let parsed = dl::parse(&inputs).unwrap();
-    let dl::Stmt::Ask { body, .. } = &parsed[0] else {
-        unreachable!()
-    };
-    let sql = super::compile(&vocab.rules_map(), body, &vocab, 100).unwrap();
-    assert_eq!(sql.text.matches("where o.id=").count(), 2);
     let detail = format!(r#"?- hub_body("{s}",B)@"team"."#);
     assert_eq!(read("alice", &detail).await.1["rows"], json!([["Steps"]]));
     assert_eq!(
@@ -646,84 +602,142 @@ async fn tickets_and_links_are_written_as_facts() -> anyhow::Result<()> {
     .await;
     assert_eq!(status, 200, "{result}");
     assert_eq!(result["rows"], json!([[s]]), "{result}");
-    // Appends serialize per ticket, including retries after a lost response.
-    let append = |who, ticket: &str, key: &str, text: &str| {
-        call(
-            &hub,
+    // One set of operations serves every type: tickets, and a type that a program declares.
+    let post = |who, path, input| call(&hub, who, "agent", "POST", path, input);
+    let once = |who, id: &str, program: &str| {
+        post(
             who,
-            "agent",
-            "POST",
-            super::APPEND_PATH,
-            json!({"ticket":ticket, "circle":"home", "operation_id":key, "text":text}),
+            super::WRITE_PATH,
+            json!({"program":program, "operation_id":id}),
         )
     };
-    let body = format!(r#"?- hub_body("{e}",B)@"home"."#);
-    let (a, b) = tokio::join!(
-        append("alice", &e, "one", "first"),
-        append("alice", &e, "one", "first")
-    );
-    assert_eq!((a.0.as_u16(), b.0.as_u16()), (200, 200), "{a:?} {b:?}");
-    assert_eq!(a.1["change"], b.1["change"]);
-    assert_ne!(a.1["replayed"], b.1["replayed"]);
-    assert_eq!(a.1["body_bytes"], 5);
-    assert_eq!(read("alice", &body).await.1["rows"], json!([["first"]]));
-    assert_eq!(append("alice", &e, "one", "different").await.0, 409);
-    assert_eq!(append("carol", &e, "one", "first").await.0, 403);
-    assert_eq!(append("dave", &e, "one", "first").await.0, 403);
-    assert_eq!(append("alice", &s, "one", "wrong circle").await.0, 403);
-    assert_eq!(append("alice", &t, "one", "  ").await.0, 400);
-    assert_eq!(append("alice", &t, "one", "first").await.0, 200);
-    let (a, b) = tokio::join!(
-        append("bob", &e, "one", "first"),
-        append("alice", &e, "two", "second")
-    );
-    assert_eq!((a.0.as_u16(), b.0.as_u16()), (200, 200), "{a:?} {b:?}");
-    let result = read("alice", &body).await.1;
-    assert!(
-        matches!(
-            result["rows"][0][0].as_str(),
-            Some("first\nfirst\nsecond" | "first\nsecond\nfirst")
+    let (status, made) = once(
+        "alice",
+        "devices",
+        r#"decl device(id: string)@"home". decl device_label(device: device, label: string)@"home" one.
+           device("x")@"home". device("y")@"home". device_label("x","100% Pump")@"home". device_label("y","Fan")@"home"."#,
+    )
+    .await;
+    assert_eq!(status, 200, "{made}");
+    for (query, rows) in [
+        (
+            r#"?- device_label(D,L), includes(L,"% pU")."#,
+            json!([["x", "100% Pump"]]),
         ),
-        "{result}"
-    );
-    let retry = append("alice", &e, "one", "first").await;
-    assert_eq!(retry.1["replayed"], true);
-    assert_eq!(retry.1["body_bytes"], 5);
-    assert_eq!(read("alice", &body).await.1, result);
-    let input = json!({"circle":"home","project":"demo","priority":"p1","title":"100% Test",
-        "body":"a\".\n\\n\tend\t","effort":3,"business":5,"criticality":3,"opportunity":2});
-    let mut invalid = input.clone();
-    invalid["effort"] = json!(4);
-    assert_eq!(post("alice", create, invalid).await.0, 400);
-    assert!(!post("carol", create, input.clone()).await.0.is_success());
-    let (status, created) = post("alice", create, input.clone()).await;
-    assert_eq!(status, 200, "{created}");
-    assert_eq!(created["wsjf"], 333);
+        (
+            r#"?- device_label(D,L), not includes(L,"PUMP")."#,
+            json!([["y", "Fan"]]),
+        ),
+        (
+            r#"?- hub_project(T,"demo"), hub_title(T,L), includes(L,"PAR")."#,
+            json!([[s, "Part"]]),
+        ),
+    ] {
+        let (status, result) = read("alice", query).await;
+        assert_eq!(status, 200, "{result}");
+        assert_eq!(result["rows"], rows, "{query}");
+    }
+    let hidden = r#"?- hub_title(T,L), includes(L,"part")."#;
+    assert_eq!(read("bob", hidden).await.1["rows"], json!([]));
+    for query in ["?- device_label(D,L).", "?- hub_title(T,L)."] {
+        let all = read("alice", query).await.1["rows"].clone();
+        let (mut pages, mut after) = (vec![], Value::Null);
+        loop {
+            let input = json!({"program":query, "limit":1, "after":after});
+            let (status, page) = post("alice", super::READ_PATH, input).await;
+            assert_eq!(status, 200, "{page}");
+            after = page["rows"][0].clone();
+            pages.push(after.clone());
+            if page["truncated"] == false {
+                break;
+            }
+        }
+        assert_eq!(Value::Array(pages), all, "{query}");
+        let short = json!({"program":query, "after":["x"]});
+        assert_eq!(post("alice", super::READ_PATH, short).await.0, 400);
+    }
+    // Two parallel appends both stay, and a retry adds nothing.
+    let label = |id: &str, text: &str| {
+        format!(
+            r#"+device_label("{id}",N)@"home" :- device_label("{id}",O)@"home", concat(O,"\n{text}",N)."#
+        )
+    };
+    let body = |id: &str, text: &str| {
+        format!(r#"+hub_body("{id}",N) :- hub_body("{id}",O), concat(O,"\n{text}",N)."#)
+    };
+    assert_eq!(write("alice", &body(&e, "none")).await.0, 409);
     assert_eq!(
-        post(
+        write("alice", &format!(r#"hub_body("{e}","Fan")."#))
+            .await
+            .0,
+        200
+    );
+    for (id, append, query) in [
+        (
+            "device",
+            [label("y", "first"), label("y", "second")],
+            r#"?- device_label("y",L)."#.to_owned(),
+        ),
+        (
+            "ticket",
+            [body(&e, "first"), body(&e, "second")],
+            format!(r#"?- hub_body("{e}",L)."#),
+        ),
+    ] {
+        let keys = [format!("{id}.1"), format!("{id}.2")];
+        let results = tokio::join!(
+            once("alice", &keys[0], &append[0]),
+            once("alice", &keys[0], &append[0]),
+            once("alice", &keys[1], &append[1]),
+            once("alice", &keys[1], &append[1])
+        );
+        let results = [results.0, results.1, results.2, results.3];
+        assert!(results.iter().all(|r| r.0 == 200), "{results:?}");
+        let replays = results.iter().filter(|r| r.1["replayed"] == true).count();
+        assert_eq!(replays, 2, "{results:?}");
+        let result = read("alice", &query).await.1;
+        assert!(
+            matches!(
+                result["rows"][0][0].as_str(),
+                Some("Fan\nfirst\nsecond" | "Fan\nsecond\nfirst")
+            ),
+            "{result}"
+        );
+        assert_eq!(once("alice", &keys[0], &append[1]).await.0, 409);
+    }
+    assert_eq!(write("carol", &body(&e, "x")).await.0, 403);
+    assert_eq!(write("bob", &body(&s, "x")).await.0, 409);
+    assert_eq!(
+        write("alice", r#"+hub_body(T,"x") :- device(D)."#).await.0,
+        400
+    );
+    assert_eq!(
+        write(
             "alice",
-            get,
-            json!({"ticket":created["ticket"],"include_body":true})
+            r#"+hub_status(T,"done") :- hub_title(T,L), includes(L,"end"). ?- hub_status(T,"done"), hub_title(T,"End")."#
         )
         .await
-        .1["body"],
-        input["body"].as_str().unwrap().trim()
+        .1["rows"],
+        json!([[e]])
     );
-    let found = post(
-        "alice",
-        search,
-        json!({"project":"demo","title":"% tEs","status":"open"}),
-    )
-    .await
-    .1;
+    // A retry returns the ticket that the first call made, under the access of today.
+    let create = r#"ticket(T)@"home". hub_title(T,"Once"). hub_project(T,"demo"). hub_body(T,"a\".\n\\n").
+        hub_effort(T,3). hub_delay(T,5,3,2). ?- hub_wsjf(T,W), hub_body(T,B), ticket(T)@C."#;
+    let (_, first) = once("alice", "create", create).await;
+    let (_, again) = once("alice", "create", create).await;
+    assert_eq!(first["rows"], again["rows"]);
+    assert_eq!(first["rows"][0][1], 333, "{first}");
     assert_eq!(
-        found["items"],
-        json!([{"ticket":created["ticket"],"title":"100% Test","status":"open"}])
+        (&first["replayed"], &again["replayed"]),
+        (&json!(false), &json!(true))
     );
+    assert_eq!(once("alice", "", create).await.0, 400);
+    let (_, other) = once("bob", "create", create).await;
+    assert_ne!(other["rows"], first["rows"], "{other}");
     sqlx::query("update graph.circle_member set agent_write=false where principal='user:alice'")
         .execute(&owner)
         .await?;
-    assert_eq!(append("alice", &e, "one", "first").await.0, 403);
+    assert_eq!(write("alice", &body(&e, "x")).await.0, 403);
     db.close().await;
     owner.close().await;
     sqlx::query(&format!("drop database {database} with (force)"))

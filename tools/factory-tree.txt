@@ -306,6 +306,7 @@ services/hub/baseline/1052_circle_grants.sql
 services/hub/baseline/1053_objects_as_facts.sql
 services/hub/baseline/1054_read_tables.sql
 services/hub/baseline/1055_private_facts.sql
+services/hub/baseline/1056_generic_operations.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/examples/transcripts.dl
@@ -348,7 +349,6 @@ services/hub/src/datalog/objects.rs
 services/hub/src/datalog/pg_tests.rs
 services/hub/src/datalog/program.rs
 services/hub/src/datalog/schema.rs
-services/hub/src/datalog/tickets.rs
 services/hub/src/delivery_graph.rs
 services/hub/src/directory_identity.rs
 services/hub/src/documents.rs

@@ -69,8 +69,8 @@ pub(super) fn failed(error: AppError) -> Error {
 }
 
 #[derive(Default)]
-struct TicketChange<'a> {
-    circle: Option<&'a str>,
+struct TicketChange {
+    circle: Option<String>,
     fields: Vec<(String, String, bool)>,
     effort: Option<i64>,
     delay: Option<[i64; 3]>,
@@ -87,7 +87,7 @@ fn points(term: &Term) -> Result<i64> {
     ))
 }
 
-impl TicketChange<'_> {
+impl TicketChange {
     fn planning(&mut self, field: &str, values: &[Term], retract: bool) -> Result<()> {
         if retract {
             return Err(Error::new("Replace planning inputs without retract"));
@@ -141,7 +141,7 @@ impl TicketChange<'_> {
 pub(super) async fn write(
     tx: &mut Tx,
     actor: &Actor,
-    facts: Vec<(Stmt, &Option<String>)>,
+    facts: Vec<(Stmt, Option<String>)>,
 ) -> Result<New> {
     let mut new = New::new();
     let mut tickets = BTreeMap::<String, TicketChange>::new();
@@ -167,7 +167,7 @@ pub(super) async fn write(
                 "A new ticket is a variable: ticket(T)@\"circle\". Cancel a ticket with hub_status(\"ID\", \"cancelled\")",
             ));
         };
-        let Some(circle) = circle.as_deref().filter(|_| name != "_") else {
+        let Some(circle) = circle.filter(|_| name != "_") else {
             return Err(Error::new(
                 "Name a new ticket and its circle: ticket(T)@\"circle\"",
             ));
@@ -212,7 +212,7 @@ pub(super) async fn write(
         }
     }
     for (id, change) in tickets {
-        let seq = ticket(tx, &id, change.circle, &change.fields).await?;
+        let seq = ticket(tx, &id, change.circle.as_deref(), &change.fields).await?;
         change.save_plan(tx, seq).await?;
     }
     // Withdrawals come first, so a program can replace the only link of its kind.
@@ -231,6 +231,21 @@ pub(super) async fn write(
             })?;
     }
     Ok(new)
+}
+
+/// Holds the rows behind these objects until the transaction ends. An object without a row of its own needs no lock:
+/// facts and links have the locks of their writers.
+pub(super) async fn lock(tx: &mut Tx, ids: &BTreeSet<String>) -> Result<()> {
+    let ids: Vec<i64> = ids.iter().filter_map(|id| object(id)).collect();
+    sqlx::query(
+        "select from public.tickets where seq in (select ticket_seq from graph.ticket where node_id=any($1))
+         order by seq for update",
+    )
+    .bind(ids)
+    .execute(&mut **tx)
+    .await
+    .map_err(db_error)?;
+    Ok(())
 }
 
 /// The number behind an object ID.

@@ -8,56 +8,36 @@ scalar keys defines an object, a binary predicate links values, and `one` makes 
 functional for a given key and source. An entity type checks the key representation. It does
 not assert that the entity exists.
 
-## Ticket tools over MCP
+## One set of tools
 
-- `search_tickets` takes a project and optional title substring and status. Title matching is literal
-  and case insensitive. The server filters before returning the newest 20 visible matches (limit 1 to 100).
-  For the next page pass the returned `next` as `after` with the same filters. Stop when `next` is absent.
-- `get_ticket` takes a ticket ID. It returns the visible card, available planning values, WSJF in
-  hundredths and up to 100 direct links as [source, relation, target]. If `links_truncated` is true,
-  narrow the relation with Datalog. Set `include_body` to true for the description.
-- `create_ticket` writes an open ticket and its planning inputs in one transaction. Supply the exact
-  circle ID and use 1, 2, 3, 5, 8, 13 or 21 for each planning input. As with Datalog writes, outer whitespace is trimmed. The title and body limits are
-  512 and 32,000 UTF-8 bytes. The response is a card without the body. Creation is not idempotent.
-  Search before creating and after an uncertain response. Check the returned ID before retrying.
+MCP has `query`, `subscribe`, `read_datalog` and `write_datalog`. A new type of object is a declaration, and the
+same four tools read and write it. Do not add a tool for a type. Extend the language or the options below instead.
 
-```json
-{"circle":"home","project":"demo","title":"Review plan","priority":"p2","body":"Check dependencies.","effort":3,"business":5,"criticality":3,"opportunity":1}
-```
+- **Search.** `includes(Text, Part)` keeps the rows where the text has this literal part in any letter case. It works
+  on every string, before the row limit: `?- hub_project(T,"demo"), hub_title(T,X), includes(X,"login").`
+- **Pages.** `read_datalog` takes `limit` (1 to 1000, 100 by default). Rows come in one stable order. While
+  `truncated` is true, send the same program with the last row as `after`.
+- **Selected fields.** `query` returns the fields that you name and leaves out the ones without a value:
+  `{ hubNode(id: "4r") { hubTitle hubStatus hubWsjf } }`.
+- **Computed writes.** `+head :- body.` in `write_datalog` writes the facts that the body gives now and keeps no rule.
+  This adds to a text, and the text itself never travels:
 
-## Append ticket progress over MCP
+  ```prolog
+  +hub_body("4r", N) :- hub_body("4r", O), concat(O, "\nBuild passed.", N).
+  ```
 
-Use `append_progress` for one standalone entry in a ticket with a single circle.
-First identify the ticket and its exact circle ID with `?- ticket(T)@C, hub_title(T,Title).`
-Only send text that everyone in that circle may read.
-
-```json
-{"ticket":"4r","circle":"home","operation_id":"build-17.result","text":"Build passed."}
-```
-
-The server adds one newline before the text unless the body is empty. Text must contain
-a non-whitespace character and fit in 32,000 UTF-8 bytes. The operation ID accepts 1 to 128
-ASCII letters, digits, dots, underscores, colons or hyphens. Choose a new ID per intended
-entry. On timeout, retry with exactly the same arguments. For that ticket and authenticated
-actor (ID and kind), the same key returns the original change even after later edits.
-Different input for that key is a conflict. The server checks current access and circle
-on every attempt. The body change journal holds the receipt, including hashes of the key
-and input. There is no separate retry cache.
-
-```json
-{"ticket":"4r","change":"7f","body_bytes":13,"replayed":false}
-```
-
-`change` identifies the journal row. `body_bytes` is the UTF-8 length immediately after
-this change. To verify independently, read `?- ticket("4r")@C, hub_body("4r",B).`
-Check the circle and the entry ending at that byte offset. A later replacement may have
-edited or removed it. Inspect the history before deciding whether another entry is needed.
-Use a single `write_datalog` program for combined changes such as appending and closing.
+  The body reads the state before the program. The objects of the facts are locked first, so parallel programs
+  do not lose an update. A body without a match is a conflict, and more than 1000 matches are refused. The access checks
+  and limits of ordinary facts apply. An empty field has no fact: write the first value as `hub_body("4r", "Text").`
+- **Safe retries.** `write_datalog` takes `operation_id`: 1 to 128 ASCII letters, digits, dots, underscores, colons or
+  hyphens. Choose a new ID for each intended write. After a timeout send the same ID and the same program. The program writes
+  once, and `replayed` is true in the answer of a retry. The final query of a retry runs again under your current access,
+  and its variables still name the objects that the first call created. Another program with the same ID is a conflict.
+  IDs belong to the actor.
 
 ## Send Datalog text over MCP
 
-`read_datalog` takes only a `program` string and returns up to 100 rows.
-End with one `?-` query. Any preceding facts and rules apply only to this request. Use fresh
+`read_datalog` takes a `program` string. End with one `?-` query. Any preceding facts and rules apply only to this request. Use fresh
 predicate names for them. A reader can compute a transitive closure without write or schema
 permissions. For example, this self-contained program returns `b` and `c`.
 
@@ -81,7 +61,7 @@ Each visible ontology relation is a predicate too: `?- blocks(X, Y).` returns th
 Use `hub_kind` and `hub_edge` for names reserved by the language or Hub,
 or when an existing predicate or generated GraphQL name takes precedence.
 
-`write_datalog` takes only a program: facts, exact withdrawals, declarations and persistent rules.
+A `write_datalog` program has facts, exact withdrawals, computed writes, declarations and persistent rules.
 A fact without a circle is private to the signed-in user. `@` names the circle that shares it:
 
 ```prolog

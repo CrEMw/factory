@@ -6,6 +6,24 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-22
+
+### Added
+
+- `includes(Text, Part)` searches any text, and `read_datalog` takes `limit` and `after` for pages.
+- `+head :- body.` in `write_datalog` writes computed facts once, for example to add to a text.
+- `operation_id` in `write_datalog` makes the retry of any program safe.
+
+### Changed
+
+- Row security computes the access of the actor once per statement instead of once per row (migration 1056).
+
+### Removed
+
+- The MCP tools `search_tickets`, `get_ticket`, `create_ticket` and `append_progress`. Use `read_datalog`, `query`
+  and `write_datalog`, which now cover them for every type of object. Receipts of `append_progress` are not carried
+  over, so check the ticket before retrying an append across the upgrade.
+
 ## [0.25.4] - 2026-12-22
 
 ### Added

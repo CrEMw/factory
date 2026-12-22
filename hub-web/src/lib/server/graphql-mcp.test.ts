@@ -43,8 +43,8 @@ test('direct Datalog tools send only program inputs to Hub and preserve signed-i
     assert.equal(writeTool.annotations.readOnlyHint, false);
     assert.match(writeTool.description, /optional final \?- query/);
     assert.match(readTool.description, /fresh predicate names.*declarations or retractions/);
-    assert.deepEqual(Object.keys(readTool.inputSchema.properties), ['program']);
-    assert.deepEqual(Object.keys(writeTool.inputSchema.properties), ['program']);
+    assert.deepEqual(Object.keys(readTool.inputSchema.properties), ['program', 'limit', 'after']);
+    assert.deepEqual(Object.keys(writeTool.inputSchema.properties), ['program', 'operation_id']);
     const run = async (name: string, args: object) => JSON.parse((await tool(name, args, 'alice')).result.content[0].text);
     assert.deepEqual(await run('read_datalog', { program }), readResult);
     const write = { program: 'home_note("a")@"home".' };
@@ -67,7 +67,7 @@ test('direct Datalog rejects invalid or unsigned tool arguments before HTTP', as
   try {
     assert.equal((await tool('read_datalog', read)).result.isError, true);
     assert.equal((await tool('write_datalog', write)).result.isError, true);
-    for (const extra of [{ program: '' }, { program: 'a'.repeat(32_001) }, { limit: 1 }, { actor: 'bob' }]) {
+    for (const extra of [{ program: '' }, { program: 'a'.repeat(32_001) }, { limit: 1001 }, { actor: 'bob' }]) {
       const response = await tool('read_datalog', { ...read, ...extra }, 'alice');
       assert.ok(response.error || response.result?.isError);
     }
@@ -187,70 +187,36 @@ test('bounded subscription wait cancels a pending source on timeout or request a
   }
 });
 
-test('MCP exposes Datalog reads, subscriptions, program writes and progress appends', async () => {
+test('MCP has one set of tools for every type of object', async () => {
   const { result: { tools } } = await request('tools/list');
   assert.deepEqual(tools.map((entry: { name: string }) => entry.name).sort(),
-    ['append_progress', 'create_ticket', 'get_ticket', 'query', 'read_datalog', 'search_tickets', 'subscribe', 'write_datalog']);
+    ['query', 'read_datalog', 'subscribe', 'write_datalog']);
 });
 
-test('progress uses the signed-in actor, validates inputs and returns a compact receipt', async () => {
+test('Datalog tools pass pages and operation IDs of the signed-in actor and refuse other input', async () => {
   process.env.HUB_HTTP = 'http://hub.test';
-  const input = { ticket: '4r', circle: 'home', operation_id: 'step-1', text: 'Ready' };
-  const receipt = { ticket: '4r', change: '3s', body_bytes: 5, replayed: false };
+  const page = { program: '?- hub_title(T,X).', limit: 1, after: ['4r', 'Test'] };
+  const write = { program: 'hub_status("4r","done").', operation_id: 'step-1' };
+  const rows = { columns: ['T', 'X'], rows: [['4s', 'Next']], truncated: false };
+  const receipt = { statements: 1, private: 0, replayed: true };
   const send = mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
-    assert.equal(new URL(url).pathname, '/api/datalog/append_progress');
     assert.equal(new Headers(init.headers).get('x-hub-actor'), 'user:alice');
-    assert.deepEqual(JSON.parse(String(init.body)), input);
-    return Response.json({ ...receipt, body: 'not returned' });
+    const read = new URL(url).pathname === '/api/datalog/read';
+    assert.deepEqual(JSON.parse(String(init.body)), read ? page : write);
+    return Response.json(read ? rows : receipt);
   });
   try {
-    assert.equal((await tool('append_progress', input)).result.isError, true);
-    for (const patch of [{ text: ' ' }, { circle: '' }, { operation_id: '' }, { actor: 'bob' }]) {
-      const bad = await tool('append_progress', { ...input, ...patch }, 'alice');
+    for (const [name, input] of [
+      ['read_datalog', { ...page, limit: 0 }], ['read_datalog', { ...page, after: [] }],
+      ['write_datalog', { ...write, operation_id: 'a b' }], ['write_datalog', { ...write, actor: 'bob' }]
+    ] as const) {
+      const bad = await tool(name, input, 'alice');
       assert.ok(bad.error || bad.result?.isError);
     }
     assert.equal(send.mock.callCount(), 0);
-    const response = await tool('append_progress', input, 'alice');
-    assert.deepEqual(JSON.parse(response.result.content[0].text), receipt);
-    assert.equal(send.mock.callCount(), 1);
-  } finally {
-    send.mock.restore();
-  }
-});
-
-test('ticket tools use the signed-in actor, validate points and omit unsolicited fields', async () => {
-  process.env.HUB_HTTP = 'http://hub.test';
-  const input = { circle: 'home', title: 'Test', project: 'demo', priority: 'p1', body: 'Details',
-    effort: 3, business: 5, criticality: 3, opportunity: 1 };
-  const card = { ...input, ticket: '4r', status: 'open', wsjf: 300, links: [] };
-  const send = mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
-    assert.equal(new Headers(init.headers).get('x-hub-actor'), 'user:alice');
-    const path = new URL(url).pathname;
-    const body = JSON.parse(String(init.body));
-    if (path === '/api/datalog/search_tickets') {
-      assert.deepEqual(body, { project: 'demo', after: '5r' });
-      return Response.json({ items: [card] });
-    }
-    if (path === '/api/datalog/create_ticket') assert.deepEqual(body, input);
-    else {
-      assert.equal(path, '/api/datalog/get_ticket');
-      assert.deepEqual(body, { ticket: '4r', include_body: true });
-    }
-    return Response.json(card);
-  });
-  try {
-    for (const patch of [{ effort: 4 }, { business: undefined }, { actor: 'bob' }]) {
-      const bad = await tool('create_ticket', { ...input, ...patch }, 'alice');
-      assert.ok(bad.error || bad.result?.isError);
-    }
-    assert.equal(send.mock.callCount(), 0);
-    const run = async (name: string, args: object) => JSON.parse((await tool(name, args, 'alice')).result.content[0].text);
-    const created = await run('create_ticket', input);
-    assert.equal(created.wsjf, 300);
-    assert.equal(created.body, undefined);
-    assert.deepEqual(await run('get_ticket', { ticket: '4r', include_body: true }), card);
-    assert.deepEqual(await run('search_tickets', { project: 'demo', after: '5r' }),
-      { items: [{ ticket: '4r', title: 'Test', status: 'open' }] });
+    const run = async (name: string, input: object) => JSON.parse((await tool(name, input, 'alice')).result.content[0].text);
+    assert.deepEqual(await run('read_datalog', page), rows);
+    assert.deepEqual(await run('write_datalog', write), receipt);
   } finally {
     send.mock.restore();
   }

@@ -334,6 +334,7 @@ fn ask_datalog(shape: Arc<Shape>) -> Field {
                 &shape.vocab,
                 query,
                 limit,
+                None,
             )
             .await?;
             Ok(Some(Value::from_json(result)?))
