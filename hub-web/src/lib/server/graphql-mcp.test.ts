@@ -190,7 +190,7 @@ test('bounded subscription wait cancels a pending source on timeout or request a
 test('MCP exposes Datalog reads, subscriptions, program writes and progress appends', async () => {
   const { result: { tools } } = await request('tools/list');
   assert.deepEqual(tools.map((entry: { name: string }) => entry.name).sort(),
-    ['append_progress', 'query', 'read_datalog', 'subscribe', 'write_datalog']);
+    ['append_progress', 'create_ticket', 'get_ticket', 'query', 'read_datalog', 'search_tickets', 'subscribe', 'write_datalog']);
 });
 
 test('progress uses the signed-in actor, validates inputs and returns a compact receipt', async () => {
@@ -213,6 +213,44 @@ test('progress uses the signed-in actor, validates inputs and returns a compact 
     const response = await tool('append_progress', input, 'alice');
     assert.deepEqual(JSON.parse(response.result.content[0].text), receipt);
     assert.equal(send.mock.callCount(), 1);
+  } finally {
+    send.mock.restore();
+  }
+});
+
+test('ticket tools use the signed-in actor, validate points and omit unsolicited fields', async () => {
+  process.env.HUB_HTTP = 'http://hub.test';
+  const input = { circle: 'home', title: 'Test', project: 'demo', priority: 'p1', body: 'Details',
+    effort: 3, business: 5, criticality: 3, opportunity: 1 };
+  const card = { ...input, ticket: '4r', status: 'open', wsjf: 300, links: [] };
+  const send = mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    assert.equal(new Headers(init.headers).get('x-hub-actor'), 'user:alice');
+    const path = new URL(url).pathname;
+    const body = JSON.parse(String(init.body));
+    if (path === '/api/datalog/search_tickets') {
+      assert.deepEqual(body, { project: 'demo', after: '5r' });
+      return Response.json({ items: [card] });
+    }
+    if (path === '/api/datalog/create_ticket') assert.deepEqual(body, input);
+    else {
+      assert.equal(path, '/api/datalog/get_ticket');
+      assert.deepEqual(body, { ticket: '4r', include_body: true });
+    }
+    return Response.json(card);
+  });
+  try {
+    for (const patch of [{ effort: 4 }, { business: undefined }, { actor: 'bob' }]) {
+      const bad = await tool('create_ticket', { ...input, ...patch }, 'alice');
+      assert.ok(bad.error || bad.result?.isError);
+    }
+    assert.equal(send.mock.callCount(), 0);
+    const run = async (name: string, args: object) => JSON.parse((await tool(name, args, 'alice')).result.content[0].text);
+    const created = await run('create_ticket', input);
+    assert.equal(created.wsjf, 300);
+    assert.equal(created.body, undefined);
+    assert.deepEqual(await run('get_ticket', { ticket: '4r', include_body: true }), card);
+    assert.deepEqual(await run('search_tickets', { project: 'demo', after: '5r' }),
+      { items: [{ ticket: '4r', title: 'Test', status: 'open' }] });
   } finally {
     send.mock.restore();
   }

@@ -8,6 +8,23 @@ scalar keys defines an object, a binary predicate links values, and `one` makes 
 functional for a given key and source. An entity type checks the key representation. It does
 not assert that the entity exists.
 
+## Ticket tools over MCP
+
+- `search_tickets` takes a project and optional title substring and status. Title matching is literal
+  and case insensitive. The server filters before returning the newest 20 visible matches (limit 1 to 100).
+  For the next page pass the returned `next` as `after` with the same filters. Stop when `next` is absent.
+- `get_ticket` takes a ticket ID. It returns the visible card, available planning values, WSJF in
+  hundredths and up to 100 direct links as [source, relation, target]. If `links_truncated` is true,
+  narrow the relation with Datalog. Set `include_body` to true for the description.
+- `create_ticket` writes an open ticket and its planning inputs in one transaction. Supply the exact
+  circle ID and use 1, 2, 3, 5, 8, 13 or 21 for each planning input. As with Datalog writes, outer whitespace is trimmed. The title and body limits are
+  512 and 32,000 UTF-8 bytes. The response is a card without the body. Creation is not idempotent.
+  Search before creating and after an uncertain response. Check the returned ID before retrying.
+
+```json
+{"circle":"home","project":"demo","title":"Review plan","priority":"p2","body":"Check dependencies.","effort":3,"business":5,"criticality":3,"opportunity":1}
+```
+
 ## Append ticket progress over MCP
 
 Use `append_progress` for one standalone entry in a ticket with a single circle.

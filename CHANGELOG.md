@@ -6,6 +6,16 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.25.4] - 2026-12-22
+
+### Added
+
+- Search project tickets, read compact cards with links and create scored tickets over MCP.
+
+### Changed
+
+- Share visible ticket fields in project queries and restrict direct edge lookups by source.
+
 ## [0.25.3] - 2026-12-22
 
 ### Added

@@ -2827,17 +2827,21 @@ pub fn magic(
 
 // ---------- printing ----------
 
+pub fn quote_string(s: &str) -> String {
+    format!(
+        "\"{}\"",
+        s.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+    )
+}
+
 pub fn print_lit(l: &Lit) -> String {
     let t = |t: &Term| match t {
         Term::Var(x) => x.clone(),
         Term::Val(Val::Bool(b)) => b.to_string(),
         Term::Val(Val::Num(n)) => n.0.to_string(),
-        Term::Val(Val::Str(s)) => format!(
-            "\"{}\"",
-            s.replace('\\', "\\\\")
-                .replace('"', "\\\"")
-                .replace('\n', "\\n")
-        ),
+        Term::Val(Val::Str(s)) => quote_string(s),
     };
     let ts = |ts: &[Term]| ts.iter().map(t).collect::<Vec<_>>().join(", ");
     if is_cmp(l) && l.args.len() == 2 {
