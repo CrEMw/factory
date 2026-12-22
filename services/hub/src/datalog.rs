@@ -259,8 +259,71 @@ async fn evaluate(
     body: &[Lit],
     limit: usize,
 ) -> Result<(Vec<String>, Vec<Vec<Value>>), Error> {
-    let sql = dl::sql::compile(&vocab.rules_map(), body, vocab, limit).map_err(Error::new)?;
+    let sql = compile(&vocab.rules_map(), body, vocab, limit).map_err(Error::new)?;
     run(tx, sql).await
+}
+
+fn compile(
+    rules: &std::collections::HashMap<String, Vec<dl::Clause>>,
+    body: &[Lit],
+    vocab: &Vocab,
+    limit: usize,
+) -> Result<dl::Sql, String> {
+    // All uses of a materialized view must refer to the same object, including rule inputs.
+    let stored = |l: &Lit| l.pred.starts_with(dl::STORED) || !rules.contains_key(dl::base(&l.pred));
+    let Some(key @ Term::Val(Val::Str(code))) = body.first().and_then(|l| l.args.first()) else {
+        return dl::sql::compile(rules, body, vocab, limit);
+    };
+    let point = body.iter().all(|l| {
+        l.args.first() == Some(key)
+            && l.body.is_empty()
+            && (stored(l)
+                || rules.get(dl::base(&l.pred)).is_some_and(|clauses| {
+                    clauses.iter().all(|c| {
+                        c.body.iter().all(|input| {
+                            input.body.is_empty()
+                                && (dl::is_op(input)
+                                    || (stored(input) && input.args.first() == c.head.args.first()))
+                        })
+                    })
+                }))
+    });
+    let Some(id) = objects::object(code).filter(|_| point) else {
+        return dl::sql::compile(rules, body, vocab, limit);
+    };
+    dl::sql::compile_with_views(rules, body, vocab, limit, &|name, binds| {
+        // Match the read views. Keep object visibility and table RLS, but seek by numeric node ID.
+        let (columns, join, condition) = match name {
+            "hub_kind" => ("to_jsonb(o.kind) c1", "", ""),
+            "hub_effort" => ("to_jsonb(t.effort_sp) c1", "plan.ticket_estimate", ""),
+            "hub_delay" => (
+                "to_jsonb(t.business_value) c1, to_jsonb(t.time_criticality) c2, to_jsonb(t.risk_opportunity) c3",
+                "plan.ticket_wsjf",
+                "",
+            ),
+            "hub_title" => ("to_jsonb(t.summary) c1", "public.tickets", ""),
+            "hub_body" => ("to_jsonb(t.body) c1", "public.tickets", " and t.body <> ''"),
+            "hub_status" => ("to_jsonb(t.status) c1", "public.tickets", ""),
+            "hub_project" => ("to_jsonb(t.project) c1", "public.tickets", ""),
+            "hub_priority" => (
+                "to_jsonb(t.priority) c1",
+                "public.tickets",
+                " and t.priority is not null",
+            ),
+            _ => return None,
+        };
+        binds.push(Value::from(id));
+        let node = format!("(${}::jsonb)::bigint", binds.len());
+        // OFFSET 0 keeps the lookup correlated even with nested loops disabled for the outer query.
+        let join = match join {
+            "" => String::new(),
+            "public.tickets" => " join graph.ticket g on g.node_id=o.id cross join lateral (select * from public.tickets where seq=g.ticket_seq and o.kind='ticket' offset 0) t".to_owned(),
+            table => format!(" join graph.ticket g on g.node_id=o.id cross join lateral (select * from {table} where (account,ticket_seq)=(g.account,g.ticket_seq) and valid_to is null offset 0) t"),
+        };
+        Some(format!(
+            "select o.ref c0, {columns}, o.writer_circle, o.private_owner from datalog.object o{join} where o.id={node}{condition}"
+        ))
+    })
 }
 
 async fn run(tx: &mut Tx, sql: dl::Sql) -> Result<(Vec<String>, Vec<Vec<Value>>), Error> {
