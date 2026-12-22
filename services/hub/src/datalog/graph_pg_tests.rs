@@ -370,7 +370,7 @@ async fn tickets_and_links_are_written_as_facts() -> anyhow::Result<()> {
         "alice",
         r#"ticket(T)@"home". hub_title(T,"Fix login"). hub_project(T,"demo"). hub_tag(T,"bug").
            ticket(S)@"team". hub_title(S,"Part"). hub_project(S,"demo"). hub_body(S,"Steps"). hub_status(S,"doing").
-           ticket(E)@"home". hub_title(E,"End"). hub_project(E,"demo").
+           ticket(E)@"home". hub_title(E,"End"). hub_project(E,"demo"). hub_effort(E,3). hub_delay(E,5,3,1).
            blocks(T,S). blocks(S,E).
            ?- blocks(T,S), blocks(S,E), hub_title(T,X), ticket(S)@C, hub_status(E,Y)."#,
     )
@@ -388,6 +388,58 @@ async fn tickets_and_links_are_written_as_facts() -> anyhow::Result<()> {
         ("Fix login".into(), "team".into(), "open".into())
     );
     let (t, s, e) = (value("T"), value("S"), value("E"));
+    let score = format!(r#"?- hub_wsjf("{e}",W)."#);
+    assert_eq!(read("alice", &score).await.1["rows"], json!([[300]]));
+    // A planner has already scheduled the ticket. An effort change is not a reschedule.
+    sqlx::raw_sql(
+        "begin; set local hub.actor='fixture'; set local hub.actor_kind='seed';
+         insert into plan.ticket_estimate
+             (ticket_seq, effort_sp, aggressive_hd, safe_hd, remaining_hd, start_not_before)
+         select seq, 3, 2, 4, 1, date '2030-01-02' from public.tickets where summary='End';
+         commit;",
+    )
+    .execute(&owner)
+    .await?;
+    for _ in 0..2 {
+        let (status, result) = write(
+            "alice",
+            &format!(r#"hub_effort("{e}",5). hub_delay("{e}",8,3,2). {score}"#),
+        )
+        .await;
+        assert_eq!(status, 200, "{result}");
+        assert_eq!(result["rows"], json!([[260]]));
+    }
+    for (who, change, expected) in [
+        ("carol", format!(r#"hub_effort("{e}",8)."#), 403),
+        ("bob", format!(r#"hub_delay("{s}",1,1,1)."#), 404),
+        ("alice", format!(r#"hub_effort("{e}",2.5)."#), 400),
+        ("alice", format!(r#"hub_delay("{e}",4,1,1)."#), 400),
+        ("alice", format!(r#"hub_delay("{e}",1,1)."#), 400),
+        (
+            "alice",
+            format!(r#"hub_effort("{e}",1). hub_effort("{e}",2)."#),
+            400,
+        ),
+        ("alice", format!(r#"retract hub_effort("{e}",5)."#), 400),
+        (
+            "alice",
+            format!(r#"hub_effort("{e}",8). ?- unknown_predicate(X)."#),
+            400,
+        ),
+    ] {
+        let (status, result) = write(who, &change).await;
+        assert_eq!(status.as_u16(), expected, "{change} {result}");
+    }
+    assert_eq!(read("alice", &score).await.1["rows"], json!([[260]]));
+    let versions: (i64, i64, bool) = sqlx::query_as(
+        "select count(*), (select count(*) from plan.ticket_wsjf),
+          bool_or(valid_to is null and effort_sp=5 and aggressive_hd=2 and safe_hd=4
+                  and remaining_hd=1 and start_not_before=date '2030-01-02')
+         from plan.ticket_estimate",
+    )
+    .fetch_one(&owner)
+    .await?;
+    assert_eq!(versions, (3, 2, true));
     sqlx::raw_sql(
         "begin;set local hub.actor='fixture';set local hub.actor_kind='seed';
          update public.tickets set legacy_id=case summary when 'Fix login' then 'OLD-1' else 'OLD-2' end where summary in ('Fix login','Part');commit;",

@@ -6,6 +6,12 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.25.1] - 2026-12-22
+
+### Added
+
+- Set ticket effort and cost of delay through `write_datalog`. Effort changes preserve scheduling inputs.
+
 ## [0.25.0] - 2026-12-20
 
 ### Added

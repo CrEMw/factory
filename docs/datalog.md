@@ -255,7 +255,20 @@ Migration 1048 publishes the current story points as `hub_effort(T,P)` and
 the three delay inputs as `hub_delay(T,B,C,O)`. The read-only rule
 `hub_wsjf(T,S)` returns the planning score in hundredths when both inputs
 are present. The same value is available in GraphQL through `hubWsjf`.
-No calculated score is stored. The planning forms still edit the inputs.
+No calculated score is stored. The planning forms and `write_datalog` edit the same inputs.
+
+```prolog
+hub_effort("4r",3).
+hub_delay("4r",5,3,1).
+?- hub_wsjf("4r",S).
+```
+
+This sets effort to 3 points and the business value, time criticality and risk reduction or opportunity to 5, 3 and 1.
+The query returns 300. Use numeric points from 1, 2, 3, 5, 8, 13 and 21.
+Write either input once per ticket per program, without a circle or `retract`.
+You can use a new ticket variable in place of its ID. Changing effort keeps the duration estimates,
+remaining work and earliest start. Repeating the same inputs creates no new versions.
+The ticket's write permissions and planning constraints apply to the entire transaction.
 
 ## Circle ownership
 
