@@ -20,7 +20,7 @@ BEGIN
             ORDER BY tablename, policyname))
         FROM pg_policies WHERE schemaname = 'graph' AND tablename IN ('node', 'node_kind', 'rel_shape')
             AND cmd IN ('SELECT', 'ALL'))
-        IS DISTINCT FROM 'd16e528044af9cade569ff88ff58bb36' THEN
+        IS DISTINCT FROM 'feae5111ff26b5c0d4b1ee4884f4d38e' THEN
         RAISE EXCEPTION 'the body of a node, node_kind or rel_shape read policy changed: update graph.edge_readable(), '
             'graph.node_kind_visible() and this test';
     END IF;
@@ -83,7 +83,8 @@ CREATE FUNCTION pg_temp.edge_readable_before(
       AND EXISTS (SELECT FROM graph.node n WHERE (n.account, n.id) = (p_account, p_dst))
 $$;
 CREATE TEMP TABLE edge_all AS SELECT * FROM graph.edge;
-GRANT SELECT ON edge_all TO hub;
+CREATE TEMP TABLE node_all AS SELECT * FROM graph.node;
+GRANT SELECT ON edge_all, node_all TO hub;
 
 SET LOCAL ROLE hub;
 DO $$
@@ -107,6 +108,16 @@ BEGIN
              EXCEPT SELECT id FROM graph.edge)) d;
         IF diff <> 0 THEN
             RAISE EXCEPTION '% (%) sees % edges that differ from the caller-side check', a[1], a[2], diff;
+        END IF;
+        -- Migration 1056 wrote graph.node_readable() into the node policy. No fixture node has a restrictive case.
+        SELECT count(*) INTO diff FROM (
+            (SELECT id FROM graph.node
+             EXCEPT SELECT id FROM node_all n WHERE graph.node_readable(n.account, n.kind, n.id, n.key, n.circle_labels))
+            UNION ALL
+            (SELECT id FROM node_all n WHERE graph.node_readable(n.account, n.kind, n.id, n.key, n.circle_labels)
+             EXCEPT SELECT id FROM graph.node)) d;
+        IF diff <> 0 THEN
+            RAISE EXCEPTION '% (%) sees % nodes that differ from graph.node_readable()', a[1], a[2], diff;
         END IF;
         SELECT count(*) INTO seen FROM graph.edge;
         total := total + seen;

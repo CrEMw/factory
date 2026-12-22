@@ -215,9 +215,10 @@ impl Gen<'_> {
                     continue;
                 }
                 let e = match l.pred.as_str() {
-                    "same" => {
+                    "same" | "includes" => {
                         conds.push(format!(
-                            "datalog_same({}, {}){}",
+                            "datalog_{}({}, {}){}",
+                            l.pred,
                             ins[0],
                             ins[1],
                             if l.negated { " is not true" } else { "" }
@@ -490,16 +491,14 @@ fn lay(vals: Vec<String>, layout: Option<(usize, usize)>) -> Vec<String> {
     }
 }
 
-type ViewSource<'a> = dyn Fn(&str, &mut Vec<serde_json::Value>) -> Option<String> + 'a;
-
 fn to_sql(
-    source: &ViewSource<'_>,
     prog: &HashMap<String, Vec<Clause>>,
     q: &[Lit],
     written: &[Lit],
     places: &HashMap<String, usize>,
     v: &Vocab,
     limit: usize,
+    after: Option<&[serde_json::Value]>,
 ) -> Result<Sql, String> {
     // PostgreSQL would truncate distinct magic-set variants to the same identifier.
     if prog.keys().any(|name| name.len() > 63) {
@@ -660,13 +659,21 @@ fn to_sql(
     // Each view is read once, also by a recursion that would read it every round. Its name is an identifier.
     let views = g.views.iter().map(|name| {
         let cte = quote(&format!("'v'{name}"));
-        let rows =
-            source(name, &mut g.binds).unwrap_or_else(|| format!("table datalog.{}", quote(name)));
-        format!("{cte} as materialized ({rows})")
+        format!("{cte} as materialized (table datalog.{})", quote(name))
     });
     let ctes: Vec<String> = views.chain(ctes).collect();
+    let next = match after {
+        Some(row) if row.len() != vars.len() => {
+            return Err(format!("after takes a whole row: {} values", vars.len()));
+        }
+        Some(row) => {
+            g.binds.push(row.into());
+            format!(" where r > ${}", g.binds.len())
+        }
+        None => String::new(),
+    };
     let text = format!(
-        "{}select coalesce(jsonb_agg(r), '[]') from (select distinct jsonb_build_array({}) as r{}{} order by r limit {}) q",
+        "{}select coalesce(jsonb_agg(r), '[]') from (select r from (select distinct jsonb_build_array({}) as r{}{}) a{next} order by r limit {}) q",
         if ctes.is_empty() {
             String::new()
         } else {
@@ -693,22 +700,13 @@ fn to_sql(
 }
 
 /// A query against the rules, as SQL: with magic sets where it fits the recursion SQL has, as written otherwise.
+/// Rows come in one order, and `after` is the last row of the page before.
 pub fn compile(
     rules: &HashMap<String, Vec<Clause>>,
     body: &[Lit],
     v: &Vocab,
     limit: usize,
-) -> Result<Sql, String> {
-    compile_with_views(rules, body, v, limit, &|_, _| None)
-}
-
-/// Use trusted SQL for a view when the caller can restrict every use of it.
-pub fn compile_with_views(
-    rules: &HashMap<String, Vec<Clause>>,
-    body: &[Lit],
-    v: &Vocab,
-    limit: usize,
-    source: &ViewSource<'_>,
+    after: Option<&[serde_json::Value]>,
 ) -> Result<Sql, String> {
     // Rules can outlive a dependency's grant. Check the reachable program against
     // today's vocabulary before expanding any rule, including aggregate inputs.
@@ -843,10 +841,10 @@ pub fn compile_with_views(
     }
     let rules = &split;
     let (prog, q) = magic(rules, body);
-    match to_sql(source, &prog, &q, written, &places, v, limit) {
+    match to_sql(&prog, &q, written, &places, v, limit, after) {
         Ok(s) => Ok(s),
         // Magic sets can break stratification the program had: then as written.
-        Err(_) => to_sql(source, rules, body, written, &places, v, limit),
+        Err(_) => to_sql(rules, body, written, &places, v, limit, after),
     }
 }
 
@@ -941,7 +939,7 @@ mod tests {
         let Stmt::Ask { body, .. } = &parse(q).unwrap()[0] else {
             panic!()
         };
-        compile(&rules, body, &v, 100).unwrap()
+        compile(&rules, body, &v, 100, None).unwrap()
     }
 
     #[test]
@@ -964,17 +962,17 @@ mod tests {
         let Stmt::Ask { body, .. } = &parse("?- total(N).").unwrap()[0] else {
             panic!()
         };
-        assert!(compile(&v.rules_map(), body, &v, 10).is_ok());
+        assert!(compile(&v.rules_map(), body, &v, 10, None).is_ok());
         v.0.retain(|p| p.name != "part");
-        assert!(compile(&v.rules_map(), body, &v, 10).is_err());
+        assert!(compile(&v.rules_map(), body, &v, 10, None).is_err());
 
         let mut v = vocab("decl part(id: string). alias(X) :- part(X).");
         let Stmt::Ask { body, .. } = &parse("?- alias(X)@C.").unwrap()[0] else {
             panic!()
         };
-        assert!(compile(&v.rules_map(), body, &v, 10).is_ok());
+        assert!(compile(&v.rules_map(), body, &v, 10, None).is_ok());
         v.0.retain(|p| p.name != "part");
-        assert!(compile(&v.rules_map(), body, &v, 10).is_err());
+        assert!(compile(&v.rules_map(), body, &v, 10, None).is_err());
     }
 
     #[test]
@@ -988,8 +986,26 @@ mod tests {
         let Stmt::Ask { body, .. } = &parse("?- back(A,B)@C.").unwrap()[0] else {
             panic!()
         };
-        let q = compile(&v.rules_map(), body, &v, 10).unwrap();
+        let q = compile(&v.rules_map(), body, &v, 10, None).unwrap();
         assert_eq!(q.vars, ["A", "B", "C"]);
+    }
+
+    #[test]
+    fn a_page_starts_after_a_whole_row_and_a_text_is_searched() {
+        let v = vocab("decl link(a: string, b: string).");
+        let Stmt::Ask { body, .. } = &parse(r#"?- link(A,B), includes(B,"x")."#).unwrap()[0] else {
+            panic!()
+        };
+        let page = |after| compile(&v.rules_map(), body, &v, 10, after);
+        let last = [json!("a"), json!("b")];
+        let q = page(Some(&last)).unwrap();
+        assert_eq!(q.binds.last(), Some(&json!(["a", "b"])));
+        assert!(q.text.contains("datalog_includes(") && q.text.contains(" where r > $"));
+        assert!(page(Some(&last[..1])).is_err());
+        let check = |src: &str| parse_check(src, &v).is_ok();
+        assert!(check(r#"+link(A,N) :- link(A,B), concat(B,"x",N)."#));
+        assert!(!check(r#"+link(A,C) :- link(A,B)."#));
+        assert!(!check(r#"+link("a","b")."#));
     }
 
     #[test]
@@ -1012,7 +1028,7 @@ mod tests {
             let Stmt::Ask { body, .. } = &parse(q).unwrap()[0] else {
                 panic!()
             };
-            compile(&v.rules_map(), body, &v, 10)
+            compile(&v.rules_map(), body, &v, 10, None)
         };
         let q = run("?- ticket(T)@C.").unwrap();
         assert_eq!(
@@ -1054,7 +1070,7 @@ mod tests {
         let Stmt::Ask { body, .. } = &parse_check(&ask, &v).unwrap()[0] else {
             panic!()
         };
-        assert!(compile(&v.rules_map(), body, &v, 100).is_err());
+        assert!(compile(&v.rules_map(), body, &v, 100, None).is_err());
     }
 
     #[test]
@@ -1188,11 +1204,9 @@ mod tests {
             q.binds,
             vec![serde_json::json!(3), serde_json::json!("done")]
         );
-        assert!(
-            sql("x(1).", "?- X = 3, Y = X.").text.ends_with(
-                "select distinct jsonb_build_array($1, $1) as r order by r limit 101) q"
-            )
-        );
+        assert!(sql("x(1).", "?- X = 3, Y = X.").text.ends_with(
+            "(select distinct jsonb_build_array($1, $1) as r) a order by r limit 101) q"
+        ));
         // Arithmetic, builtins and aggregates. Each aggregate is a lateral subquery.
         let q = sql(
             "load(P, N, D) :- person(P), N = count{T : member_of(P, T)}, D = N * 2 + 1, hash(P, H), H > 5.",

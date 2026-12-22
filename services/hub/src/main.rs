@@ -800,19 +800,6 @@ fn build_app(db: PgPool, callers: callers::Callers, legacy: Router<PgPool>) -> R
         .route(datalog::READ_PATH, post(datalog::read))
         .route(datalog::WRITE_PATH, post(datalog::write))
         .route(
-            "/api/datalog/create_ticket",
-            post(datalog::tickets::create_ticket),
-        )
-        .route(
-            "/api/datalog/search_tickets",
-            post(datalog::tickets::search_tickets),
-        )
-        .route(
-            "/api/datalog/get_ticket",
-            post(datalog::tickets::get_ticket),
-        )
-        .route(datalog::APPEND_PATH, post(datalog::append_progress))
-        .route(
             datalog::PATH,
             post(datalog::execute).layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
         )

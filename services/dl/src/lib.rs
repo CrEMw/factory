@@ -143,6 +143,8 @@ pub enum Stmt {
         pos: Pos,
     },
     RetractFact(Lit),
+    /// +head :- body.  Writes the facts that the body gives now. The rule itself is not kept.
+    Derive(Clause),
     Ask {
         body: Vec<Lit>,
         pos: Pos,
@@ -162,7 +164,7 @@ impl Stmt {
     pub fn pos(&self) -> Pos {
         match self {
             Stmt::Decl(d) => d.pos,
-            Stmt::Clause(c) => c.head.pos,
+            Stmt::Clause(c) | Stmt::Derive(c) => c.head.pos,
             Stmt::RetractAll { pos, .. }
             | Stmt::Ask { pos, .. }
             | Stmt::Constraint { pos, .. }
@@ -179,7 +181,7 @@ pub const ARITH: [&str; 11] = [
 ];
 const FUNCS: [&str; 5] = ["min", "max", "abs", "floor", "ceil"];
 /// Builtins written as literals: what they are given first, what they give last.
-pub const BUILTINS: [&str; 5] = ["hash", "rnd", "concat", "word_of", "same"];
+pub const BUILTINS: [&str; 6] = ["hash", "rnd", "concat", "word_of", "same", "includes"];
 /// Aggregates; a literal of one is named so with {}: count{}.
 pub const AGGS: [&str; 5] = ["count", "sum", "min", "max", "product"];
 
@@ -192,7 +194,7 @@ pub fn reserved(name: &str) -> bool {
 pub fn inputs(l: &Lit) -> Option<usize> {
     Some(match l.pred.as_str() {
         "abs" | "floor" | "ceil" | "hash" | "word_of" => 1,
-        "same" => 2,
+        "same" | "includes" => 2,
         "rnd" | "concat" => l.args.len().saturating_sub(1),
         p if ARITH.contains(&p) => 2,
         _ => return None,
@@ -321,7 +323,7 @@ pub fn misuse(l: &Lit) -> Option<String> {
         "rnd" | "concat" => {
             return (n < 2).then(|| format!("{} takes 2 places or more, here {n}", l.pred));
         }
-        "abs" | "floor" | "ceil" | "hash" | "same" => 2,
+        "abs" | "floor" | "ceil" | "hash" | "same" | "includes" => 2,
         "word_of" => 3,
         p if ARITH.contains(&p) => 3,
         _ => return None,
@@ -1089,6 +1091,15 @@ impl Parser {
                 Stmt::RetractAll { name: l.pred, pos }
             });
         }
+        if self.peek() == &Tok::Sym("+") {
+            self.next();
+            let head = self.atom(false)?;
+            self.sym(":-", &format!("after +{}(…)", head.pred))?;
+            return Ok(Stmt::Derive(Clause {
+                head,
+                body: self.body()?,
+            }));
+        }
         if self.is_term_start() {
             let (t, _) = self.next();
             return err(
@@ -1638,7 +1649,7 @@ fn rule_types(
             "=" => vec![l.args.iter().find_map(|t| scalar_of(t, &vars)); 2],
             "word_of" => vec![Some("string"), Some("number"), Some("string")],
             "hash" => vec![Some("string"), Some("number")],
-            "same" => vec![Some("string"); 2],
+            "same" | "includes" => vec![Some("string"); 2],
             "rnd" | "concat" => {
                 let mut types = vec![None; l.args.len().saturating_sub(1)];
                 types.push(Some(if l.pred == "rnd" { "number" } else { "string" }));
@@ -2212,6 +2223,8 @@ pub fn check(stmts: &[Stmt], old: &Vocab, v: &Vocab) -> Result<(), Errs> {
                     check_body(v, body, None, &HashSet::new())?;
                     constraints.retain(|c| print_constraint(c) != print_constraint(body));
                 }
+                // The facts it gives are checked when they are written.
+                Stmt::Derive(c) => check_body(v, &c.body, Some(&c.head), &HashSet::new())?,
                 Stmt::RetractFact(l) => {
                     head(l, true)?;
                     ground(l)?;
@@ -2827,21 +2840,17 @@ pub fn magic(
 
 // ---------- printing ----------
 
-pub fn quote_string(s: &str) -> String {
-    format!(
-        "\"{}\"",
-        s.replace('\\', "\\\\")
-            .replace('"', "\\\"")
-            .replace('\n', "\\n")
-    )
-}
-
 pub fn print_lit(l: &Lit) -> String {
     let t = |t: &Term| match t {
         Term::Var(x) => x.clone(),
         Term::Val(Val::Bool(b)) => b.to_string(),
         Term::Val(Val::Num(n)) => n.0.to_string(),
-        Term::Val(Val::Str(s)) => quote_string(s),
+        Term::Val(Val::Str(s)) => format!(
+            "\"{}\"",
+            s.replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n")
+        ),
     };
     let ts = |ts: &[Term]| ts.iter().map(t).collect::<Vec<_>>().join(", ");
     if is_cmp(l) && l.args.len() == 2 {
