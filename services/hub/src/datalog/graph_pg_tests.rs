@@ -360,6 +360,7 @@ async fn tickets_and_links_are_written_as_facts() -> anyhow::Result<()> {
         .execute(&mut *tx)
         .await?;
     program::declare_graph(&mut tx).await?;
+    let vocab = program::catalog(&mut tx).await?;
     tx.commit().await?;
     let send = |who, path, program: &str| {
         call(&hub, who, "agent", "POST", path, json!({"program":program}))
@@ -431,6 +432,28 @@ async fn tickets_and_links_are_written_as_facts() -> anyhow::Result<()> {
         assert_eq!(status.as_u16(), expected, "{change} {result}");
     }
     assert_eq!(read("alice", &score).await.1["rows"], json!([[260]]));
+    let inputs = format!(r#"?- hub_effort("{e}",A), hub_delay("{e}",B,C,D), hub_wsjf("{e}",W)."#);
+    assert_eq!(
+        read("alice", &inputs).await.1["rows"],
+        json!([[5, 8, 3, 2, 260]])
+    );
+    let parsed = dl::parse(&inputs).unwrap();
+    let dl::Stmt::Ask { body, .. } = &parsed[0] else {
+        unreachable!()
+    };
+    let sql = super::compile(&vocab.rules_map(), body, &vocab, 100).unwrap();
+    assert_eq!(sql.text.matches("where o.id=").count(), 2);
+    let detail = format!(r#"?- hub_body("{s}",B)@"team"."#);
+    assert_eq!(read("alice", &detail).await.1["rows"], json!([["Steps"]]));
+    assert_eq!(
+        read("bob", &format!(r#"?- hub_body("{s}",B)."#)).await.1["rows"],
+        json!([])
+    );
+    let pair = format!(r#"?- hub_title("{t}",A), hub_title("{s}",B)."#);
+    assert_eq!(
+        read("alice", &pair).await.1["rows"],
+        json!([["Fix login", "Part"]])
+    );
     let versions: (i64, i64, bool) = sqlx::query_as(
         "select count(*), (select count(*) from plan.ticket_wsjf),
           bool_or(valid_to is null and effort_sp=5 and aggressive_hd=2 and safe_hd=4

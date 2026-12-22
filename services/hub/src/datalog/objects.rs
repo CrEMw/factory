@@ -234,7 +234,7 @@ pub(super) async fn write(
 }
 
 /// The number behind an object ID.
-fn object(id: &str) -> Option<i64> {
+pub(super) fn object(id: &str) -> Option<i64> {
     let number = id.bytes().try_fold(0_i64, |n, c| {
         let digit = crate::CODE_ALPHABET.iter().position(|a| *a == c)?;
         n.checked_mul(32)?.checked_add(digit as i64)

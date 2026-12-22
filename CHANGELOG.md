@@ -6,6 +6,12 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.25.2] - 2026-12-22
+
+### Changed
+
+- Read ticket fields and planning inputs by object ID before materializing single-object queries.
+
 ## [0.25.1] - 2026-12-22
 
 ### Added

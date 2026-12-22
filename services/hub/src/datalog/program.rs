@@ -175,7 +175,7 @@ pub(super) async fn ask(tx: &mut Tx, old: &Vocab, program: &str, limit: i64) -> 
         rules.entry(name.clone()).or_default().push(clause.clone());
     }
 
-    let sql = dl::sql::compile(&rules, body, &vocab, limit as usize).map_err(Error::new)?;
+    let sql = super::compile(&rules, body, &vocab, limit as usize).map_err(Error::new)?;
     answer(tx, sql, limit as usize).await
 }
 
@@ -599,7 +599,7 @@ pub(super) async fn apply_program(tx: &mut Tx, actor: &Actor, program: &str) -> 
             unreachable!()
         };
         let limit = super::DEFAULT_LIMIT as usize;
-        let sql = dl::sql::compile(&vocab.rules_map(), body, &vocab, limit).map_err(Error::new)?;
+        let sql = super::compile(&vocab.rules_map(), body, &vocab, limit).map_err(Error::new)?;
         let Value::Object(rows) = answer(tx, sql, limit).await? else {
             unreachable!()
         };

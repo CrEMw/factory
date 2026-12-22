@@ -490,7 +490,10 @@ fn lay(vals: Vec<String>, layout: Option<(usize, usize)>) -> Vec<String> {
     }
 }
 
+type ViewSource<'a> = dyn Fn(&str, &mut Vec<serde_json::Value>) -> Option<String> + 'a;
+
 fn to_sql(
+    source: &ViewSource<'_>,
     prog: &HashMap<String, Vec<Clause>>,
     q: &[Lit],
     written: &[Lit],
@@ -657,7 +660,9 @@ fn to_sql(
     // Each view is read once, also by a recursion that would read it every round. Its name is an identifier.
     let views = g.views.iter().map(|name| {
         let cte = quote(&format!("'v'{name}"));
-        format!("{cte} as materialized (table datalog.{})", quote(name))
+        let rows =
+            source(name, &mut g.binds).unwrap_or_else(|| format!("table datalog.{}", quote(name)));
+        format!("{cte} as materialized ({rows})")
     });
     let ctes: Vec<String> = views.chain(ctes).collect();
     let text = format!(
@@ -693,6 +698,17 @@ pub fn compile(
     body: &[Lit],
     v: &Vocab,
     limit: usize,
+) -> Result<Sql, String> {
+    compile_with_views(rules, body, v, limit, &|_, _| None)
+}
+
+/// Use trusted SQL for a view when the caller can restrict every use of it.
+pub fn compile_with_views(
+    rules: &HashMap<String, Vec<Clause>>,
+    body: &[Lit],
+    v: &Vocab,
+    limit: usize,
+    source: &ViewSource<'_>,
 ) -> Result<Sql, String> {
     // Rules can outlive a dependency's grant. Check the reachable program against
     // today's vocabulary before expanding any rule, including aggregate inputs.
@@ -827,10 +843,10 @@ pub fn compile(
     }
     let rules = &split;
     let (prog, q) = magic(rules, body);
-    match to_sql(&prog, &q, written, &places, v, limit) {
+    match to_sql(source, &prog, &q, written, &places, v, limit) {
         Ok(s) => Ok(s),
         // Magic sets can break stratification the program had: then as written.
-        Err(_) => to_sql(rules, body, written, &places, v, limit),
+        Err(_) => to_sql(source, rules, body, written, &places, v, limit),
     }
 }
 
