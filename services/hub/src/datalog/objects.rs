@@ -28,6 +28,7 @@ type Fields = BTreeMap<String, BTreeSet<String>>;
 pub(super) fn is_fact(statement: &Stmt, vocab: &Vocab) -> bool {
     let lit = match statement {
         Stmt::RetractFact(lit) => lit,
+        Stmt::Derive(c) => &c.head,
         Stmt::Clause(c) if c.body.is_empty() => &c.head,
         _ => return false,
     };
@@ -238,12 +239,13 @@ pub(super) async fn write(
 /// each other.
 pub(super) async fn lock(tx: &mut Tx, ids: &BTreeSet<String>) -> Result<()> {
     let ids: Vec<i64> = ids.iter().filter_map(|id| object(id)).collect();
+    // A link to a ticket needs only its key, so it does not wait for this lock.
     // An array is known before the scan. With a join PostgreSQL checks the right to write on every ticket first.
     sqlx::query(
         "select from public.tickets
          where seq=any(array(select ticket_seq from graph.ticket where account=public.instance_account() and node_id=any($1)))
          order by array_position($1, (select node_id from graph.ticket where account=public.instance_account() and ticket_seq=seq))
-         for update",
+         for no key update",
     )
     .bind(ids)
     .execute(&mut **tx)
@@ -289,7 +291,7 @@ async fn ticket(
         let row: Option<Row> = sqlx::query_as(
             "select t.seq,t.summary,t.project,t.body,t.priority,t.status,t.tags from public.tickets t
              where t.seq=(select g.ticket_seq from graph.ticket g where g.account=public.instance_account() and g.node_id=$1)
-             for update",
+             for no key update",
         )
         .bind(number)
         .fetch_optional(&mut **tx)

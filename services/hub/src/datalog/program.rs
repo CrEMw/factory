@@ -695,7 +695,6 @@ async fn receipt(
 /// Replaces each `+head :- body.` with the facts that its body gives. The body reads the state before the program.
 async fn derive(
     tx: &mut Tx,
-    actor: &Actor,
     old: &Vocab,
     program: &str,
     statements: Vec<(Stmt, Option<String>)>,
@@ -726,16 +725,8 @@ async fn derive(
             })
             .collect()
     };
-    let facts = derived(tx, old, &rules).await?;
-    let before = subjects(&facts);
-    // Every program locks its objects first, in one order, and then the private facts of the actor.
+    let before = subjects(&derived(tx, old, &rules).await?);
     objects::lock(tx, &(&before | &subjects(&statements))).await?;
-    if facts
-        .iter()
-        .any(|(s, circle)| circle.is_none() && !objects::is_fact(s, old))
-    {
-        serialize(tx, &actor.id).await?;
-    }
     let facts = derived(tx, old, &rules).await?;
     if subjects(&facts) != before {
         return Err(Error(
@@ -755,13 +746,12 @@ async fn derived(
     old: &Vocab,
     rules: &[(Stmt, Option<String>)],
 ) -> Result<Vec<(Stmt, Option<String>)>> {
-    let (mut facts, mut bytes) = (vec![], 0);
+    let (mut facts, mut bytes, mut limit) = (vec![], 0, MAX_LIMIT as usize);
     for (rule, circle) in rules {
         let Stmt::Derive(dl::Clause { head, body }) = rule else {
             continue;
         };
         // The limits are for the whole program, as they are for the facts that it spells out.
-        let limit = MAX_LIMIT as usize - facts.len();
         let (vars, rows) = super::evaluate(tx, old, body, limit).await?;
         if rows.is_empty() {
             return Err(Error(
@@ -775,6 +765,7 @@ async fn derived(
                 head.pred
             )));
         }
+        limit -= rows.len();
         // Several matches can give one fact.
         let mut seen = HashSet::new();
         for row in rows {
@@ -787,11 +778,12 @@ async fn derived(
                 }
             }
             let text = dl::print_lit(&fact);
-            bytes += text.len();
-            if bytes > MAX_PROGRAM {
-                return Err(Error::new("The computed facts exceed 256 KiB"));
-            }
+            let size = text.len();
             if seen.insert(text) {
+                bytes += size;
+                if bytes > MAX_PROGRAM {
+                    return Err(Error::new("The computed facts exceed 256 KiB"));
+                }
                 let fact = dl::Clause {
                     head: fact,
                     body: vec![],
@@ -1059,11 +1051,18 @@ async fn write_program(
     for circle in shared {
         lock(tx, circle).await?;
     }
+    if statements
+        .iter()
+        .zip(targets)
+        .any(|(s, circle)| circle.is_none() && !objects::is_fact(s, &old))
+    {
+        serialize(tx, &actor.id).await?;
+    }
     let statements = statements
         .into_iter()
         .zip(targets.iter().cloned())
         .collect();
-    let (found, rest): (Vec<_>, Vec<_>) = derive(tx, actor, &old, program, statements)
+    let (found, rest): (Vec<_>, Vec<_>) = derive(tx, &old, program, statements)
         .await?
         .into_iter()
         .partition(|(s, _)| objects::is_fact(s, &old));
@@ -1213,9 +1212,6 @@ async fn write_program(
     }
     rules(tx, &vocab, clauses, &introduced).await?;
     for ((circle, personal), changes) in changes {
-        if personal {
-            serialize(tx, &actor.id).await?;
-        }
         let owner = personal.then_some(actor.id.as_str());
         write_facts(tx, changes, &circle, owner).await?;
     }

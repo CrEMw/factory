@@ -738,6 +738,40 @@ async fn tickets_and_links_are_written_as_facts() -> anyhow::Result<()> {
         let (a, b) = tokio::join!(write("alice", &plain), write("alice", &computed));
         assert_eq!((a.0.as_u16(), b.0.as_u16()), (200, 200), "{a:?} {b:?}");
     }
+    // A link locks the tickets at both ends, after the fields. A new project and a link take global locks.
+    let linked = format!(
+        r#"hub_priority("{t}","p2"). hub_priority("{e}","p2"). relates_to("{t}","{e}"). device_label("x","mine")."#
+    );
+    let unlinked = format!(r#"retract relates_to("{t}","{e}")."#);
+    for round in 0..10 {
+        let computed = format!(r#"{} hub_project("{e}","new{round}")."#, body(&e, "."));
+        let (a, b) = tokio::join!(write("alice", &linked), write("bob", &computed));
+        assert_eq!((a.0.as_u16(), b.0.as_u16()), (200, 200), "{a:?} {b:?}");
+        assert_eq!(write("alice", &unlinked).await.0, 200);
+    }
+    // Hundreds of tickets fit in the time of a program, and a refusal does not take longer.
+    let tag = r#"+hub_tag(T,"mass") :- hub_title(T,X), includes(X,"Bulk 1"), includes(X,"0")."#;
+    let (status, result) = write("carol", tag).await;
+    assert_eq!(status, 403, "{result}");
+    let (status, result) = write("alice", tag).await;
+    assert_eq!(status, 200, "{result}");
+    // Many matches that give one fact count once in the size.
+    let text = "y".repeat(3000);
+    let one = format!(
+        r#"+device_label("y","{text}") :- hub_project(T,"bulk"), hub_title(T,X), includes(X,"Bulk 11")."#
+    );
+    let (status, result) = write("alice", &one).await;
+    assert_eq!(status, 200, "{result}");
+    let huge = format!(
+        r#"+device_label(T,N) :- hub_project(T,"bulk"), hub_title(T,X), includes(X,"Bulk 11"), L="{}", concat(L,L,N)."#,
+        "z".repeat(50_000)
+    );
+    let (status, result) = write("alice", &huge).await;
+    assert_eq!(status, 400, "{result}");
+    assert!(
+        result["error"].as_str().unwrap().contains("8 MiB"),
+        "{result}"
+    );
     // The limits are for the whole program.
     let many = |n: usize| {
         format!(

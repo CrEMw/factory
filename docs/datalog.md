@@ -27,11 +27,12 @@ same four tools read and write it. Do not add a tool for a type. Extend the lang
   +hub_body("4r", N) :- hub_body("4r", O), concat(O, "\nBuild passed.", N).
   ```
 
-  The body reads the state before the program. The objects of the facts are locked first, so parallel programs
-  do not lose an update. A body without a match is a conflict. One program computes up to 1000 facts and
-  256 KiB. The access checks of ordinary facts apply. A literal without `@` also reads your private facts: name the circle in
-  the body, as in `note(X)@"circle"`, when the fact goes to a circle. An empty field has no fact, so the first text has a
-  condition of its own. It is a conflict if someone wrote first, and then you add to their text:
+  The body reads the state before the program. The objects of the facts are locked first, so parallel programs do not
+  lose an update. A body without a match is a conflict. The rules of one program have up to 1000 matches and compute
+  up to 256 KiB, and the time limits of a program apply: change some hundreds of tickets at a time. The access checks
+  of ordinary facts apply. A literal without `@` also reads your private facts: name the circle in the body, as in
+  `note(X)@"circle"`, when the fact goes to a circle. An empty field has no fact, so the first text has a condition of
+  its own. It is a conflict if someone wrote first, and then you add to their text:
 
   ```prolog
   +hub_body("4r", "Text") :- ticket("4r"), not hub_body("4r", _).

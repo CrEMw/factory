@@ -10,9 +10,12 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ### Fixed
 
-- A computed write locks only its own tickets. It checked the right to write on every ticket and ran out of time.
-- Computed and ordinary writes take their locks in one order, so parallel programs do not abort each other.
-- One program computes up to 1000 facts and 256 KiB. The limit was per rule, and the size had none.
+- A computed write locks only its own tickets and does so fast. It checked the right to write on every ticket and ran
+  out of time.
+- Computed and ordinary writes take the locks of tickets and private facts in one order, and a new link does not wait
+  for a computed write of its tickets. They could abort each other.
+- The rules of one program have up to 1000 matches and compute up to 256 KiB. The limit was per rule, and the size had
+  none. A result over 8 MiB is refused in the database, before the hub loads it.
 - The documentation shows how to begin an empty text without losing a parallel one, and says that `query` returns null
   for a field without a value.
 
@@ -30,10 +33,10 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ### Removed
 
-- The MCP tools `search_tickets`, `get_ticket`, `create_ticket` and `append_progress`. Use `read_datalog`, `query`
-  and `write_datalog`, which serve every type of object. Newest-first order of
-  `search_tickets` has no replacement: rows come in the order of their values. Receipts of `append_progress` are not carried
-  over, so check the ticket before retrying an append across the upgrade.
+- The MCP tools `search_tickets`, `get_ticket`, `create_ticket` and `append_progress`. Use `read_datalog`, `query` and
+  `write_datalog`, which serve every type of object. Newest-first order of `search_tickets` has no replacement: rows
+  come in the order of their values. Receipts of `append_progress` are not carried over, so check the ticket before
+  retrying an append across the upgrade.
 
 ## [0.25.4] - 2026-12-22
 
