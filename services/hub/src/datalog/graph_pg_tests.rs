@@ -749,6 +749,41 @@ async fn tickets_and_links_are_written_as_facts() -> anyhow::Result<()> {
         assert_eq!((a.0.as_u16(), b.0.as_u16()), (200, 200), "{a:?} {b:?}");
         assert_eq!(write("alice", &unlinked).await.0, 200);
     }
+    // An estimate that is being saved elsewhere keeps its schedule.
+    let effort = |n: u8| format!(r#"hub_effort("{e}",{n})."#);
+    assert_eq!(write("alice", &effort(3)).await.0, 200);
+    for (days, program) in [
+        (6, effort(8)),
+        (7, format!(r#"+hub_effort(T,13) :- ticket(T), T="{e}"."#)),
+    ] {
+        let mut form = owner.begin().await?;
+        sqlx::raw_sql("set local hub.actor='fixture'; set local hub.actor_kind='seed'")
+            .execute(&mut *form)
+            .await?;
+        sqlx::query(
+            "insert into plan.ticket_estimate(ticket_seq,effort_sp,aggressive_hd,safe_hd,remaining_hd)
+             select ticket_seq,5,2,$2,1 from graph.ticket where graph.short_id(node_id)=$1",
+        )
+        .bind(&e)
+        .bind(days)
+        .execute(&mut *form)
+        .await?;
+        let save = async {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            form.commit().await
+        };
+        let (saved, (status, result)) = tokio::join!(save, write("alice", &program));
+        saved?;
+        assert_eq!(status, 200, "{result}");
+        let safe: i32 = sqlx::query_scalar(
+            "select p.safe_hd::int from plan.ticket_estimate p join graph.ticket g using(ticket_seq)
+             where graph.short_id(g.node_id)=$1 and p.valid_to is null",
+        )
+        .bind(&e)
+        .fetch_one(&owner)
+        .await?;
+        assert_eq!(safe, days);
+    }
     // Hundreds of tickets fit in the time of a program, and a refusal does not take longer.
     let tag = r#"+hub_tag(T,"mass") :- hub_title(T,X), includes(X,"Bulk 1"), includes(X,"0")."#;
     let (status, result) = write("carol", tag).await;

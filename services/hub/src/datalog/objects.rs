@@ -107,9 +107,17 @@ impl TicketChange {
         Ok(())
     }
 
-    // The ticket is already locked or newly created. Append versions under the
-    // caller's row policies. Preserve the schedule, and skip identical retries.
+    // Append versions under the caller's row policies. Preserve the schedule, and skip identical retries.
     async fn save_plan(&self, tx: &mut Tx, seq: i64) -> Result<()> {
+        if self.effort.is_none() && self.delay.is_none() {
+            return Ok(());
+        }
+        // The estimate form holds only the key of the ticket. Wait for it, so that the next statement reads its schedule.
+        sqlx::query("select from public.tickets where seq=$1 for update")
+            .bind(seq)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_error)?;
         if let Some(e) = self.effort {
             sqlx::query(
                 "insert into plan.ticket_estimate

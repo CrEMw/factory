@@ -18,7 +18,7 @@ same four tools read and write it. Do not add a tool for a type. Extend the lang
 - **Pages.** `read_datalog` takes `limit` (1 to 1000, 100 by default). Rows come in one stable order,
   that of their values. It is not the order of creation: read all pages to find the latest objects. While
   `truncated` is true, send the same program with the last row as `after`.
-- **Selected fields.** `query` returns the fields that you name, and null for one without a value:
+- **Selected fields.** `query` returns the fields that you name, with null or an empty list for one without a value:
   `{ hubNode(id: "4r") { hubTitle hubStatus hubWsjf } }`.
 - **Computed writes.** `+head :- body.` in `write_datalog` writes the facts that the body gives now and keeps no rule.
   This adds to a text, and the text itself never travels:
