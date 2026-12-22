@@ -21,15 +21,25 @@ const writeInput = z.strictObject({ program: boundedText(256 * 1024) });
 const readResult = z.object({ columns: z.array(z.string()), rows: z.array(z.array(z.unknown())), truncated: z.boolean() });
 const writeResult = z.object({ statements: z.number().int(), private: z.number().int(),
   ...readResult.partial().shape });
+const appendInput = z.strictObject({
+  ticket: z.string().regex(/^[0-9a-hjkmnp-tv-z]{1,14}$/),
+  circle: boundedText(256),
+  operation_id: z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/),
+  text: boundedText(32_000)
+});
+const receipt = z.object({
+  ticket: z.string(), change: z.string(), body_bytes: z.number().int().positive(), replayed: z.boolean()
+});
+const results = { read: readResult, write: writeResult, append_progress: receipt };
 const rejection = z.object({ error: z.string() });
 
 function registerDatalogTools(server: McpServer, userId?: string, clientId?: string) {
-  async function run(operation: 'read' | 'write', body: object, signal: AbortSignal, provenance?: Claim) {
+  async function run(operation: keyof typeof results, body: object, signal: AbortSignal, provenance?: Claim) {
     if (!userId) return output({ error: 'Hub sign-in is required' }, true);
     try {
       const context = createGraphqlContext({ userId, clientId, signal, actorKind: 'agent', claim: provenance });
       const data = await context.request('POST', `/api/datalog/${operation}`, body);
-      return output((operation === 'read' ? readResult : writeResult).parse(data));
+      return output(results[operation].parse(data));
     } catch (error) {
       if (error instanceof GraphQLError) {
         const { httpStatus, hub } = error.extensions;
@@ -49,6 +59,13 @@ function registerDatalogTools(server: McpServer, userId?: string, clientId?: str
     annotations: { readOnlyHint: true },
     inputSchema: readInput
   }, (input, ctx) => run('read', input, ctx.mcpReq.signal));
+  server.registerTool('append_progress', {
+    description: 'Append one progress entry to a ticket body in its exact circle. Use a fresh operation_id per entry. ' +
+      'Retry with the same ID and input after a timeout. Returns the original change and UTF-8 body_bytes. ' +
+      'Check with read_datalog. Use write_datalog for combined status and body edits.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    inputSchema: appendInput
+  }, (input, ctx) => run('append_progress', input, ctx.mcpReq.signal, { why: 'Append ticket progress' }));
   server.registerTool('write_datalog', {
     description: 'Write facts, rules and declarations, or withdraw a fact with retract. A fact without a circle is private to the signed-in user, ' +
       'and needs no right in any circle: hub_note("4r", "Call back"). The result counts them in private. note("a")@"circle". shares it, and ?- note(X)@C. reads its circle. ' +

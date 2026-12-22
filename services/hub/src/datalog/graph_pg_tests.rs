@@ -588,6 +588,54 @@ async fn tickets_and_links_are_written_as_facts() -> anyhow::Result<()> {
     .await;
     assert_eq!(status, 200, "{result}");
     assert_eq!(result["rows"], json!([[s]]), "{result}");
+    // Appends serialize per ticket, including retries after a lost response.
+    let append = |who, ticket: &str, key: &str, text: &str| {
+        call(
+            &hub,
+            who,
+            "agent",
+            "POST",
+            super::APPEND_PATH,
+            json!({"ticket":ticket, "circle":"home", "operation_id":key, "text":text}),
+        )
+    };
+    let body = format!(r#"?- hub_body("{e}",B)@"home"."#);
+    let (a, b) = tokio::join!(
+        append("alice", &e, "one", "first"),
+        append("alice", &e, "one", "first")
+    );
+    assert_eq!((a.0.as_u16(), b.0.as_u16()), (200, 200), "{a:?} {b:?}");
+    assert_eq!(a.1["change"], b.1["change"]);
+    assert_ne!(a.1["replayed"], b.1["replayed"]);
+    assert_eq!(a.1["body_bytes"], 5);
+    assert_eq!(read("alice", &body).await.1["rows"], json!([["first"]]));
+    assert_eq!(append("alice", &e, "one", "different").await.0, 409);
+    assert_eq!(append("carol", &e, "one", "first").await.0, 403);
+    assert_eq!(append("dave", &e, "one", "first").await.0, 403);
+    assert_eq!(append("alice", &s, "one", "wrong circle").await.0, 403);
+    assert_eq!(append("alice", &t, "one", "  ").await.0, 400);
+    assert_eq!(append("alice", &t, "one", "first").await.0, 200);
+    let (a, b) = tokio::join!(
+        append("bob", &e, "one", "first"),
+        append("alice", &e, "two", "second")
+    );
+    assert_eq!((a.0.as_u16(), b.0.as_u16()), (200, 200), "{a:?} {b:?}");
+    let result = read("alice", &body).await.1;
+    assert!(
+        matches!(
+            result["rows"][0][0].as_str(),
+            Some("first\nfirst\nsecond" | "first\nsecond\nfirst")
+        ),
+        "{result}"
+    );
+    let retry = append("alice", &e, "one", "first").await;
+    assert_eq!(retry.1["replayed"], true);
+    assert_eq!(retry.1["body_bytes"], 5);
+    assert_eq!(read("alice", &body).await.1, result);
+    sqlx::query("update graph.circle_member set agent_write=false where principal='user:alice'")
+        .execute(&owner)
+        .await?;
+    assert_eq!(append("alice", &e, "one", "first").await.0, 403);
     db.close().await;
     owner.close().await;
     sqlx::query(&format!("drop database {database} with (force)"))

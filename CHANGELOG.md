@@ -6,6 +6,12 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.25.3] - 2026-12-22
+
+### Added
+
+- Append ticket progress with `append_progress` over MCP. Retries reuse the original journal receipt.
+
 ## [0.25.2] - 2026-12-22
 
 ### Changed

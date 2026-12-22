@@ -799,6 +799,7 @@ fn build_app(db: PgPool, callers: callers::Callers, legacy: Router<PgPool>) -> R
         .route(logins::SIGN_IN_PATH, post(logins::sign_in))
         .route(datalog::READ_PATH, post(datalog::read))
         .route(datalog::WRITE_PATH, post(datalog::write))
+        .route(datalog::APPEND_PATH, post(datalog::append_progress))
         .route(
             datalog::PATH,
             post(datalog::execute).layer(DefaultBodyLimit::max(2 * 1024 * 1024)),

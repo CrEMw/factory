@@ -187,8 +187,33 @@ test('bounded subscription wait cancels a pending source on timeout or request a
   }
 });
 
-test('MCP exposes only Datalog reads, subscriptions and explicit program writes', async () => {
+test('MCP exposes Datalog reads, subscriptions, program writes and progress appends', async () => {
   const { result: { tools } } = await request('tools/list');
   assert.deepEqual(tools.map((entry: { name: string }) => entry.name).sort(),
-    ['query', 'read_datalog', 'subscribe', 'write_datalog']);
+    ['append_progress', 'query', 'read_datalog', 'subscribe', 'write_datalog']);
+});
+
+test('progress uses the signed-in actor, validates inputs and returns a compact receipt', async () => {
+  process.env.HUB_HTTP = 'http://hub.test';
+  const input = { ticket: '4r', circle: 'home', operation_id: 'step-1', text: 'Ready' };
+  const receipt = { ticket: '4r', change: '3s', body_bytes: 5, replayed: false };
+  const send = mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    assert.equal(new URL(url).pathname, '/api/datalog/append_progress');
+    assert.equal(new Headers(init.headers).get('x-hub-actor'), 'user:alice');
+    assert.deepEqual(JSON.parse(String(init.body)), input);
+    return Response.json({ ...receipt, body: 'not returned' });
+  });
+  try {
+    assert.equal((await tool('append_progress', input)).result.isError, true);
+    for (const patch of [{ text: ' ' }, { circle: '' }, { operation_id: '' }, { actor: 'bob' }]) {
+      const bad = await tool('append_progress', { ...input, ...patch }, 'alice');
+      assert.ok(bad.error || bad.result?.isError);
+    }
+    assert.equal(send.mock.callCount(), 0);
+    const response = await tool('append_progress', input, 'alice');
+    assert.deepEqual(JSON.parse(response.result.content[0].text), receipt);
+    assert.equal(send.mock.callCount(), 1);
+  } finally {
+    send.mock.restore();
+  }
 });
