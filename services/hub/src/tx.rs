@@ -172,11 +172,16 @@ fn parse_meta(kind: &str, raw: Option<&str>) -> Result<Value, (StatusCode, &'sta
     };
     m.remove("owner");
     m.remove("owner_unbound");
+    m.remove("append_progress");
     let v = Value::Object(m);
-    if jsonb_len(&v) > META_MAX - OWNER_ROOM {
+    if !meta_fits(&v) {
         return Err(BAD);
     }
     Ok(v)
+}
+
+pub(crate) fn meta_fits(v: &Value) -> bool {
+    jsonb_len(v) <= META_MAX - OWNER_ROOM
 }
 
 /// Bytes of the text Postgres prints for this value as jsonb (`{"a": 1, "b": [1, 2]}`), what the CHECK measures.
@@ -473,7 +478,7 @@ mod tests {
     fn meta_goes_only_with_human_or_agent_and_fits_the_column() {
         let v = parse_meta(
             "agent",
-            Some(r#"{"client":"c","owner":"x","owner_unbound":false}"#),
+            Some(r#"{"client":"c","owner":"x","owner_unbound":false,"append_progress":{}}"#),
         )
         .unwrap();
         assert_eq!(v, serde_json::json!({"client": "c"}));

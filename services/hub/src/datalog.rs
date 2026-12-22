@@ -94,6 +94,120 @@ pub(crate) async fn write(
     Ok(Json(result))
 }
 
+pub(crate) const APPEND_PATH: &str = "/api/datalog/append_progress";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Append {
+    ticket: String,
+    circle: String,
+    operation_id: String,
+    text: String,
+}
+
+/// The body trigger writes the receipt in the same transaction. Read the entire
+/// ticket journal by key, independent of the history page's display limit.
+#[tracing::instrument(name = "ticket.append_progress", skip_all)]
+pub(crate) async fn append_progress(
+    State(db): State<PgPool>,
+    Extension(caller): Extension<Caller>,
+    mut actor: Actor,
+    Json(input): Json<Append>,
+) -> Result<Json<Value>, AppError> {
+    use sha2::{Digest, Sha256};
+    let Append {
+        ticket,
+        circle,
+        operation_id,
+        text,
+    } = input;
+    let node = objects::object(&ticket).ok_or_else(|| Error::new("Invalid ticket ID"))?;
+    if !(1..=128).contains(&operation_id.len())
+        || !operation_id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.:".contains(&c))
+        || circle.is_empty()
+        || circle.len() > 256
+        || circle.contains('\0')
+        || text.trim().is_empty()
+        || text.len() > 32_000
+        || text.contains('\0')
+    {
+        return Err(Error::new("Invalid operation ID, circle or progress text").into());
+    }
+    let key = format!("{:x}", Sha256::digest(operation_id.as_bytes()));
+    let digest = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&(&circle, &text))?)
+    );
+    let meta = actor.meta.get_or_insert_with(|| json!({}));
+    meta["append_progress"] = json!({"key": key, "digest": digest});
+    if !tx::meta_fits(meta) {
+        return Err(Error::new("Progress metadata too large").into());
+    }
+    let mut tx = begin(&db, &caller, &actor, true).await?;
+    // Lock before checking for a replay. Under READ COMMITTED the next statement
+    // sees a receipt committed by a writer we waited for. RLS applies on retries too.
+    let seq: i64 = sqlx::query_scalar(
+        "select t.seq from public.tickets t
+         join graph.ticket g on g.ticket_seq=t.seq
+         join graph.node n on (n.account,n.id)=(g.account,g.node_id)
+         where n.account=public.instance_account() and n.id=$1 and n.kind='ticket'
+           and n.retired_at is null and n.writer_circle=$2 and n.circle_labels=array[$2]
+           and exists (select from datalog.predicate where name='hub_body' and managed)
+         for update of t for share of n",
+    )
+    .bind(node)
+    .bind(&circle)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db_error)?
+    .ok_or_else(|| {
+        Error(
+            StatusCode::FORBIDDEN,
+            "Ticket not writable in this circle".into(),
+        )
+    })?;
+
+    let mut replayed = true;
+    let (change, bytes) = loop {
+        let prior: Option<(String, String, i32)> = sqlx::query_as(
+            "select graph.short_id(id),meta->'append_progress'->>'digest',(new->>'bytes')::int
+             from public.ticket_change where account=public.instance_account() and ticket_seq=$1
+               and field='body' and actor=$2 and actor_kind=$3 and meta->'append_progress'->>'key'=$4",
+        )
+        .bind(seq).bind(&actor.id).bind(&actor.kind).bind(&key)
+        .fetch_optional(&mut *tx).await.map_err(db_error)?;
+        if let Some((id, saved, bytes)) = prior {
+            if saved != digest {
+                return Err(Error(
+                    StatusCode::CONFLICT,
+                    "Operation ID already used with different input".into(),
+                )
+                .into());
+            }
+            break (id, bytes);
+        }
+        if !replayed {
+            return Err(Error::new("Missing progress receipt").into());
+        }
+        sqlx::query(
+            "update public.tickets set body=case when body='' then $2 else body||chr(10)||$2 end,
+             updated_at=now() where seq=$1 returning seq",
+        )
+        .bind(seq)
+        .bind(&text)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        replayed = false;
+    };
+    tx.commit().await?;
+    Ok(Json(
+        json!({"ticket":ticket, "change":change, "body_bytes":bytes, "replayed":replayed}),
+    ))
+}
+
 fn select(request: &mut Request, expected: &str) -> Result<OperationType, ServerError> {
     if request.query.is_empty() || request.query.len() > 32_000 {
         return Err(ServerError::new("Invalid GraphQL query length", None));

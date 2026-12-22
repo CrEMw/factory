@@ -8,6 +8,35 @@ scalar keys defines an object, a binary predicate links values, and `one` makes 
 functional for a given key and source. An entity type checks the key representation. It does
 not assert that the entity exists.
 
+## Append ticket progress over MCP
+
+Use `append_progress` for one standalone entry in a ticket with a single circle.
+First identify the ticket and its exact circle ID with `?- ticket(T)@C, hub_title(T,Title).`
+Only send text that everyone in that circle may read.
+
+```json
+{"ticket":"4r","circle":"home","operation_id":"build-17.result","text":"Build passed."}
+```
+
+The server adds one newline before the text unless the body is empty. Text must contain
+a non-whitespace character and fit in 32,000 UTF-8 bytes. The operation ID accepts 1 to 128
+ASCII letters, digits, dots, underscores, colons or hyphens. Choose a new ID per intended
+entry. On timeout, retry with exactly the same arguments. For that ticket and authenticated
+actor (ID and kind), the same key returns the original change even after later edits.
+Different input for that key is a conflict. The server checks current access and circle
+on every attempt. The body change journal holds the receipt, including hashes of the key
+and input. There is no separate retry cache.
+
+```json
+{"ticket":"4r","change":"7f","body_bytes":13,"replayed":false}
+```
+
+`change` identifies the journal row. `body_bytes` is the UTF-8 length immediately after
+this change. To verify independently, read `?- ticket("4r")@C, hub_body("4r",B).`
+Check the circle and the entry ending at that byte offset. A later replacement may have
+edited or removed it. Inspect the history before deciding whether another entry is needed.
+Use a single `write_datalog` program for combined changes such as appending and closing.
+
 ## Send Datalog text over MCP
 
 `read_datalog` takes only a `program` string and returns up to 100 rows.
