@@ -30,7 +30,31 @@ const appendInput = z.strictObject({
 const receipt = z.object({
   ticket: z.string(), change: z.string(), body_bytes: z.number().int().positive(), replayed: z.boolean()
 });
-const results = { read: readResult, write: writeResult, append_progress: receipt };
+const points = z.literal([1, 2, 3, 5, 8, 13, 21]);
+const status = z.enum(['open', 'doing', 'done', 'cancelled']);
+const ticket = appendInput.shape.ticket;
+const project = boundedText(40);
+const planning = z.object({ effort: points, business: points, criticality: points, opportunity: points });
+const createInput = z.strictObject({
+  circle: appendInput.shape.circle, project, title: boundedText(512), priority: z.enum(['p0', 'p1', 'p2', 'p3']),
+  body: boundedText(32_000), ...planning.shape
+});
+const searchInput = z.strictObject({
+  project, title: boundedText(512).optional(), status: status.optional(),
+  after: ticket.optional(), limit: z.number().int().min(1).max(100).optional()
+});
+const getInput = z.strictObject({ ticket, include_body: z.boolean().optional() });
+const item = z.object({ ticket, title: z.string(), status });
+const card = item.extend({
+  circle: z.string(), project: z.string(), priority: z.string().optional(), body: z.string().optional(),
+  ...planning.partial().shape, wsjf: z.number().int().optional(),
+  links: z.array(z.tuple([z.string(), z.string(), z.string()])), links_truncated: z.boolean().optional()
+});
+const results = {
+  read: readResult, write: writeResult, append_progress: receipt,
+  search_tickets: z.object({ items: z.array(item), next: ticket.optional() }),
+  get_ticket: card, create_ticket: card.omit({ body: true }).extend({ ...planning.shape, wsjf: z.number().int() })
+};
 const rejection = z.object({ error: z.string() });
 
 function registerDatalogTools(server: McpServer, userId?: string, clientId?: string) {
@@ -52,6 +76,21 @@ function registerDatalogTools(server: McpServer, userId?: string, clientId?: str
     }
   }
 
+  server.registerTool('search_tickets', {
+    description: 'Search a project by literal title substring (case insensitive) and/or status. Newest first, default 20. Pass next as after for another page.',
+    annotations: { readOnlyHint: true },
+    inputSchema: searchInput
+  }, (input, ctx) => run('search_tickets', input, ctx.mcpReq.signal));
+  server.registerTool('get_ticket', {
+    description: 'Read one ticket, planning inputs, WSJF in hundredths and up to 100 visible [source,relation,target] links. Set include_body for the description.',
+    annotations: { readOnlyHint: true },
+    inputSchema: getInput
+  }, (input, ctx) => run('get_ticket', input, ctx.mcpReq.signal));
+  server.registerTool('create_ticket', {
+    description: 'Create an open ticket with effort and three cost-of-delay inputs in the exact circle ID. Returns a scored card. Search before creating or retrying after an uncertain result.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+    inputSchema: createInput
+  }, (input, ctx) => run('create_ticket', input, ctx.mcpReq.signal, { why: 'Create scored ticket' }));
   server.registerTool('read_datalog', {
     description: 'Read visible facts with one ?- query. Optional temporary rules and facts must precede the query ' +
       'and use fresh predicate names. No declarations or retractions. ' +

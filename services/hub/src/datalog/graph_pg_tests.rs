@@ -389,6 +389,64 @@ async fn tickets_and_links_are_written_as_facts() -> anyhow::Result<()> {
         ("Fix login".into(), "team".into(), "open".into())
     );
     let (t, s, e) = (value("T"), value("S"), value("E"));
+    let post = |who, path, input| call(&hub, who, "agent", "POST", path, input);
+    let get = "/api/datalog/get_ticket";
+    let search = "/api/datalog/search_tickets";
+    let create = "/api/datalog/create_ticket";
+    let (status, card) = post("alice", get, json!({"ticket":s})).await;
+    assert_eq!(status, 200, "{card}");
+    assert!(card.get("body").is_none());
+    assert!(
+        card["links"]
+            .as_array()
+            .unwrap()
+            .contains(&json!([t, "blocks", s]))
+    );
+    assert_eq!(post("dave", get, json!({"ticket":e})).await.0, 200);
+    assert_eq!(post("bob", get, json!({"ticket":s})).await.0, 404);
+    assert!(
+        !post("bob", get, json!({"ticket":e})).await.1["links"]
+            .as_array()
+            .unwrap()
+            .contains(&json!([s, "blocks", e]))
+    );
+    assert_eq!(
+        read(
+            "alice",
+            &format!(r#"?- blocks("{t}","{s}"), hub_title("{t}",X)."#)
+        )
+        .await
+        .1["rows"],
+        json!([["Fix login"]])
+    );
+    assert_eq!(
+        read(
+            "alice",
+            r#"?- hub_project(T,"demo"), hub_status(T,"doing"), hub_title(T,X)."#
+        )
+        .await
+        .1["rows"],
+        json!([[s, "Part"]])
+    );
+    assert_eq!(
+        post("bob", search, json!({"project":"demo","title":"Part"}))
+            .await
+            .1["items"],
+        json!([])
+    );
+    let page = post("alice", search, json!({"project":"demo","limit":1}))
+        .await
+        .1;
+    assert_eq!(page["items"][0]["ticket"], page["next"], "{page}");
+    assert!(page["next"].is_string(), "{page}");
+    let more = post(
+        "alice",
+        search,
+        json!({"project":"demo","after":page["next"]}),
+    )
+    .await
+    .1;
+    assert_eq!(more["items"].as_array().unwrap().len(), 2, "{more}");
     let score = format!(r#"?- hub_wsjf("{e}",W)."#);
     assert_eq!(read("alice", &score).await.1["rows"], json!([[300]]));
     // A planner has already scheduled the ticket. An effort change is not a reschedule.
@@ -632,6 +690,36 @@ async fn tickets_and_links_are_written_as_facts() -> anyhow::Result<()> {
     assert_eq!(retry.1["replayed"], true);
     assert_eq!(retry.1["body_bytes"], 5);
     assert_eq!(read("alice", &body).await.1, result);
+    let input = json!({"circle":"home","project":"demo","priority":"p1","title":"100% Test",
+        "body":"a\".\n\\n\tend\t","effort":3,"business":5,"criticality":3,"opportunity":2});
+    let mut invalid = input.clone();
+    invalid["effort"] = json!(4);
+    assert_eq!(post("alice", create, invalid).await.0, 400);
+    assert!(!post("carol", create, input.clone()).await.0.is_success());
+    let (status, created) = post("alice", create, input.clone()).await;
+    assert_eq!(status, 200, "{created}");
+    assert_eq!(created["wsjf"], 333);
+    assert_eq!(
+        post(
+            "alice",
+            get,
+            json!({"ticket":created["ticket"],"include_body":true})
+        )
+        .await
+        .1["body"],
+        input["body"].as_str().unwrap().trim()
+    );
+    let found = post(
+        "alice",
+        search,
+        json!({"project":"demo","title":"% tEs","status":"open"}),
+    )
+    .await
+    .1;
+    assert_eq!(
+        found["items"],
+        json!([{"ticket":created["ticket"],"title":"100% Test","status":"open"}])
+    );
     sqlx::query("update graph.circle_member set agent_write=false where principal='user:alice'")
         .execute(&owner)
         .await?;

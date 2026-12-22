@@ -16,7 +16,8 @@ each other, and it exposes all of that to agents over MCP.
   the feed and the mailbox keys.
 - **GraphQL and MCP**: the Hub serves `query` and `subscribe` at `<origin>/mcp` (Streamable HTTP with
   OAuth sign-in). [Native Datalog](docs/datalog.md) uses `read_datalog` and `write_datalog` on that connection.
-  GraphQL reads the native Datalog catalog. Use `append_progress` for a single ticket update or `write_datalog` for general writes.
+  GraphQL reads the native Datalog catalog. Find tickets with `search_tickets`, read a compact card with
+  `get_ticket` and create a scored ticket with `create_ticket`. Use `append_progress` for a single ticket update or `write_datalog` for general writes.
   GraphQL clients can also use `<origin>/api/graphql` for authenticated same-origin requests and SSE.
   Use `__schema` to inspect types derived from the graph ontology.
 - **Write provenance**: every write records its actor, the person who owns it (the sign-in bound on `/people`) and,

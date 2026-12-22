@@ -534,7 +534,11 @@ async fn circle_id(tx: &mut Tx, name: &str) -> Result<String> {
 }
 
 #[tracing::instrument(name = "datalog.apply", skip_all)]
-pub(super) async fn apply_program(tx: &mut Tx, actor: &Actor, program: &str) -> Result<Value> {
+pub(super) async fn apply_program(
+    tx: &mut Tx,
+    actor: &Actor,
+    program: &str,
+) -> Result<(Value, objects::New)> {
     if program.len() > 256 * 1024 {
         return Err(Error::new("Invalid program size"));
     }
@@ -605,7 +609,7 @@ pub(super) async fn apply_program(tx: &mut Tx, actor: &Actor, program: &str) -> 
         };
         result.as_object_mut().expect("write result").extend(rows);
     }
-    Ok(result)
+    Ok((result, new))
 }
 
 /// The facts that move a handoff on. Withdrawing it from the queue claims it, so only one worker sends it.

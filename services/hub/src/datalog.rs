@@ -11,6 +11,7 @@ pub(crate) use program::declare_graph;
 #[cfg(test)]
 mod graph_pg_tests;
 mod schema;
+pub(crate) mod tickets;
 
 use std::{sync::Arc, time::Duration};
 
@@ -89,7 +90,7 @@ pub(crate) async fn write(
     Json(Program { program }): Json<Program>,
 ) -> Result<Json<Value>, AppError> {
     let mut tx = begin(&db, &caller, &actor, true).await?;
-    let result = program::apply_program(&mut tx, &actor, &program).await?;
+    let (result, _) = program::apply_program(&mut tx, &actor, &program).await?;
     tx.commit().await?;
     Ok(Json(result))
 }
@@ -383,6 +384,9 @@ fn compile(
     vocab: &Vocab,
     limit: usize,
 ) -> Result<dl::Sql, String> {
+    if let Some(project) = tickets::project_filter(body, vocab) {
+        return tickets::compile_project(rules, body, vocab, limit, project);
+    }
     // All uses of a materialized view must refer to the same object, including rule inputs.
     let stored = |l: &Lit| l.pred.starts_with(dl::STORED) || !rules.contains_key(dl::base(&l.pred));
     let Some(key @ Term::Val(Val::Str(code))) = body.first().and_then(|l| l.args.first()) else {
@@ -407,6 +411,13 @@ fn compile(
     };
     dl::sql::compile_with_views(rules, body, vocab, limit, &|name, binds| {
         // Match the read views. Keep object visibility and table RLS, but seek by numeric node ID.
+        if name == "hub_edge" {
+            binds.push(Value::from(id));
+            return Some(tickets::edges(&format!(
+                "e.src=(${}::jsonb)::bigint",
+                binds.len()
+            )));
+        }
         let (columns, join, condition) = match name {
             "hub_kind" => ("to_jsonb(o.kind) c1", "", ""),
             "hub_effort" => ("to_jsonb(t.effort_sp) c1", "plan.ticket_estimate", ""),
