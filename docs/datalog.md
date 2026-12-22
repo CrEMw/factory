@@ -15,9 +15,10 @@ same four tools read and write it. Do not add a tool for a type. Extend the lang
 
 - **Search.** `includes(Text, Part)` keeps the rows where the text has this literal part in any letter case. It works
   on every string, before the row limit: `?- hub_project(T,"demo"), hub_title(T,X), includes(X,"login").`
-- **Pages.** `read_datalog` takes `limit` (1 to 1000, 100 by default). Rows come in one stable order. While
+- **Pages.** `read_datalog` takes `limit` (1 to 1000, 100 by default). Rows come in one stable order,
+  that of their values. It is not the order of creation: read all pages to find the latest objects. While
   `truncated` is true, send the same program with the last row as `after`.
-- **Selected fields.** `query` returns the fields that you name and leaves out the ones without a value:
+- **Selected fields.** `query` returns the fields that you name, with null or an empty list for one without a value:
   `{ hubNode(id: "4r") { hubTitle hubStatus hubWsjf } }`.
 - **Computed writes.** `+head :- body.` in `write_datalog` writes the facts that the body gives now and keeps no rule.
   This adds to a text, and the text itself never travels:
@@ -26,9 +27,16 @@ same four tools read and write it. Do not add a tool for a type. Extend the lang
   +hub_body("4r", N) :- hub_body("4r", O), concat(O, "\nBuild passed.", N).
   ```
 
-  The body reads the state before the program. The objects of the facts are locked first, so parallel programs
-  do not lose an update. A body without a match is a conflict, and more than 1000 matches are refused. The access checks
-  and limits of ordinary facts apply. An empty field has no fact: write the first value as `hub_body("4r", "Text").`
+  The body reads the state before the program. The objects of the facts are locked first, so parallel programs do not
+  lose an update. A body without a match is a conflict. The rules of one program have up to 1000 matches and compute
+  up to 256 KiB, and the time limits of a program apply: change some hundreds of tickets at a time. The access checks
+  of ordinary facts apply. A literal without `@` also reads your private facts: name the circle in the body, as in
+  `note(X)@"circle"`, when the fact goes to a circle. An empty field has no fact, so the first text has a condition of
+  its own. It is a conflict if someone wrote first, and then you add to their text:
+
+  ```prolog
+  +hub_body("4r", "Text") :- ticket("4r"), not hub_body("4r", _).
+  ```
 - **Safe retries.** `write_datalog` takes `operation_id`: 1 to 128 ASCII letters, digits, dots, underscores, colons or
   hyphens. Choose a new ID for each intended write. After a timeout send the same ID and the same program. The program writes
   once, and `replayed` is true in the answer of a retry. The final query of a retry runs again under your current access,

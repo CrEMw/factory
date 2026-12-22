@@ -47,6 +47,8 @@ pub(crate) const READ_PATH: &str = "/api/datalog/read";
 pub(crate) const WRITE_PATH: &str = "/api/datalog/write";
 const DEFAULT_LIMIT: i64 = 100;
 const MAX_LIMIT: i64 = 1000;
+/// Bytes of the JSON text of one result.
+const MAX_RESULT: usize = 8 * 1024 * 1024;
 type Tx = Transaction<'static, Postgres>;
 type SharedTx = Arc<Mutex<Option<Tx>>>;
 
@@ -278,7 +280,12 @@ async fn evaluate(
 }
 
 async fn run(tx: &mut Tx, sql: dl::Sql) -> Result<(Vec<String>, Vec<Vec<Value>>), Error> {
-    let mut query = sqlx::query_scalar::<_, sqlx::types::Json<Vec<Vec<Value>>>>(&sql.text);
+    // The database measures the result, because the hub needs many times its size to read it.
+    let text = format!(
+        "select case when octet_length(r::text)<={MAX_RESULT} then r end from ({}) q(r)",
+        sql.text
+    );
+    let mut query = sqlx::query_scalar::<_, Option<sqlx::types::Json<Vec<Vec<Value>>>>>(&text);
     for bind in sql.binds {
         query = query.bind(bind);
     }
@@ -292,7 +299,13 @@ async fn run(tx: &mut Tx, sql: dl::Sql) -> Result<(Vec<String>, Vec<Vec<Value>>)
         .instrument(telemetry::db_span("evaluate Datalog"))
         .await
         .map_err(db_error)?
+        .ok_or_else(|| Error::new("The result exceeds 8 MiB. Read fewer rows or columns"))?
         .0;
+    // The writes that follow look up single rows.
+    sqlx::query("set local enable_nestloop=on")
+        .execute(&mut **tx)
+        .await
+        .map_err(db_error)?;
     Ok((sql.vars, rows))
 }
 
