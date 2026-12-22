@@ -234,12 +234,16 @@ pub(super) async fn write(
 }
 
 /// Holds the rows behind these objects until the transaction ends. An object without a row of its own needs no lock:
-/// facts and links have the locks of their writers.
+/// facts and links have the locks of their writers. The order is that of write(), so that two programs do not wait for
+/// each other.
 pub(super) async fn lock(tx: &mut Tx, ids: &BTreeSet<String>) -> Result<()> {
     let ids: Vec<i64> = ids.iter().filter_map(|id| object(id)).collect();
+    // An array is known before the scan. With a join PostgreSQL checks the right to write on every ticket first.
     sqlx::query(
-        "select from public.tickets where seq in (select ticket_seq from graph.ticket where node_id=any($1))
-         order by seq for update",
+        "select from public.tickets
+         where seq=any(array(select ticket_seq from graph.ticket where account=public.instance_account() and node_id=any($1)))
+         order by array_position($1, (select node_id from graph.ticket where account=public.instance_account() and ticket_seq=seq))
+         for update",
     )
     .bind(ids)
     .execute(&mut **tx)

@@ -656,6 +656,18 @@ async fn tickets_and_links_are_written_as_facts() -> anyhow::Result<()> {
         let short = json!({"program":query, "after":["x"]});
         assert_eq!(post("alice", super::READ_PATH, short).await.0, 400);
     }
+    // The right to write is checked for the tickets of a program, not for every ticket.
+    sqlx::raw_sql(
+        "begin; set local hub.actor='fixture'; set local hub.actor_kind='seed';
+         insert into public.tickets(code,project,summary,status)
+             select 'bulk'||i,'bulk','Bulk '||i,'open' from generate_series(1,3000) i;
+         update graph.node set circle_labels='{home}',writer_circle='home'
+             where kind='ticket' and circle_labels is distinct from '{home}' and id in
+                 (select g.node_id from graph.ticket g join public.tickets t on t.seq=g.ticket_seq where t.project='bulk');
+         commit; analyze;",
+    )
+    .execute(&owner)
+    .await?;
     // Two parallel appends both stay, and a retry adds nothing.
     let label = |id: &str, text: &str| {
         format!(
@@ -705,6 +717,55 @@ async fn tickets_and_links_are_written_as_facts() -> anyhow::Result<()> {
         );
         assert_eq!(once("alice", &keys[0], &append[1]).await.0, 409);
     }
+    // The first text of an empty field. Of two parallel programs one wins and the other gets a conflict.
+    let begin = |text: &str| {
+        format!(r#"+hub_body("{t}","{text}") :- ticket("{t}"), not hub_body("{t}",_)."#)
+    };
+    let (a, b) = (begin("a"), begin("b"));
+    let (a, b) = tokio::join!(write("alice", &a), write("bob", &b));
+    let mut codes = [a.0.as_u16(), b.0.as_u16()];
+    codes.sort();
+    assert_eq!(codes, [200, 409], "{a:?} {b:?}");
+    // An ordinary program and a computed one of the same person take their locks in one order.
+    let plain =
+        format!(r#"hub_priority("{e}","p1"). hub_priority("{t}","p1"). device_label("x","mine")."#);
+    let computed = format!(
+        r#"{} {} +device_label("y",L) :- device_label("x",L)@"home"."#,
+        body(&t, "."),
+        body(&e, ".")
+    );
+    for _ in 0..15 {
+        let (a, b) = tokio::join!(write("alice", &plain), write("alice", &computed));
+        assert_eq!((a.0.as_u16(), b.0.as_u16()), (200, 200), "{a:?} {b:?}");
+    }
+    // The limits are for the whole program.
+    let many = |n: usize| {
+        format!(
+            r#"+device_label(T,"{n}") :- hub_project(T,"bulk"), hub_title(T,X), includes(X,"Bulk 1")."#
+        )
+    };
+    let (status, result) = write("alice", &many(1)).await;
+    assert_eq!(status, 400, "{result}");
+    let some = |n: usize| {
+        format!(
+            r#"+device_label(T,"{n}") :- hub_project(T,"bulk"), hub_title(T,X), includes(X,"Bulk 11")."#
+        )
+    };
+    let program: String = (0..10).map(some).collect();
+    let (status, result) = write("alice", &program).await;
+    assert_eq!(status, 400, "{result}");
+    assert!(
+        result["error"].as_str().unwrap().contains("in one program"),
+        "{result}"
+    );
+    let long = "x".repeat(100_000);
+    let grow = format!(r#"+hub_body("{e}",N) :- ticket("{e}"), L="{long}", concat(L,L,L,N)."#);
+    let (status, result) = write("alice", &grow).await;
+    assert_eq!(status, 400, "{result}");
+    assert!(
+        result["error"].as_str().unwrap().contains("256 KiB"),
+        "{result}"
+    );
     assert_eq!(write("carol", &body(&e, "x")).await.0, 403);
     assert_eq!(write("bob", &body(&s, "x")).await.0, 409);
     assert_eq!(

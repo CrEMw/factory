@@ -551,7 +551,7 @@ pub(super) async fn apply_program(
     program: &str,
     operation_id: Option<&str>,
 ) -> Result<Value> {
-    if program.len() > 256 * 1024 {
+    if program.len() > MAX_PROGRAM {
         return Err(Error::new("Invalid program size"));
     }
     let mut statements = dl::parse(program).map_err(|e| Error::new(e.show(program)))?;
@@ -652,6 +652,9 @@ pub(super) async fn apply_program(
     Ok(result)
 }
 
+/// Bytes of a program, and of the facts that it computes.
+const MAX_PROGRAM: usize = 256 * 1024;
+
 /// What an earlier call of this actor with the same operation ID wrote: the count of private facts and the new
 /// objects. The final query of a retry runs again, under the access that the actor has now.
 async fn receipt(
@@ -713,19 +716,26 @@ async fn derive(
         facts
             .iter()
             .filter_map(|(s, _)| match s {
-                Stmt::Clause(c) => match c.head.args.first() {
-                    Some(Term::Val(dl::Val::Str(id))) => Some(id.clone()),
-                    _ => None,
-                },
+                Stmt::Clause(dl::Clause { head: lit, .. }) | Stmt::RetractFact(lit) => {
+                    match lit.args.first() {
+                        Some(Term::Val(dl::Val::Str(id))) => Some(id.clone()),
+                        _ => None,
+                    }
+                }
                 _ => None,
             })
             .collect()
     };
-    let before = subjects(&derived(tx, old, &rules).await?);
-    if rules.iter().any(|(_, circle)| circle.is_none()) {
+    let facts = derived(tx, old, &rules).await?;
+    let before = subjects(&facts);
+    // Every program locks its objects first, in one order, and then the private facts of the actor.
+    objects::lock(tx, &(&before | &subjects(&statements))).await?;
+    if facts
+        .iter()
+        .any(|(s, circle)| circle.is_none() && !objects::is_fact(s, old))
+    {
         serialize(tx, &actor.id).await?;
     }
-    objects::lock(tx, &before).await?;
     let facts = derived(tx, old, &rules).await?;
     if subjects(&facts) != before {
         return Err(Error(
@@ -745,12 +755,13 @@ async fn derived(
     old: &Vocab,
     rules: &[(Stmt, Option<String>)],
 ) -> Result<Vec<(Stmt, Option<String>)>> {
-    let mut facts = vec![];
+    let (mut facts, mut bytes) = (vec![], 0);
     for (rule, circle) in rules {
         let Stmt::Derive(dl::Clause { head, body }) = rule else {
             continue;
         };
-        let limit = MAX_LIMIT as usize;
+        // The limits are for the whole program, as they are for the facts that it spells out.
+        let limit = MAX_LIMIT as usize - facts.len();
         let (vars, rows) = super::evaluate(tx, old, body, limit).await?;
         if rows.is_empty() {
             return Err(Error(
@@ -760,7 +771,7 @@ async fn derived(
         }
         if rows.len() > limit {
             return Err(Error::new(format!(
-                "+{}: more than {limit} matches",
+                "+{}: more than {MAX_LIMIT} matches in one program",
                 head.pred
             )));
         }
@@ -775,7 +786,12 @@ async fn derived(
                     *arg = Term::Val(dl::Val::from_json(&row[column]));
                 }
             }
-            if seen.insert(dl::print_lit(&fact)) {
+            let text = dl::print_lit(&fact);
+            bytes += text.len();
+            if bytes > MAX_PROGRAM {
+                return Err(Error::new("The computed facts exceed 256 KiB"));
+            }
+            if seen.insert(text) {
                 let fact = dl::Clause {
                     head: fact,
                     body: vec![],

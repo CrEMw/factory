@@ -68,6 +68,7 @@ function registerDatalogTools(server: McpServer, userId?: string, clientId?: str
       'Use 1, 2, 3, 5, 8, 13 or 21. Read the computed score in hundredths with hub_wsjf(T,S). ' +
       '+hub_body(T, N) :- hub_body(T, O), T = "4r", concat(O, "\\nDone", N). writes the facts that its condition gives now and keeps no rule. ' +
       'Use it to add to a text or to change many objects. No match is a conflict. ' +
+      'An empty text has no fact, so begin it with +hub_body("4r", "Text") :- ticket("4r"), not hub_body("4r", _). ' +
       'operation_id makes a retry safe: the same ID and program write once, and replayed tells which call it was. ' +
       'An optional final ?- query reads the result of the write and adds columns, rows and truncated. If it fails, nothing is written. ' +
       'Circles take the facts that a read shows: hub_parent("new", "home"). creates a circle that you own, hub_member("user:ID", "circle"). adds a reader, ' +

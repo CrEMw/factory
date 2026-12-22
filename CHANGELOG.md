@@ -6,6 +6,16 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.26.1] - 2026-12-23
+
+### Fixed
+
+- A computed write locks only its own tickets. It checked the right to write on every ticket and ran out of time.
+- Computed and ordinary writes take their locks in one order, so parallel programs do not abort each other.
+- One program computes up to 1000 facts and 256 KiB. The limit was per rule, and the size had none.
+- The documentation shows how to begin an empty text without losing a parallel one, and says that `query` returns null
+  for a field without a value.
+
 ## [0.26.0] - 2026-12-22
 
 ### Added
@@ -21,7 +31,8 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 ### Removed
 
 - The MCP tools `search_tickets`, `get_ticket`, `create_ticket` and `append_progress`. Use `read_datalog`, `query`
-  and `write_datalog`, which now cover them for every type of object. Receipts of `append_progress` are not carried
+  and `write_datalog`, which serve every type of object. Newest-first order of
+  `search_tickets` has no replacement: rows come in the order of their values. Receipts of `append_progress` are not carried
   over, so check the ticket before retrying an append across the upgrade.
 
 ## [0.25.4] - 2026-12-22
