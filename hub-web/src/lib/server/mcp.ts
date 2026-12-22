@@ -56,6 +56,8 @@ function registerDatalogTools(server: McpServer, userId?: string, clientId?: str
       'retract of a fact that is not there is a conflict, so retract hub_status("4r", "open"). hub_status("4r", "doing"). takes a ticket only once. ' +
       'ticket(T)@"circle". hub_title(T, "Title"). hub_project(T, "project"). creates a ticket, and T is its ID in the whole program. ' +
       'hub_body, hub_priority, hub_status and hub_tag set its other fields, blocks(T, "6b"). links it. These take no circle. ' +
+      'hub_effort(T,3). hub_delay(T,5,3,1). set points and the three delay inputs (business, criticality, opportunity) without @ or retract. ' +
+      'Use 1, 2, 3, 5, 8, 13 or 21. Read the computed score in hundredths with hub_wsjf(T,S). ' +
       'An optional final ?- query reads the result of the write and adds columns, rows and truncated. If it fails, nothing is written. ' +
       'Circles take the facts that a read shows: hub_parent("new", "home"). creates a circle that you own, hub_member("user:ID", "circle"). adds a reader, ' +
       'hub_grant("user:ID", "circle", right). gives write, agent_read, agent_write, schema or owner. Use retract to withdraw a member or a right.',

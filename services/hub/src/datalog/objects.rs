@@ -8,13 +8,15 @@ use super::program::{Error, Result};
 use super::{Actor, Tx, db_error};
 use crate::{AppError, graph};
 
-const FIELDS: [&str; 6] = [
+const FIELDS: [&str; 8] = [
     "hub_title",
     "hub_project",
     "hub_body",
     "hub_priority",
     "hub_status",
     "hub_tag",
+    "hub_effort",
+    "hub_delay",
 ];
 
 /// The new objects of a program by the variable that names each.
@@ -66,13 +68,83 @@ pub(super) fn failed(error: AppError) -> Error {
     }
 }
 
+#[derive(Default)]
+struct TicketChange<'a> {
+    circle: Option<&'a str>,
+    fields: Vec<(String, String, bool)>,
+    effort: Option<i64>,
+    delay: Option<[i64; 3]>,
+}
+
+fn points(term: &Term) -> Result<i64> {
+    if let Term::Val(Val::Num(n)) = term
+        && let Some(value) = crate::plan::FIB.into_iter().find(|&v| v as f64 == n.0)
+    {
+        return Ok(value);
+    }
+    Err(Error::new(
+        "Use numeric planning points: 1, 2, 3, 5, 8, 13 or 21",
+    ))
+}
+
+impl TicketChange<'_> {
+    fn planning(&mut self, field: &str, values: &[Term], retract: bool) -> Result<()> {
+        if retract {
+            return Err(Error::new("Replace planning inputs without retract"));
+        }
+        let duplicate = match (field, values) {
+            ("hub_effort", [e]) => self.effort.replace(points(e)?).is_some(),
+            ("hub_delay", [b, c, o]) => self
+                .delay
+                .replace([points(b)?, points(c)?, points(o)?])
+                .is_some(),
+            _ => return Err(Error::new("Use hub_effort(T,P) or hub_delay(T,B,C,O)")),
+        };
+        if duplicate {
+            return Err(Error::new("Only one change per planning field per ticket"));
+        }
+        Ok(())
+    }
+
+    // The ticket is already locked or newly created. Append versions under the
+    // caller's row policies. Preserve the schedule, and skip identical retries.
+    async fn save_plan(&self, tx: &mut Tx, seq: i64) -> Result<()> {
+        if let Some(e) = self.effort {
+            sqlx::query(
+                "insert into plan.ticket_estimate
+                 (ticket_seq, effort_sp, aggressive_hd, safe_hd, remaining_hd, start_not_before)
+                 select $1, $2::int, p.aggressive_hd, p.safe_hd, p.remaining_hd, p.start_not_before
+                 from (values (1)) as seed(n) left join plan.ticket_estimate p
+                 on p.account=public.instance_account() and p.ticket_seq=$1 and p.valid_to is null
+                 where p.effort_sp is distinct from $2::int",
+            )
+            .bind(seq)
+            .bind(e)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_error)?;
+        }
+        if let Some([b, c, o]) = self.delay {
+            sqlx::query(
+                "insert into plan.ticket_wsjf (ticket_seq, business_value, time_criticality, risk_opportunity)
+                 select $1, $2::int, $3::int, $4::int where not exists (
+                    select from plan.ticket_wsjf where account=public.instance_account()
+                    and ticket_seq=$1 and valid_to is null
+                    and (business_value,time_criticality,risk_opportunity)=($2::int,$3::int,$4::int))",
+            )
+            .bind(seq).bind(b).bind(c).bind(o).execute(&mut **tx).await.map_err(db_error)?;
+        }
+        Ok(())
+    }
+}
+
 pub(super) async fn write(
     tx: &mut Tx,
     actor: &Actor,
     facts: Vec<(Stmt, &Option<String>)>,
 ) -> Result<New> {
     let mut new = New::new();
-    let mut tickets = BTreeMap::<String, (Option<&str>, Vec<(String, String, bool)>)>::new();
+    let mut tickets = BTreeMap::<String, TicketChange>::new();
     let mut links = vec![];
     for (statement, circle) in facts {
         let (lit, retract) = match statement {
@@ -104,7 +176,7 @@ pub(super) async fn write(
             .fetch_one(&mut **tx)
             .await
             .map_err(db_error)?;
-        tickets.insert(id.clone(), (Some(circle), vec![]));
+        tickets.entry(id.clone()).or_default().circle = Some(circle);
         if new.insert(name.clone(), id).is_some() {
             return Err(Error::new("Only one change per fact key in a program"));
         }
@@ -113,6 +185,16 @@ pub(super) async fn write(
     let mut edges = vec![];
     for (mut lit, retract) in links {
         bind(&mut lit, &new);
+        if matches!(lit.pred.as_str(), "hub_effort" | "hub_delay") {
+            let [Term::Val(Val::Str(id)), values @ ..] = lit.args.as_slice() else {
+                return Err(Error::new("Planning inputs need a ticket ID"));
+            };
+            tickets
+                .entry(id.clone())
+                .or_default()
+                .planning(&lit.pred, values, retract)?;
+            continue;
+        }
         let [Term::Val(Val::Str(id)), Term::Val(Val::Str(value))] = lit.args.as_slice() else {
             return Err(Error::new(format!(
                 "{} takes two strings. A variable names a new ticket of the same program",
@@ -124,13 +206,14 @@ pub(super) async fn write(
         }
         if FIELDS.contains(&lit.pred.as_str()) {
             let change = (lit.pred.clone(), value.clone(), retract);
-            tickets.entry(id.clone()).or_default().1.push(change);
+            tickets.entry(id.clone()).or_default().fields.push(change);
         } else {
             edges.push((!retract, lit.pred.clone(), id.clone(), value.clone()));
         }
     }
-    for (id, (circle, changes)) in tickets {
-        ticket(tx, &id, circle, changes).await?;
+    for (id, change) in tickets {
+        let seq = ticket(tx, &id, change.circle, &change.fields).await?;
+        change.save_plan(tx, seq).await?;
     }
     // Withdrawals come first, so a program can replace the only link of its kind.
     edges.sort();
@@ -167,8 +250,8 @@ async fn ticket(
     tx: &mut Tx,
     id: &str,
     circle: Option<&str>,
-    changes: Vec<(String, String, bool)>,
-) -> Result<()> {
+    changes: &[(String, String, bool)],
+) -> Result<i64> {
     let number = object(id).ok_or_else(|| Error::new(format!("{id} is not an object ID")))?;
     let mut old_tags: Vec<String> = vec![];
     let mut seq = number;
@@ -244,7 +327,7 @@ async fn ticket(
         values.insert(value.trim().to_owned());
     }
     if circle.is_none() && after == before {
-        return Ok(());
+        return Ok(seq);
     }
     let one = |field: &str| after.get(field)?.first().map(String::as_str);
     let required = |field: &str| {
@@ -327,7 +410,7 @@ async fn ticket(
         .execute(&mut **tx)
         .await
         .map_err(db_error)?;
-    Ok(())
+    Ok(seq)
 }
 
 fn before_has(before: &Fields, tag: &str) -> bool {
