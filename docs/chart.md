@@ -39,7 +39,7 @@ Environment:
 | Variable | Default | Meaning |
 |---|---|---|
 | `ASPIRE` | `.tools/aspire` | Aspire CLI. |
-| `YQ` | `mise exec yq@4.54.3 -- yq` | yq command. |
+| `YQ` | `mise exec yq@4.55.1 -- yq` | yq command. |
 | `CHECK_SH_ROOT` | the repository the script lives in | Root of the repository whose chart to generate. |
 
 ### Safety checks

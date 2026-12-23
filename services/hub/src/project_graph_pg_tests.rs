@@ -65,7 +65,7 @@ async fn projects_and_repository_membership_are_graph_writes() {
     let uri = std::env::var("HUB_TEST_DB_URI").unwrap();
     let admin = PgPool::connect(&uri).await.unwrap();
     let database = format!("hub_projects_{}", std::process::id());
-    sqlx::query(&format!("create database {database}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("create database {database}")))
         .execute(&admin)
         .await
         .unwrap();
@@ -363,8 +363,10 @@ async fn projects_and_repository_membership_are_graph_writes() {
 
     db.close().await;
     owner.close().await;
-    sqlx::query(&format!("drop database {database} with (force)"))
-        .execute(&admin)
-        .await
-        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "drop database {database} with (force)"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
 }

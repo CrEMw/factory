@@ -386,11 +386,11 @@ async fn check_edge_shape(
     new: &NewEdge,
     support: &str,
 ) -> Result<(), AppError> {
-    let shape: Option<bool> = sqlx::query_scalar(&format!(
+    let shape: Option<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "select ({support}) from graph.rel_shape r \
          where r.account = public.instance_account() and r.rel = $1 \
          and r.src_kind = $2 and r.dst_kind = $3 and graph.visible(r.circle_labels)",
-    ))
+    )))
     .bind(&new.rel)
     .bind(&new.src.kind)
     .bind(&new.dst.kind)
@@ -445,11 +445,11 @@ async fn insert_edge(
         .filter(|e| !e.is_null())
         .map(Value::to_string);
     let state = new.state.as_deref().unwrap_or("confirmed");
-    let created: Option<i64> = sqlx::query_scalar(&format!(
+    let created: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "insert into graph.edge (src, src_kind, rel, dst, dst_kind, state, evidence, name, properties) \
          values ($1, $2, $3, $4, $5, $6, $7::text::jsonb, $8, coalesce($9, '{{}}'::jsonb))
          {conflict} returning id"
-    ))
+    )))
     .bind(src)
     .bind(&new.src.kind)
     .bind(&new.rel)
@@ -472,7 +472,7 @@ async fn insert_edge(
         "and graph.canonical_edge_labels(e.circle_labels) =
                graph.edge_audience(e.account,e.src,e.rel,e.dst,e.src_kind,e.dst_kind)"
     };
-    let id = sqlx::query_scalar(&format!(
+    let id = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "select e.id from graph.edge e join graph.rel_shape r using (account,rel,src_kind,dst_kind)
          where e.account = public.instance_account() and e.src = $1 and e.dst = $2 and e.rel = $3
            and e.valid_to is null and graph.writable(e.circle_labels,e.writer_circle)
@@ -482,7 +482,7 @@ async fn insert_edge(
                 then 'proposed' else $4 end
            and e.evidence is not distinct from $5::text::jsonb and e.name is not distinct from $6
            and e.properties = coalesce($7, '{{}}'::jsonb)"
-    ))
+    )))
     .bind(src)
     .bind(dst)
     .bind(&new.rel)
@@ -532,7 +532,7 @@ pub(crate) async fn write_edge_by_id(
     } else {
         "null::bigint"
     };
-    let nodes: Vec<LinkEndpoint> = sqlx::query_as(&format!(
+    let nodes: Vec<LinkEndpoint> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select n.id,n.kind,graph.node_label(n.id) as key,{meeting_parent} as meeting_parent \
          from graph.node n join graph.node_kind k using (account,kind) \
          left join graph.meeting_occurrence o on (o.account,o.node_id) = (n.account,n.id) \
@@ -541,7 +541,7 @@ pub(crate) async fn write_edge_by_id(
          and graph.visible(n.circle_labels) and graph.visible(k.circle_labels) \
          and n.kind not in ('meeting_series','transcript') \
          and ($3 or o.node_id is null)",
-    ))
+    )))
     .bind(&new.from)
     .bind(&new.to)
     .bind(migrations::uses_baseline())
@@ -639,12 +639,12 @@ pub(crate) async fn write_edge_by_id(
     };
     check_edge_shape(tx, &link, support).await?;
     let (edge_id, created) = insert_edge(tx, src.id, dst.id, &link, replay).await?;
-    let (id, properties): (String, Value) = sqlx::query_as(&format!(
+    let (id, properties): (String, Value) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select e.id::text, \
             case when $2 then {EDGE_PROPERTIES} \
                 else graph.project_properties(e.rel, e.src_kind, e.dst_kind, e.circle_labels, e.properties) end \
          from graph.edge e where e.account = public.instance_account() and e.id = $1",
-    ))
+    )))
     .bind(edge_id)
     .bind(graph_representation)
     .fetch_one(&mut **tx)
@@ -679,7 +679,7 @@ pub(crate) async fn write_link(
            and e.state='confirmed' and e.valid_to is null"
     );
     let live = async |tx: &mut Transaction<'_, Postgres>| -> Result<Vec<(i64, bool)>, AppError> {
-        Ok(sqlx::query_as(&find)
+        Ok(sqlx::query_as(sqlx::AssertSqlSafe(find.as_str()))
             .bind(src)
             .bind(relation)
             .bind(dst)
@@ -850,12 +850,12 @@ pub(crate) async fn close_edge_by_id(
         "true"
     };
     // A scoped writer closes what it may connect: the same shape catalog, circle write grant and occurrence policy.
-    let (internal, writable): (i64, bool) = sqlx::query_as(&format!(
+    let (internal, writable): (i64, bool) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select e.id, graph.writable(e.circle_labels,e.writer_circle) and ({linkable}) and ({occurrence_policy})
          from graph.edge e join graph.rel_shape r using(account,rel,src_kind,dst_kind)
          where e.account=public.instance_account()
            and e.id::text=$1"
-    ))
+    )))
     .bind(&id)
     .fetch_optional(&mut *tx)
     .await.context("resolve graph edge to close")?

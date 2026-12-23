@@ -12,7 +12,7 @@ async fn fresh(name: &str) -> (PgPool, PgPool) {
     let uri = std::env::var("HUB_TEST_DB_URI").unwrap();
     let admin = PgPool::connect(&uri).await.unwrap();
     let db_name = format!("jira_sprint_sync_{name}_{}", std::process::id());
-    sqlx::query(&format!("create database {db_name}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("create database {db_name}")))
         .execute(&admin)
         .await
         .unwrap();
@@ -127,7 +127,7 @@ async fn jira_sprint_sync_requires_both_circle_and_jira_access() {
         time: chrono::DateTime<chrono::Utc>,
         fixture: &Value,
     ) -> bool {
-        sqlx::query_scalar(query)
+        sqlx::query_scalar(sqlx::AssertSqlSafe(query))
             .bind(SITE)
             .bind(time)
             .bind(fixture)

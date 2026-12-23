@@ -6,6 +6,18 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.26.2] - 2026-12-23
+
+### Security
+
+- The hub image is built on distroless Debian 13: it has no shell or package tools, and no known vulnerability with a
+  released fix. The hub-web image takes current Alpine packages and has no npm.
+- `sqlx` 0.9.1 replaces 0.8.6 and removes `rsa` (Marvin attack, GHSA-c38w-74pg-36hr) from the lock file. The hub never
+  compiled it.
+- `cross-spawn` 7.1.2 and `minimatch` 11.0.13 in the development app host.
+- Rust 1.100.1, Node.js 26.15.1, Helm 4.3.3 and yq 4.55.1. The tools image no longer has gitleaks, which nothing in it
+  used.
+
 ## [0.26.1] - 2026-12-23
 
 ### Fixed

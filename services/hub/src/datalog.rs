@@ -285,7 +285,9 @@ async fn run(tx: &mut Tx, sql: dl::Sql) -> Result<(Vec<String>, Vec<Vec<Value>>)
         "select case when octet_length(r::text)<={MAX_RESULT} then r end from ({}) q(r)",
         sql.text
     );
-    let mut query = sqlx::query_scalar::<_, Option<sqlx::types::Json<Vec<Vec<Value>>>>>(&text);
+    let mut query = sqlx::query_scalar::<_, Option<sqlx::types::Json<Vec<Vec<Value>>>>>(
+        sqlx::AssertSqlSafe(text),
+    );
     for bind in sql.binds {
         query = query.bind(bind);
     }

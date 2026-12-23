@@ -13,7 +13,7 @@
 set -eu
 cd "${CHECK_SH_ROOT:-$(dirname "$0")/..}"
 aspire="${ASPIRE:-.tools/aspire}"
-yq="${YQ:-mise exec yq@4.54.3 -- yq}"
+yq="${YQ:-mise exec yq@4.55.1 -- yq}"
 die() { echo "tools/chart.sh: $*" >&2; exit 1; }
 containers='.spec.template.spec.containers'
 

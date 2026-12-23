@@ -508,9 +508,9 @@ impl ScopeAdmission {
 
 async fn scope_tasks(conn: &mut PgConnection, root: i64) -> anyhow::Result<Vec<ScopeTask>> {
     let readiness = readiness_sql("tasks.seq");
-    sqlx::query_as(&format!(
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select tasks.*, {readiness} as readiness from ({TASKS_SQL}) tasks"
-    ))
+    )))
     .bind(root)
     .fetch_all(conn)
     .instrument(telemetry::db_span("select scope tasks"))
@@ -537,12 +537,14 @@ pub async fn local_now(conn: &mut PgConnection) -> anyhow::Result<NaiveDateTime>
 }
 
 async fn live_scope(conn: &mut PgConnection, root: i64) -> anyhow::Result<Option<ScopeRow>> {
-    sqlx::query_as(&format!("{SCOPE_SELECT} and s.root_seq = $1"))
-        .bind(root)
-        .fetch_optional(&mut *conn)
-        .instrument(telemetry::db_span("select scope"))
-        .await
-        .context("select scope")
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{SCOPE_SELECT} and s.root_seq = $1"
+    )))
+    .bind(root)
+    .fetch_optional(&mut *conn)
+    .instrument(telemetry::db_span("select scope"))
+    .await
+    .context("select scope")
 }
 
 /// Scope input from the graph, estimates and WSJF; empty if the root has no live scope.
@@ -1142,7 +1144,7 @@ pub async fn put_wsjf(
     w.check().map_err(bad)?;
     let mut tx = tx::begin_graph(&db, &actor).await?;
     let seq = seq_of(&mut tx, &code).await?;
-    let out: WsjfOut = sqlx::query_as(&format!(
+    let out: WsjfOut = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "with pw as (insert into plan.ticket_wsjf (ticket_seq, business_value, time_criticality, risk_opportunity) \
          values ($1, $2::int, $3::int, $4::int) returning *) \
          select t.code, pw.business_value::int8 as business_value, pw.time_criticality::int8 as time_criticality, \
@@ -1153,7 +1155,7 @@ pub async fn put_wsjf(
          from pw join tickets t on t.seq = pw.ticket_seq \
          left join plan.ticket_estimate pe on (pe.account, pe.ticket_seq) = (pw.account, pw.ticket_seq) \
           and pe.valid_to is null",
-    ))
+    )))
     .bind(seq)
     .bind(w.business_value)
     .bind(w.time_criticality)
@@ -1185,7 +1187,7 @@ pub async fn get_ticket_plan(
     .instrument(telemetry::db_span("select estimate"))
     .await
     .context("select estimate")?;
-    let wsjf: Option<WsjfOut> = sqlx::query_as(&format!(
+    let wsjf: Option<WsjfOut> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select t.code, pw.business_value::int8 as business_value, pw.time_criticality::int8 as time_criticality, \
          pw.risk_opportunity::int8 as risk_opportunity, \
          (pw.business_value + pw.time_criticality + pw.risk_opportunity)::int8 as cost_of_delay, \
@@ -1195,7 +1197,7 @@ pub async fn get_ticket_plan(
          left join plan.ticket_estimate pe on (pe.account, pe.ticket_seq) = (pw.account, pw.ticket_seq) \
           and pe.valid_to is null \
          where pw.account = (select public.instance_account()) and pw.ticket_seq = $1 and pw.valid_to is null",
-    ))
+    )))
     .bind(seq)
     .fetch_optional(&mut *conn)
     .instrument(telemetry::db_span("select wsjf"))
@@ -1435,12 +1437,14 @@ async fn scope_summaries(
     project: Option<&str>,
     order: &'static str,
 ) -> Result<Vec<ScopeSummary>, AppError> {
-    Ok(sqlx::query_as(&format!("{SCOPE_SUMMARY} order by {order}"))
-        .bind(project)
-        .fetch_all(db)
-        .instrument(telemetry::db_span("select scopes"))
-        .await
-        .context("select scopes")?)
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{SCOPE_SUMMARY} order by {order}"
+    )))
+    .bind(project)
+    .fetch_all(db)
+    .instrument(telemetry::db_span("select scopes"))
+    .await
+    .context("select scopes")?)
 }
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -1798,7 +1802,7 @@ pub async fn next(
         .map(|t| t.seq)
         .collect();
     let readiness = readiness_sql("tickets.seq");
-    let rows: Vec<NextRow> = sqlx::query_as(&format!(
+    let rows: Vec<NextRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select tickets.seq, tickets.code, tickets.status, a.assigned, (true{ready}) as ready, \
          {WSJF_SCORE} as wsjf, {readiness} as readiness \
          from tickets \
@@ -1814,7 +1818,7 @@ pub async fn next(
          where (a.assigned and tickets.status in ('open', 'doing')) or tickets.seq = any($2) \
          order by tickets.seq",
         ready = query::READY,
-    ))
+    )))
     .bind(person)
     .bind(cached.into_iter().collect::<Vec<_>>())
     .fetch_all(&mut *conn)
@@ -1928,7 +1932,7 @@ pub async fn backlog(
         return Err(bad("limit: 1 to 500"));
     }
     let mut tx = tx::begin_graph(&db, &actor).await?;
-    let items: Vec<BacklogItem> = sqlx::query_as(&format!(
+    let items: Vec<BacklogItem> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select tickets.code, tickets.project, tickets.summary, tickets.status, tickets.priority, \
          pe.effort_sp::int8 as effort_sp, \
          (pw.business_value + pw.time_criticality + pw.risk_opportunity)::int8 as cost_of_delay, \
@@ -1944,7 +1948,7 @@ pub async fn backlog(
            and ce.rel = 'part_of' and ce.state = 'confirmed' and ce.valid_to is null \
            where ct.ticket_seq = tickets.seq) \
          order by wsjf desc nulls last, tickets.seq limit $2",
-    ))
+    )))
     .bind(project)
     .bind(limit)
     .fetch_all(&mut *tx)

@@ -700,9 +700,9 @@ pub(crate) async fn visible_series(
     let (mut tx, reader) = read_scope(&db, &caller, &actor).await?;
     let scope = "from graph.meeting_series where account = public.instance_account() \
         and ($1::text is null or $1 = any(readers)) and ($2::text is null or series = $2)";
-    let items: Vec<VisibleSeries> = sqlx::query_as(&format!(
+    let items: Vec<VisibleSeries> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select series as key,title,properties,series_revision {scope} order by series limit $3 offset $4"
-    ))
+    )))
     .bind(&reader)
     .bind(&filter.series)
     .bind(limit)
@@ -710,7 +710,7 @@ pub(crate) async fn visible_series(
     .fetch_all(&mut *tx)
     .await
     .context("list visible meeting series")?;
-    let total: i64 = sqlx::query_scalar(&format!("select count(*) {scope}"))
+    let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("select count(*) {scope}")))
         .bind(&reader)
         .bind(&filter.series)
         .fetch_one(&mut *tx)
@@ -737,7 +737,7 @@ pub(crate) async fn list(
     let query = format!(
         "select {MEETING_FIELDS} {MEETING_VISIBLE} {LIST_FILTER} order by o.starts_at desc,o.series,o.occurrence limit $4 offset $5"
     );
-    let items: Vec<MeetingSummary> = sqlx::query_as(&query)
+    let items: Vec<MeetingSummary> = sqlx::query_as(sqlx::AssertSqlSafe(query))
         .bind(&owner)
         .bind(&filter.series)
         .bind(&ticket)
@@ -747,7 +747,7 @@ pub(crate) async fn list(
         .await
         .context("list visible meetings")?;
     let count = format!("select count(*) {MEETING_VISIBLE} {LIST_FILTER}");
-    let total: i64 = sqlx::query_scalar(&count)
+    let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(count))
         .bind(&owner)
         .bind(&filter.series)
         .bind(&ticket)
@@ -817,7 +817,7 @@ pub(crate) async fn detail(
         "select {MEETING_FIELDS},o.properties,s.properties as series_properties \
                         {MEETING_VISIBLE} and o.series = $2 and o.occurrence = $3"
     );
-    let detail = sqlx::query_as(&query)
+    let detail = sqlx::query_as(sqlx::AssertSqlSafe(query))
         .bind(&owner)
         .bind(&series)
         .bind(&occurrence)

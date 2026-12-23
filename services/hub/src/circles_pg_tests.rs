@@ -58,7 +58,7 @@ async fn another_circle_does_not_change_the_visible_graph() {
     let uri = std::env::var("HUB_TEST_DB_URI").unwrap();
     let admin = PgPool::connect(&uri).await.unwrap();
     let database = format!("hub_circles_{}", std::process::id());
-    sqlx::query(&format!("create database {database}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("create database {database}")))
         .execute(&admin)
         .await
         .unwrap();
@@ -508,7 +508,7 @@ async fn another_circle_does_not_change_the_visible_graph() {
     drop(hub);
     db.close().await;
     owner.close().await;
-    sqlx::query(&format!("drop database {database}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("drop database {database}")))
         .execute(&admin)
         .await
         .unwrap();

@@ -337,7 +337,7 @@ async fn each_reader_sees_their_tickets_and_links() -> anyhow::Result<()> {
     );
     db.close().await;
     owner.close().await;
-    sqlx::query(&format!("drop database {database}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("drop database {database}")))
         .execute(&admin)
         .await?;
     Ok(())
@@ -870,9 +870,11 @@ async fn tickets_and_links_are_written_as_facts() -> anyhow::Result<()> {
     assert_eq!(write("alice", &body(&e, "x")).await.0, 403);
     db.close().await;
     owner.close().await;
-    sqlx::query(&format!("drop database {database} with (force)"))
-        .execute(&admin)
-        .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "drop database {database} with (force)"
+    )))
+    .execute(&admin)
+    .await?;
     Ok(())
 }
 
@@ -964,9 +966,11 @@ async fn owner_moves_a_handoff_on() -> anyhow::Result<()> {
     );
     db.close().await;
     owner.close().await;
-    sqlx::query(&format!("drop database {database} with (force)"))
-        .execute(&admin)
-        .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "drop database {database} with (force)"
+    )))
+    .execute(&admin)
+    .await?;
     Ok(())
 }
 

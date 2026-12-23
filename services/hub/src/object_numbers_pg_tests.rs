@@ -188,10 +188,10 @@ async fn one_counter_numbers_every_object() -> anyhow::Result<()> {
     .fetch_one(&owner)
     .await?;
     assert!(roster);
-    let (wrong, stale): (i64, i64) = sqlx::query_as(&format!(
+    let (wrong, stale): (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select ({collisions}) + (select count(*) from graph.ticket where node_id<>ticket_seq),
             (select count(*) from graph.node where kind='meeting_action' and key<>'meeting:'||meeting_parent_id||':action')"
-    ))
+    )))
     .fetch_one(&owner)
     .await?;
     assert_eq!((wrong, stale), (0, 0));
@@ -377,8 +377,10 @@ async fn one_counter_numbers_every_object() -> anyhow::Result<()> {
 
     db.close().await;
     owner.close().await;
-    sqlx::query(&format!("drop database {database} with (force)"))
-        .execute(&admin)
-        .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "drop database {database} with (force)"
+    )))
+    .execute(&admin)
+    .await?;
     Ok(())
 }

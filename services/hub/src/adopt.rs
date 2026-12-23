@@ -536,20 +536,26 @@ mod pg_tests {
 
         for partial in [false, true] {
             let database = format!("hub_adopt_templates_{}_{partial}", std::process::id());
-            sqlx::query(&format!("create database {database}"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("create database {database}")))
                 .execute(&mut admin)
                 .await
                 .unwrap();
             let mut conn = PgConnection::connect(&format!("{base}/{database}"))
                 .await
                 .unwrap();
-            conn.ensure_migrations_table().await.unwrap();
+            conn.ensure_migrations_table("_sqlx_migrations")
+                .await
+                .unwrap();
             // The canonical schema describes the legacy catalog, but the chain seeded its reference data
             // under the old installation account, leaving the reserved template account empty.
             let legacy_sql = before_delivery[0]
                 .sql
+                .as_str()
                 .replace("('template',", "('legacy-reference',");
-            sqlx::raw_sql(&legacy_sql).execute(&mut conn).await.unwrap();
+            sqlx::raw_sql(sqlx::AssertSqlSafe(legacy_sql))
+                .execute(&mut conn)
+                .await
+                .unwrap();
             let expected_templates = graph_reference_rows(&mut conn, "legacy-reference").await;
             sqlx::raw_sql(
                 "select public.seed_instance('demo', 'UTC', 20, null, '{}');
@@ -575,10 +581,10 @@ mod pg_tests {
                     .await
                     .unwrap();
                 for migration in &before_delivery[1..] {
-                    conn.apply(migration).await.unwrap();
+                    conn.apply("_sqlx_migrations", migration).await.unwrap();
                 }
                 let delivery = migrations.iter().find(|m| m.version == 1004).unwrap();
-                let error = conn.apply(delivery).await.unwrap_err();
+                let error = conn.apply("_sqlx_migrations", delivery).await.unwrap_err();
                 assert!(
                     error
                         .to_string()
@@ -652,17 +658,23 @@ mod pg_tests {
             .await
             .unwrap();
             assert_eq!(summary, "Existing ticket");
-            let before_retry = conn.list_applied_migrations().await.unwrap();
+            let before_retry = conn
+                .list_applied_migrations("_sqlx_migrations")
+                .await
+                .unwrap();
             assert_eq!(
                 adopt(&mut conn, &journal).await.unwrap(),
                 Outcome::AlreadyAdopted
             );
             assert_eq!(
-                conn.list_applied_migrations().await.unwrap().len(),
+                conn.list_applied_migrations("_sqlx_migrations")
+                    .await
+                    .unwrap()
+                    .len(),
                 before_retry.len()
             );
             conn.close().await.unwrap();
-            sqlx::query(&format!("drop database {database}"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("drop database {database}")))
                 .execute(&mut admin)
                 .await
                 .unwrap();

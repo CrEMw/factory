@@ -113,7 +113,7 @@ async fn a_meeting_part_needs_its_reader() -> anyhow::Result<()> {
     tx.rollback().await?;
     db.close().await;
     owner.close().await;
-    sqlx::query(&format!("drop database {database}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("drop database {database}")))
         .execute(&admin)
         .await?;
     Ok(())

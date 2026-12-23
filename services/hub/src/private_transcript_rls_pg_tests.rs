@@ -22,7 +22,7 @@ async fn private_transcript_and_graph_rls_enforce_the_reader_and_both_endpoints(
     let uri = std::env::var("HUB_TEST_DB_URI").unwrap();
     let admin = PgPool::connect(&uri).await.unwrap();
     let database = format!("hub_private_rls_{}", std::process::id());
-    sqlx::query(&format!("create database {database}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("create database {database}")))
         .execute(&admin)
         .await
         .unwrap();
