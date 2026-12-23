@@ -333,9 +333,9 @@ async fn get_ticket(
     Path(code): Path<String>,
 ) -> Result<Json<TicketDetail>, AppError> {
     let mut tx = tx::begin_graph(&db, &actor).await?;
-    let ticket: Option<Ticket> = sqlx::query_as(&format!(
+    let ticket: Option<Ticket> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select {TICKET_COLUMNS} from tickets where code = $1"
-    ))
+    )))
     .bind(&code)
     .fetch_optional(&mut *tx)
     .instrument(telemetry::db_span("select ticket"))
@@ -378,7 +378,7 @@ async fn ticket_history(
              from {table} v where v.ticket_seq = t.seq"
         )
     };
-    let rows: Option<String> = sqlx::query_scalar(&format!(
+    let rows: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "select coalesce((select json_agg(h order by h.at desc) from ( \
            select * from ( \
              select c.at, c.field, c.old, c.new, c.actor, c.actor_kind, c.meta from ticket_change c where c.ticket_seq = t.seq \
@@ -387,7 +387,7 @@ async fn ticket_history(
          from tickets t where t.code = $1",
         version("plan.ticket_estimate", "estimate"),
         version("plan.ticket_wsjf", "wsjf"),
-    ))
+    )))
     .bind(&code)
     .fetch_optional(&mut *tx)
     .instrument(telemetry::db_span("select ticket history"))
@@ -479,9 +479,9 @@ async fn create_ticket(
         .await;
         match row {
             Ok(_) => {
-                let ticket: Ticket = sqlx::query_as(&format!(
+                let ticket: Ticket = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                     "select {TICKET_COLUMNS} from tickets where seq = $1"
-                ))
+                )))
                 .bind(seq)
                 .fetch_one(&mut *tx)
                 .await
@@ -554,13 +554,13 @@ async fn update_ticket(
     };
     fields.check()?;
     let mut tx = tx::begin_graph(&db, &actor).await?;
-    let row: Option<Ticket> = sqlx::query_as(&format!(
+    let row: Option<Ticket> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "update tickets set \
             project = coalesce($2, project), summary = coalesce($3, summary), status = coalesce($4, status), \
             body = coalesce($5, body), priority = case when $6 then $7 else priority end, \
             tags = coalesce($8, tags), updated_at = now() \
          where code = $1 returning {TICKET_COLUMNS}"
-    ))
+    )))
     .bind(&code)
     .bind(project)
     .bind(summary)

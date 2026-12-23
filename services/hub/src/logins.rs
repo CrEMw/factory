@@ -116,11 +116,11 @@ pub async fn list_logins(
         return Err(bad("user_id: up to 200 bytes"));
     }
     let mut tx = tx::begin_graph(&db, &actor).await?;
-    let rows = sqlx::query_as(&format!(
+    let rows = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select {LOGIN_COLUMNS} from graph.person_login \
          where account = (select public.instance_account()) and retired_at is null and ($1::text is null or user_id = $1) \
          order by handle"
-    ))
+    )))
     .bind(user)
     .fetch_all(&mut *tx)
     .instrument(telemetry::db_span("select logins"))
@@ -178,9 +178,9 @@ pub async fn bind_login(
         Some((_, true)) => return Err(err(StatusCode::CONFLICT, "retired")),
         Some(_) => {}
     }
-    let login: Login = sqlx::query_as(&format!(
+    let login: Login = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "insert into graph.person_login (user_id, handle) values ($1, $2) returning {LOGIN_COLUMNS}"
-    ))
+    )))
     .bind(user)
     .bind(&handle)
     .fetch_one(&mut *tx)
@@ -246,11 +246,11 @@ pub async fn retire_login(
     let mut tx = tx::begin_graph(&db, &actor).await?;
     tx::set_fresh(&mut tx).await?;
     // retired_by is set by a trigger (the transaction actor); here only a non-empty value for the CHECK.
-    let login: Option<Login> = sqlx::query_as(&format!(
+    let login: Option<Login> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "update graph.person_login set retired_at = now(), retired_by = '-' \
          where account = (select public.instance_account()) and handle = $1 and user_id = $2 and retired_at is null
          returning {LOGIN_COLUMNS}"
-    ))
+    )))
     .bind(&handle)
     .bind(user)
     .fetch_optional(&mut *tx)

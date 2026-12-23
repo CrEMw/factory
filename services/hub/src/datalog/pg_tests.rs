@@ -602,10 +602,12 @@ async fn native_programs_use_the_readers_facts_even_for_rules_and_events() {
     );
     db.close().await;
     owner.close().await;
-    sqlx::query(&format!("drop database {database} with (force)"))
-        .execute(&admin)
-        .await
-        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "drop database {database} with (force)"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -855,10 +857,12 @@ async fn circle_owner_controls_only_their_team() {
     assert_eq!(kept.1["rows"], json!([["AIM-1"], ["AIM-1057"]]), "{kept:?}");
     db.close().await;
     owner.close().await;
-    sqlx::query(&format!("drop database {database} with (force)"))
-        .execute(&admin)
-        .await
-        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "drop database {database} with (force)"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
 }
 
 /// A person without any right, and one without any circle, keep facts that only they and their agent read.
@@ -1115,7 +1119,7 @@ async fn everyone_writes_their_own_facts() {
     drop(hub);
     db.close().await;
     owner.close().await;
-    sqlx::query(&format!("drop database {database}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("drop database {database}")))
         .execute(&admin)
         .await
         .unwrap();

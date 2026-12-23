@@ -299,10 +299,10 @@ async fn attr_node(
     } else {
         "graph.component a on a.node_id = n.id and a.slug = $2"
     };
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select n.id, n.retired_at is not null from graph.node n join {table} \
          where n.account = (select public.instance_account()) and n.kind = $1 and n.key = $2"
-    ))
+    )))
     .bind(kind)
     .bind(key)
     .fetch_optional(&mut **tx)

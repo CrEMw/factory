@@ -125,7 +125,7 @@ pub(crate) async fn fixture_at(
     let uri = std::env::var("HUB_TEST_DB_URI").unwrap();
     let admin = PgPool::connect(&uri).await.unwrap();
     let database = format!("hub_{prefix}_{}", std::process::id());
-    sqlx::query(&format!("create database {database}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("create database {database}")))
         .execute(&admin)
         .await
         .unwrap();
@@ -135,10 +135,10 @@ pub(crate) async fn fixture_at(
     let mut migrator = migrations::baseline();
     if let Some(version) = version {
         let role = format!("{database}_owner");
-        sqlx::raw_sql(&format!(
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "create role {role} nosuperuser createrole; grant hub, hub_web to {role} with admin option;
              alter database {database} owner to {role}"
-        ))
+        )))
         .execute(&owner)
         .await
         .unwrap();
@@ -146,7 +146,9 @@ pub(crate) async fn fixture_at(
             .after_connect(move |conn, _| {
                 let set = format!("set role {role}");
                 Box::pin(async move {
-                    sqlx::query(&set).execute(conn).await?;
+                    sqlx::query(sqlx::AssertSqlSafe(set.as_str()))
+                        .execute(conn)
+                        .await?;
                     Ok(())
                 })
             })
@@ -869,8 +871,10 @@ async fn domain_routes_follow_circle_grants() {
 
     db.close().await;
     owner.close().await;
-    sqlx::query(&format!("drop database {database} with (force)"))
-        .execute(&admin)
-        .await
-        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "drop database {database} with (force)"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
 }

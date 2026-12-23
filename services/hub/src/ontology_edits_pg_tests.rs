@@ -43,7 +43,7 @@ async fn ontology_edits_require_independent_grants_and_isolate_circle_fields() {
     let uri = std::env::var("HUB_TEST_DB_URI").unwrap();
     let admin = PgPool::connect(&uri).await.unwrap();
     let database = format!("hub_ontology_edits_{}", std::process::id());
-    sqlx::query(&format!("create database {database}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("create database {database}")))
         .execute(&admin)
         .await
         .unwrap();

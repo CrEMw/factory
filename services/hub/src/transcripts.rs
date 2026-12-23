@@ -440,12 +440,12 @@ pub(crate) async fn read(
     page: Option<(i64, i64)>,
 ) -> anyhow::Result<Vec<CaptureOutput>> {
     let group_key = group_key();
-    let rows = sqlx::query_as(&format!(
+    let rows = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select c.node_id,c.external_id,c.source,jsonb_array_length(c.segments) as segment_count,c.properties, \
           {group_key} as group_source \
          from graph.meeting_capture c join graph.node n on (n.account,n.id) = (c.account,c.node_id) \
          where c.account = public.instance_account() and c.series = $1 and c.occurrence = $2 and n.retired_at is null",
-    ))
+    )))
     .bind(series)
     .bind(occurrence)
     .fetch_all(&mut **tx)

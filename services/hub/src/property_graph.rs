@@ -228,7 +228,7 @@ pub(crate) async fn get(
     if node_filter.as_deref().is_some_and(|id| !valid_id(id)) {
         return Err(bad("invalid node id"));
     }
-    let mut statement = sqlx::query_as(&query)
+    let mut statement = sqlx::query_as(sqlx::AssertSqlSafe(query))
         .bind(reader)
         .bind(filter.label)
         .bind(limit)

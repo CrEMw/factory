@@ -203,7 +203,7 @@ async fn latest_database(prefix: &str) -> (PgPool, PgPool, String) {
     let uri = std::env::var("HUB_TEST_DB_URI").expect(IGNORE);
     let admin = owner().await;
     let name = format!("hub_{prefix}_{}", std::process::id());
-    sqlx::query(&format!("create database {name}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("create database {name}")))
         .execute(&admin)
         .await
         .unwrap();
@@ -2436,11 +2436,13 @@ async fn sqlx_applies_a_lower_migration_merged_later() {
         .await
         .unwrap();
     let name = format!("hub_order_{}", std::process::id());
-    sqlx::query(&format!("drop database if exists {name}"))
-        .execute(&admin)
-        .await
-        .unwrap();
-    sqlx::query(&format!("create database {name}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "drop database if exists {name}"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("create database {name}")))
         .execute(&admin)
         .await
         .unwrap();
@@ -2476,7 +2478,7 @@ async fn sqlx_applies_a_lower_migration_merged_later() {
     assert_eq!(n, 3);
     db.close().await;
     std::fs::remove_dir_all(&dir).unwrap();
-    sqlx::query(&format!("drop database {name}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("drop database {name}")))
         .execute(&admin)
         .await
         .unwrap();
@@ -2733,11 +2735,13 @@ async fn instance_seed_twice_and_the_service_check() {
         .await
         .unwrap();
     let name = format!("hub_instance_{}", std::process::id());
-    sqlx::query(&format!("drop database if exists {name}"))
-        .execute(&admin)
-        .await
-        .unwrap();
-    sqlx::query(&format!("create database {name}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "drop database if exists {name}"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("create database {name}")))
         .execute(&admin)
         .await
         .unwrap();
@@ -2859,7 +2863,7 @@ async fn instance_seed_twice_and_the_service_check() {
 
     hub.close().await;
     owner.close().await;
-    sqlx::query(&format!("drop database {name}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("drop database {name}")))
         .execute(&admin)
         .await
         .unwrap();
@@ -2878,11 +2882,13 @@ async fn today_follows_the_instance_timezone() {
         .await
         .unwrap();
     let name = format!("hub_timezone_{}", std::process::id());
-    sqlx::query(&format!("drop database if exists {name}"))
-        .execute(&admin)
-        .await
-        .unwrap();
-    sqlx::query(&format!("create database {name}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "drop database if exists {name}"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("create database {name}")))
         .execute(&admin)
         .await
         .unwrap();
@@ -3051,10 +3057,10 @@ async fn today_follows_the_instance_timezone() {
         out
     };
     let ready = |hub: PgPool| async move {
-        sqlx::query_scalar::<_, i64>(&format!(
+        sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
             "select count(*) from tickets where code = 'tz-ready'{}",
             query::READY
-        ))
+        )))
         .fetch_one(&hub)
         .await
         .unwrap()
@@ -3087,7 +3093,7 @@ async fn today_follows_the_instance_timezone() {
 
     hub.close().await;
     owner.close().await;
-    sqlx::query(&format!("drop database {name}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("drop database {name}")))
         .execute(&admin)
         .await
         .unwrap();
@@ -3119,7 +3125,7 @@ async fn service_verifies_the_schema_and_refuses_a_lagging_one() {
     std::fs::create_dir_all(&dir).unwrap();
     for x in migrations::migrator().unwrap().iter() {
         let name = format!("{:04}_{}.sql", x.version, x.description.replace(' ', "_"));
-        std::fs::write(dir.join(name), x.sql.as_bytes()).unwrap();
+        std::fs::write(dir.join(name), x.sql.as_str()).unwrap();
     }
     std::fs::write(dir.join("99990001_next.sql"), "create table next (x int);").unwrap();
     let ahead = sqlx::migrate::Migrator::new(dir.as_path()).await.unwrap();
@@ -3152,7 +3158,7 @@ async fn service_verifies_the_schema_and_refuses_a_lagging_one() {
     assert!(err.contains(&format!("checksum changed [{low}]")), "{err}");
     std::fs::remove_dir_all(&dir).unwrap();
     db.close().await;
-    sqlx::query(&format!("drop database {name}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("drop database {name}")))
         .execute(&admin)
         .await
         .unwrap();
@@ -3160,11 +3166,11 @@ async fn service_verifies_the_schema_and_refuses_a_lagging_one() {
 
 /// `sql` as role `role` on one owner connection: `Ok(rows)` or `Err(SQLSTATE)`.
 async fn as_role(c: &mut sqlx::PgConnection, role: &str, sql: &str) -> Result<u64, String> {
-    sqlx::query(&format!("set role {role}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("set role {role}")))
         .execute(&mut *c)
         .await
         .unwrap();
-    let r = sqlx::query(sql).execute(&mut *c).await;
+    let r = sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&mut *c).await;
     sqlx::query("reset role").execute(&mut *c).await.unwrap();
     r.map(|r| r.rows_affected()).map_err(|e| {
         e.as_database_error()
@@ -3249,7 +3255,10 @@ async fn roles_keep_hub_and_hub_web_apart() {
         format!("create table auth.{id} (x int)"),
         format!("create table public.{id} (x serial)"),
     ] {
-        sqlx::query(&sql).execute(&mut *c).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .execute(&mut *c)
+            .await
+            .unwrap();
     }
     assert_eq!(
         as_role(
@@ -3289,18 +3298,21 @@ async fn roles_keep_hub_and_hub_web_apart() {
         format!(r#"delete from auth.jwks where id = '{id}'"#),
         format!(r#"delete from auth."user" where id = '{id}'"#),
     ] {
-        sqlx::query(&sql).execute(&mut *c).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .execute(&mut *c)
+            .await
+            .unwrap();
     }
-    let (n,): (i64,) = sqlx::query_as(&format!(
+    let (n,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select count(*) from auth.session where id = '{id}'"
-    ))
+    )))
     .fetch_one(&mut *c)
     .await
     .unwrap();
     assert_eq!(n, 0, "session goes with its user (on delete cascade)");
     drop(c);
     owner.close().await;
-    sqlx::query(&format!("drop database {name}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("drop database {name}")))
         .execute(&admin)
         .await
         .unwrap();

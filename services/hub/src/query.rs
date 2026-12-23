@@ -176,7 +176,7 @@ pub fn parse(q: &PageQuery) -> Result<(Filters, Sort, i64, i64), AppError> {
 }
 
 /// where conditions from the filters; `skip_status` is for the per-status counters.
-fn push_where(b: &mut QueryBuilder<'_, Postgres>, f: &Filters, skip_status: bool) {
+fn push_where(b: &mut QueryBuilder<Postgres>, f: &Filters, skip_status: bool) {
     b.push(" where true");
     if let Some(p) = &f.project {
         b.push(" and project = ").push_bind(p.clone());
@@ -536,7 +536,7 @@ pub async fn get_document_page(
     if offset < 0 {
         return Err(bad("offset: 0 or more"));
     }
-    let filter = |b: &mut QueryBuilder<'_, Postgres>, with_role: bool| {
+    let filter = |b: &mut QueryBuilder<Postgres>, with_role: bool| {
         b.push(" where true");
         if with_role && let Some(r) = &role {
             b.push(" and d.role = ").push_bind(r.clone());
@@ -713,6 +713,7 @@ mod tests {
         let mut b = QueryBuilder::<Postgres>::new("select 1 from tickets");
         push_where(&mut b, &f, false);
         let sql = b.sql();
+        let sql = sql.as_str();
         assert!(
             sql.starts_with("select 1 from tickets where true and project = $1 and status = 'open' and not exists ("),
             "{sql}"
@@ -733,6 +734,7 @@ mod tests {
         let mut b = QueryBuilder::<Postgres>::new("select 1 from tickets");
         push_where(&mut b, &f, false);
         let sql = b.sql();
+        let sql = sql.as_str();
         assert!(
             sql.contains("and exists (select 1 from graph.ticket gt"),
             "{sql}"
@@ -750,6 +752,7 @@ mod tests {
         let mut b = QueryBuilder::<Postgres>::new("select 1 from tickets");
         push_where(&mut b, &f, false);
         let sql = b.sql();
+        let sql = sql.as_str();
         assert!(
             sql.starts_with(
                 "select 1 from tickets where true and not exists (select 1 from graph.ticket gt"

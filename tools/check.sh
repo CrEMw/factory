@@ -59,7 +59,7 @@ trap 'exit 143' TERM
 # Versions as in tools/Dockerfile; rust takes services/rust-toolchain.toml via rustup.
 if command -v mise >/dev/null 2>&1 && [ -z "${CHECK_SH_TOOLS:-}" ]; then
   rust_="$(sed -n 's/^channel = "\(.*\)"$/\1/p' services/rust-toolchain.toml)"
-  tools_="rust@$rust_ node@26.13.1 pnpm@12.20.0 helm@4.3.0 yq@4.54.3 kubectl@1.34.13"
+  tools_="rust@$rust_ node@26.15.1 pnpm@12.20.0 helm@4.3.3 yq@4.55.1 kubectl@1.34.13"
   # shellcheck disable=SC2086
   mise install -q $tools_ >/dev/null
   # shellcheck disable=SC2086

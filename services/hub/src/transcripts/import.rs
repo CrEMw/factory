@@ -25,7 +25,7 @@ pub(crate) async fn import_shared(
     let equivalent_source = SOURCE.equivalent_source;
     let equivalent_speaker = SOURCE.equivalent_speaker;
     let (retained_mentions, retained_links, retained_parts, source_text_changed): (Value, Value, Value, bool) =
-        sqlx::query_as(&format!(
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "with prior as materialized (\
             select c.external_id,({group_key}) is not null as grouped,c.segments,c.properties,c.embedding, \
               f.segments as fresh_segments,f.properties as fresh_properties \
@@ -81,7 +81,7 @@ pub(crate) async fn import_shared(
            left join compared_parts cues using (external_id) where cues.same_text is distinct from true) \
          or exists (select from graph.meeting_capture c where c.account = public.instance_account() \
            and c.series = $1 and c.occurrence = $2 and c.private_owner is null and c.external_id = any($5))",
-    ))
+    )))
     .bind(series)
     .bind(occurrence)
     .bind(DbJson(parts))

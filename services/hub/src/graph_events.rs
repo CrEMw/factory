@@ -247,7 +247,7 @@ pub(crate) async fn get(
     }
     let legacy = position.legacy.as_ref();
     let events: Vec<(i64, String, String)> =
-        sqlx::query_as(&format!("{}{EVENTS}", visible_nodes()))
+        sqlx::query_as(sqlx::AssertSqlSafe(format!("{}{EVENTS}", visible_nodes())))
             .bind(&reader)
             .bind(position.delivered)
             .bind(tail)
@@ -392,7 +392,7 @@ mod pg_tests {
         let uri = std::env::var("HUB_TEST_DB_URI").unwrap();
         let admin = PgPool::connect(&uri).await.unwrap();
         let name = format!("hub_graph_events_{}", std::process::id());
-        sqlx::query(&format!("create database {name}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("create database {name}")))
             .execute(&admin)
             .await
             .unwrap();
@@ -818,7 +818,7 @@ mod pg_tests {
         }
         owner.close().await;
         db.close().await;
-        sqlx::query(&format!("drop database {name}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("drop database {name}")))
             .execute(&admin)
             .await
             .unwrap();

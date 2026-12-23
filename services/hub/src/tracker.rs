@@ -1704,7 +1704,7 @@ mod pg_tests {
 
     async fn write(db: &PgPool, kind: &str, sql: &str, args: &[&str]) {
         let mut tx = begin(db, &format!("test:{kind}"), kind).await.unwrap();
-        let mut q = sqlx::query(sql);
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
         for a in args {
             q = q.bind(*a);
         }

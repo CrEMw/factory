@@ -300,10 +300,10 @@ pub async fn list_keys(
     actor: Actor,
 ) -> Result<Json<Vec<KeyRow>>, AppError> {
     let mut tx = member(&db, &actor).await?;
-    let rows = sqlx::query_as(&format!(
+    let rows = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select {KEY_COLUMNS} from mailbox.keys k \
          order by (k.status = 'pending') desc, k.last_seen_at desc"
-    ))
+    )))
     .fetch_all(&mut *tx)
     .instrument(telemetry::db_span("mailbox keys"))
     .await?;
@@ -333,9 +333,9 @@ pub async fn set_key_status(
     logins::require_fresh_human(&actor, fresh)?;
     let mut tx = member(&db, &actor).await?;
     tx::set_fresh(&mut tx).await?;
-    let row: KeyRow = sqlx::query_as(&format!(
+    let row: KeyRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select {KEY_COLUMNS} from mailbox.review_key($1, $2) k"
-    ))
+    )))
     .bind(&id)
     .bind(&b.status)
     .fetch_one(&mut *tx)

@@ -353,23 +353,23 @@ async fn write_node(
         name, kind as label, graph.project_properties(kind, null, null, circle_labels, \
         properties || ({projected_evidence})) as properties"
     );
-    let node = sqlx::query_as(&format!(
+    let node = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "insert into graph.node as n (kind,key,name,properties,circle_labels,writer_circle,meeting_parent_id) \
          values ($1,$2,$3,$4,$5,$6,$7) on conflict (account,kind,key) do nothing returning {record}"
-    ))
+    )))
     .bind(&input.label).bind(&key).bind(&input.name).bind(&properties).bind(&labels).bind(&writer).bind(parent)
     .fetch_optional(&mut **tx).await
     .map_err(|error| graph::write_error(error, "create graph record"))?;
     if let Some(node) = node {
         return Ok((true, node));
     }
-    let node = sqlx::query_as(&format!(
+    let node = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select {record} from graph.node n where account = public.instance_account() and kind = $1 and key = $2 \
          and retired_at is null and name = $3 and properties = $4 \
          and (not graph.scoped() or (graph.scope_labels(circle_labels) @> graph.scope_labels($5) \
             and graph.scope_labels(circle_labels) <@ graph.scope_labels($5) and graph.scope_writer(writer_circle) = graph.scope_writer($6))) \
          and graph.writable(circle_labels,writer_circle) and meeting_parent_id is not distinct from $7"
-    ))
+    )))
     .bind(&input.label).bind(&key).bind(input.name).bind(properties).bind(labels).bind(writer).bind(parent)
     .fetch_optional(&mut **tx).await.context("replay graph record creation")?;
     if let Some(node) = node {
@@ -925,10 +925,11 @@ mod handoff_pg_tests {
             .await
             .unwrap();
         for table in ["graph.handoff_outbox", "graph.handoff_event"] {
-            let count: i64 = sqlx::query_scalar(&format!("select count(*) from {table}"))
-                .fetch_one(&mut *outside)
-                .await
-                .unwrap();
+            let count: i64 =
+                sqlx::query_scalar(sqlx::AssertSqlSafe(format!("select count(*) from {table}")))
+                    .fetch_one(&mut *outside)
+                    .await
+                    .unwrap();
             assert_eq!(count, 0);
         }
         let hidden: i64 =

@@ -56,7 +56,7 @@ pub(crate) async fn get(
             "node_kinds": [], "edge_types": []
         })));
     }
-    let catalog = sqlx::query_scalar(&format!(
+    let catalog = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         r#"
         select jsonb_build_object(
             'scoped', graph.scoped(),
@@ -117,7 +117,7 @@ pub(crate) async fn get(
         } else {
             "false"
         },
-    ))
+    )))
     .bind(revision)
     .bind(member_revision)
     .fetch_one(&mut *tx)
