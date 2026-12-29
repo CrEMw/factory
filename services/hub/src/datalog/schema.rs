@@ -362,6 +362,11 @@ const TYPES: [&str; 12] = [
     "SearchHit",
 ];
 
+/// A predicate stored before search existed keeps its name, and the schema then has no search.
+pub(super) fn takes_search(name: &str) -> bool {
+    camel(name) == "search" || pascal(name) == "SearchHit"
+}
+
 pub(super) fn reserved_names() -> impl Iterator<Item = String> {
     ROOTS.into_iter().chain(TYPES).map(str::to_ascii_lowercase)
 }
@@ -370,6 +375,11 @@ pub(super) fn reserved_names() -> impl Iterator<Item = String> {
 pub(super) fn build(vocab: Vocab) -> Result<Schema, SchemaError> {
     let mut roots = HashSet::from(ROOTS.map(String::from));
     let mut types = HashSet::from(TYPES.map(String::from));
+    let search = !vocab.0.iter().any(|p| takes_search(&p.name));
+    if !search {
+        roots.remove("search");
+        types.remove("SearchHit");
+    }
     for pred in &vocab.0 {
         if pred.places.is_empty()
             || pred
@@ -396,13 +406,15 @@ pub(super) fn build(vocab: Vocab) -> Result<Schema, SchemaError> {
         .register(Scalar::new("JSON"))
         .register(predicate_type())
         .register(super::events::change_type())
-        .register(super::search::hit_type())
         .register(super::subscription());
     let mut query = Object::new("Query")
         .field(predicates(&shape))
         .field(super::events::cursor_field())
-        .field(ask_datalog(shape.clone()))
-        .field(super::search::field());
+        .field(ask_datalog(shape.clone()));
+    if search {
+        builder = builder.register(super::search::hit_type());
+        query = query.field(super::search::field());
+    }
     for pred in &shape.vocab.0 {
         let pick = if pred.places.len() == 1 {
             Pick::Column(0)
@@ -469,5 +481,20 @@ mod tests {
         ] {
             assert!(build(vocabulary(program)).is_err(), "{program}");
         }
+    }
+
+    #[test]
+    fn a_stored_predicate_keeps_the_name_search() {
+        for name in ["search", "search_hit"] {
+            let program = format!("decl {name}(id: string). {name}(X) :- {name}(X).");
+            let sdl = build(vocabulary(&program)).unwrap().sdl();
+            assert!(!sdl.contains("search(text"), "{sdl}");
+        }
+        assert!(
+            build(Vocab::default())
+                .unwrap()
+                .sdl()
+                .contains("search(text")
+        );
     }
 }

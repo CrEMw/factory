@@ -211,7 +211,7 @@ documents, best match first:
 It is PostgreSQL full-text search with the `russian` configuration, which also stems English words. The text has the
 [`websearch_to_tsquery`](https://www.postgresql.org/docs/current/textsearch-controls.html) syntax, and title matches
 rank higher. The results are only objects that the caller's Datalog reads see. `code` is null for a document. There is
-no index, and only the first 250,000 characters of a body are searched.
+no index, and only the first 104,857 characters of a title and body together are searched.
 
 `askDatalog` accepts the same temporary rules and final goal as `read_datalog`.
 Use standard introspection with `query @datalog { __schema { queryType { fields { name } } } }`.

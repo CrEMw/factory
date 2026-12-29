@@ -44,8 +44,13 @@ async fn search_returns_only_visible_objects_ranked() {
            ('humans','demo','Human invoice','');
          insert into public.documents(repo,path,role,title,body,sha256,created_at,synced_at) values
            ('apps','docs/a.md','spec','Guide','running invoices','x',now(),now()),
-           ('apps','docs/long.md','spec','Long',
-            (select string_agg('w' || i, ' ') from generate_series(1,200000) i),'x',now(),now());
+           ('apps','docs/old.md','spec','Retired invoice guide','','x',now(),now());
+         update public.documents set retired_at=now() where path='docs/old.md';
+         -- Unique hyphenated words of four-byte letters: the largest tsvector per character.
+         with big as (select string_agg(chr(131072+i%40000)||'-'||chr(131072+i/40000), ' ') as text
+           from generate_series(1,100000) i)
+         insert into public.documents(repo,path,role,title,body,sha256,created_at,synced_at)
+           select 'apps','docs/long.md','spec',text,text,'x',now(),now() from big;
          update graph.node n set circle_labels=array[c.circle],writer_circle=c.circle
            from (select n.id, case t.code when 'hidden' then 'secret' when 'humans' then 'humans' else 'home' end as circle
              from graph.node n left join graph.ticket g on g.node_id=n.id left join public.tickets t on t.seq=g.ticket_seq
@@ -83,7 +88,7 @@ async fn search_returns_only_visible_objects_ranked() {
         &hub,
         "alice",
         "agent",
-        r#"text: "runs", kinds: ["document"]"#,
+        r#"text: "invoice", kinds: ["document"]"#,
     )
     .await;
     assert_eq!(titles(&docs), ["Guide"]);
@@ -105,6 +110,30 @@ async fn search_returns_only_visible_objects_ranked() {
         search(&hub, "mallory", "agent", r#"text: "invoice""#)
             .await
             .is_empty()
+    );
+
+    // A new predicate cannot take the name of the search.
+    sqlx::raw_sql(
+        "update graph.circle_member set can_write=true, agent_write=true, can_schema=true
+         where circle='home' and principal='user:alice'",
+    )
+    .execute(&owner)
+    .await
+    .unwrap();
+    let program = r#"decl search(id: string)@"home"."#;
+    let (status, result) = call(
+        &hub,
+        "alice",
+        "agent",
+        "POST",
+        super::WRITE_PATH,
+        json!({ "program": program }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+    assert!(
+        result.to_string().contains("reserved for search"),
+        "{result}"
     );
 
     drop(hub);

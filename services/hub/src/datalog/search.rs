@@ -10,9 +10,11 @@ use super::{DEFAULT_LIMIT, MAX_LIMIT, SharedTx, db_error};
 use crate::telemetry;
 use tracing::Instrument;
 
-/// A larger text can exceed the 1 MB limit of a tsvector, and one such body would fail every search.
-// shortcut: words after this many characters are not found; split long texts when that matters.
-const BODY_CHARS: i32 = 250_000;
+/// A tsvector holds under 1 MiB, and one larger text would fail every search. Hyphenated words of
+/// four-byte letters take about 8 bytes per character (compound plus parts), so 10 leaves a margin.
+// shortcut: title and body share this many characters and the rest is not found; split long texts
+// when that matters.
+const TEXT_CHARS: i32 = 1_048_575 / 10;
 
 // Visibility comes only from datalog.object. The joins add text to the objects it returns.
 // The 'russian' configuration stems Latin words with the English stemmer.
@@ -31,8 +33,10 @@ hit as (
     select ref, kind, code, title, ts_rank(words, query) as rank
     from item
     cross join websearch_to_tsquery('russian', $1) query
-    cross join lateral (select setweight(to_tsvector('russian', title), 'A')
-        || setweight(to_tsvector('russian', left(body, $4)), 'D') as words) w
+    -- offset 0 keeps the planner from computing the vector twice per row.
+    cross join lateral (select setweight(to_tsvector('russian', left(title, $4)), 'A')
+        || setweight(to_tsvector('russian', left(body, greatest($4 - length(title), 0))), 'D') as words
+        offset 0) w
     where ($2::text[] is null or kind = any($2)) and words @@ query
     order by rank desc, ref
     limit $3
@@ -91,7 +95,7 @@ pub(super) fn field() -> Field {
                 .bind(text)
                 .bind(kinds)
                 .bind(limit)
-                .bind(BODY_CHARS)
+                .bind(TEXT_CHARS)
                 .fetch_all(&mut **tx)
                 .instrument(telemetry::db_span("search objects"))
                 .await
