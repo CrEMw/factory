@@ -1,0 +1,117 @@
+//! Search returns only what the caller's Datalog reads see.
+use crate::scoped_domain_pg_tests::{call, fixture};
+use axum::{Router, http::StatusCode};
+use serde_json::{Value, json};
+
+async fn search(hub: &Router, user: &str, kind: &str, args: &str) -> Vec<Value> {
+    let query = format!("{{ search({args}) {{ id kind code title rank }} }}");
+    let (status, result) = call(
+        hub,
+        user,
+        kind,
+        "POST",
+        super::PATH,
+        json!({"operation":"query","request":{"query":query}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert!(result["errors"].is_null(), "{result}");
+    result["data"]["search"].as_array().unwrap().clone()
+}
+
+fn titles(hits: &[Value]) -> Vec<&str> {
+    let mut titles: Vec<_> = hits.iter().map(|h| h["title"].as_str().unwrap()).collect();
+    titles.sort();
+    titles
+}
+
+#[tokio::test]
+#[ignore = "needs HUB_TEST_DB_URI: sh tools/test-graph-pg.sh"]
+async fn search_returns_only_visible_objects_ranked() {
+    let (admin, database, owner, db, hub) = fixture("search").await;
+    sqlx::raw_sql(
+        "begin; set local hub.actor='fixture'; set local hub.actor_kind='seed';
+         insert into graph.circle values ('home',true),('secret',false),('humans',false);
+         insert into graph.circle_parent values ('secret','home'),('humans','home');
+         insert into graph.circle_member(circle,principal,can_write,agent_read,agent_write,can_schema,is_owner) values
+           ('home','user:alice',false,true,false,false,false),('home','user:bob',false,true,false,false,false),
+           ('secret','user:bob',false,true,false,false,false),('humans','user:alice',false,false,false,false,false);
+         insert into public.tickets(code,project,summary,body) values
+           ('shown','demo','Invoices','\u{41f}\u{43b}\u{430}\u{442}\u{435}\u{436}\u{438} \u{43a}\u{43b}\u{438}\u{435}\u{43d}\u{442}\u{43e}\u{432}'),
+           ('body','demo','Other','one invoice'),
+           ('hidden','demo','Hidden invoice',''),
+           ('retired','demo','Retired invoice',''),
+           ('humans','demo','Human invoice','');
+         insert into public.documents(repo,path,role,title,body,sha256,created_at,synced_at) values
+           ('apps','docs/a.md','spec','Guide','running invoices','x',now(),now()),
+           ('apps','docs/long.md','spec','Long',
+            (select string_agg('w' || i, ' ') from generate_series(1,200000) i),'x',now(),now());
+         update graph.node n set circle_labels=array[c.circle],writer_circle=c.circle
+           from (select n.id, case t.code when 'hidden' then 'secret' when 'humans' then 'humans' else 'home' end as circle
+             from graph.node n left join graph.ticket g on g.node_id=n.id left join public.tickets t on t.seq=g.ticket_seq
+             where n.kind in ('ticket','document')) c
+           where c.id=n.id;
+         update graph.node n set retired_at=now(), retire_reason='fixture'
+           from graph.ticket g join public.tickets t on t.seq=g.ticket_seq where g.node_id=n.id and t.code='retired';
+         commit;",
+    )
+    .execute(&owner)
+    .await
+    .unwrap();
+
+    // No ticket or document can be private: only work objects have an owner. Search still reads
+    // datalog.object, which hides the private objects of others.
+    let private = sqlx::query("update graph.node set work_owner='user:bob' where kind='ticket'")
+        .execute(&owner)
+        .await
+        .unwrap_err();
+    let constraint = private.as_database_error().and_then(|e| e.constraint());
+    assert_eq!(constraint, Some("work_owner_required"));
+    // English stemming, ticket and document, title and body. Another circle, a retired object and a circle closed to agents stay out.
+    let hits = search(&hub, "alice", "agent", r#"text: "invoice""#).await;
+    assert_eq!(titles(&hits), ["Guide", "Invoices", "Other"], "{hits:?}");
+    // The title match comes first, and limit keeps the best.
+    assert_eq!(hits[0]["title"], "Invoices");
+    assert_eq!(hits[0]["code"], "shown");
+    assert!(
+        hits[0]["rank"].as_f64() > hits[1]["rank"].as_f64(),
+        "{hits:?}"
+    );
+    let first = search(&hub, "alice", "agent", r#"text: "invoice", limit: 1"#).await;
+    assert_eq!(first, hits[..1]);
+    let docs = search(
+        &hub,
+        "alice",
+        "agent",
+        r#"text: "runs", kinds: ["document"]"#,
+    )
+    .await;
+    assert_eq!(titles(&docs), ["Guide"]);
+    assert_eq!(docs[0]["code"], Value::Null);
+    let russian = search(&hub, "alice", "agent", "text: \"\u{43f}\u{43b}\u{430}\u{442}\u{435}\u{436} \u{43a}\u{43b}\u{438}\u{435}\u{43d}\u{442}\"").await;
+    assert_eq!(titles(&russian), ["Invoices"]);
+    // The person sees what their agents may not.
+    let human = search(&hub, "alice", "human", r#"text: "invoice""#).await;
+    assert_eq!(
+        titles(&human),
+        ["Guide", "Human invoice", "Invoices", "Other"]
+    );
+    let bob = search(&hub, "bob", "agent", r#"text: "invoice""#).await;
+    assert_eq!(
+        titles(&bob),
+        ["Guide", "Hidden invoice", "Invoices", "Other"]
+    );
+    assert!(
+        search(&hub, "mallory", "agent", r#"text: "invoice""#)
+            .await
+            .is_empty()
+    );
+
+    drop(hub);
+    db.close().await;
+    owner.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("drop database {database}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+}

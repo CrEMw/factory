@@ -346,8 +346,8 @@ fn ask_datalog(shape: Arc<Shape>) -> Field {
     )
 }
 
-const ROOTS: [&str; 3] = ["predicates", "changeCursor", "askDatalog"];
-const TYPES: [&str; 11] = [
+const ROOTS: [&str; 4] = ["predicates", "changeCursor", "askDatalog", "search"];
+const TYPES: [&str; 12] = [
     "Query",
     "Mutation",
     "Subscription",
@@ -359,6 +359,7 @@ const TYPES: [&str; 11] = [
     "Int",
     "ID",
     "JSON",
+    "SearchHit",
 ];
 
 pub(super) fn reserved_names() -> impl Iterator<Item = String> {
@@ -395,11 +396,13 @@ pub(super) fn build(vocab: Vocab) -> Result<Schema, SchemaError> {
         .register(Scalar::new("JSON"))
         .register(predicate_type())
         .register(super::events::change_type())
+        .register(super::search::hit_type())
         .register(super::subscription());
     let mut query = Object::new("Query")
         .field(predicates(&shape))
         .field(super::events::cursor_field())
-        .field(ask_datalog(shape.clone()));
+        .field(ask_datalog(shape.clone()))
+        .field(super::search::field());
     for pred in &shape.vocab.0 {
         let pick = if pred.places.len() == 1 {
             Pick::Column(0)
