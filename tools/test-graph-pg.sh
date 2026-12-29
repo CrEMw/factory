@@ -28,7 +28,7 @@ cd "$(dirname "$0")/.."
 name="hub-graph-pg-$$"
 # Pinned by digest (multi-arch index of postgres:18.7); the tag is for reading only.
 image=docker.io/library/postgres:18.7@sha256:c699303802144847d238196173655dbbecf7a96aeca1565f2b02eb671a1f0b6b
-trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT INT TERM
+trap 'docker rm -fv "$name" >/dev/null 2>&1 || true' EXIT INT TERM
 docker run -d --rm --name "$name" -p 127.0.0.1::5432 -e POSTGRES_PASSWORD=x -e POSTGRES_DB=hub "$image" >/dev/null
 i=0
 until docker exec "$name" pg_isready -q -U postgres -d hub 2>/dev/null; do
@@ -64,7 +64,7 @@ edge() { # src dst: insert a blocks edge between tickets by code
 actor="SELECT set_config('hub.actor', 'user:test', true), set_config('hub.actor_kind', 'human', true);"
 out1="$(mktemp)"
 out2="$(mktemp)"
-trap 'docker rm -f "$name" >/dev/null 2>&1 || true; rm -f "$out1" "$out2"' EXIT INT TERM
+trap 'docker rm -fv "$name" >/dev/null 2>&1 || true; rm -f "$out1" "$out2"' EXIT INT TERM
 
 # 1. Two parallel inserts: the second waits for the lock and sees the first one's commit.
 { echo "BEGIN; $actor"; edge a b; echo "SELECT pg_sleep(3); COMMIT;"; } | psql_ >"$out1" 2>&1 &
@@ -140,7 +140,7 @@ echo "ok: Better Auth of hub-web works as role hub_web, public.tickets is closed
 ver="$(sed -n 's/^ *"better-auth": "\([0-9.]*\)",*$/\1/p' hub-web/package.json)"
 [ -n "$ver" ] || { echo "FAIL: no better-auth version in hub-web/package.json" >&2; exit 1; }
 gen="$(mktemp -d)"
-trap 'docker rm -f "$name" >/dev/null 2>&1 || true; rm -rf "$out1" "$out2" "$gen"' EXIT INT TERM
+trap 'docker rm -fv "$name" >/dev/null 2>&1 || true; rm -rf "$out1" "$out2" "$gen"' EXIT INT TERM
 HUBDB_URI="postgres://postgres:x@127.0.0.1:$port/hub" \
   pnpm dlx "auth@$ver" generate --config hub-web/auth.cli.ts --output "$gen/hub.sql" -y >"$out2" 2>&1 || { cat "$out2" >&2; exit 1; }
 grep -q 'already up to date' "$out2" || { echo "FAIL: auth generate wants changes on the migrated base" >&2; cat "$out2" >&2; exit 1; }
