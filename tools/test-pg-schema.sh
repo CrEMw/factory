@@ -22,7 +22,7 @@ name="hub-pg-schema-$$"
 image="$(sed -n 's/^image=//p' tools/test-graph-pg.sh)"
 [ -n "$image" ] || { echo "no image= line in tools/test-graph-pg.sh" >&2; exit 2; }
 out="$(mktemp -d)"
-trap 'docker rm -f "$name" >/dev/null 2>&1 || true; rm -rf "$out"' EXIT INT TERM
+trap 'docker rm -fv "$name" >/dev/null 2>&1 || true; rm -rf "$out"' EXIT INT TERM
 docker run -d --rm --name "$name" -e POSTGRES_PASSWORD=x -e POSTGRES_DB=chain "$image" >/dev/null
 psql_() { docker exec -i "$name" psql -X -q -v ON_ERROR_STOP=1 -U postgres "$@"; }
 i=0
