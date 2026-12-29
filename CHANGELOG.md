@@ -6,6 +6,8 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-29
+
 ### Added
 
 - GraphQL `search` finds words in the tickets and documents that the caller sees, with Russian and English stemming
