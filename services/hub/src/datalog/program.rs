@@ -1142,6 +1142,11 @@ async fn write_program(
         })?;
         introduced.insert(name.into(), circle.clone());
     }
+    if let Some(name) = introduced.keys().find(|n| schema::takes_search(n)) {
+        return Err(Error::new(format!(
+            "The name {name} is reserved for search"
+        )));
+    }
     // Declared first, so the check below also sees what this program introduces.
     declare(tx, &introduced, &old, &mut vocab).await?;
     let dependencies = dependencies

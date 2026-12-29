@@ -11,6 +11,9 @@ pub(crate) use program::declare_graph;
 #[cfg(test)]
 mod graph_pg_tests;
 mod schema;
+mod search;
+#[cfg(test)]
+mod search_pg_tests;
 
 use std::{sync::Arc, time::Duration};
 
