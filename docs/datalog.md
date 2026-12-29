@@ -201,6 +201,18 @@ query @datalog {
 }
 ```
 
+`search(text: String!, kinds: [String!], limit: Int = 100)` finds words in the titles and bodies of tickets and
+documents, best match first:
+
+```graphql
+{ search(text: "invoice \"payment date\" -draft", kinds: ["ticket"]) { id kind code title rank } }
+```
+
+It is PostgreSQL full-text search with the `russian` configuration, which also stems English words. The text has the
+[`websearch_to_tsquery`](https://www.postgresql.org/docs/current/textsearch-controls.html) syntax, and title matches
+rank higher. The results are only objects that the caller's Datalog reads see. `code` is null for a document. There is
+no index, and only the first 104,857 characters of a title and body together are searched.
+
 `askDatalog` accepts the same temporary rules and final goal as `read_datalog`.
 Use standard introspection with `query @datalog { __schema { queryType { fields { name } } } }`.
 Read the cursor before waiting for a change. Subscribing to a rule also watches the facts it uses.

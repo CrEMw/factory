@@ -349,6 +349,8 @@ services/hub/src/datalog/objects.rs
 services/hub/src/datalog/pg_tests.rs
 services/hub/src/datalog/program.rs
 services/hub/src/datalog/schema.rs
+services/hub/src/datalog/search.rs
+services/hub/src/datalog/search_pg_tests.rs
 services/hub/src/delivery_graph.rs
 services/hub/src/directory_identity.rs
 services/hub/src/documents.rs
