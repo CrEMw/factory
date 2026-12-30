@@ -668,6 +668,42 @@ async fn tickets_and_links_are_written_as_facts() -> anyhow::Result<()> {
     )
     .execute(&owner)
     .await?;
+    // A new version closes only the live one of its ticket. Checking every live row runs out of time.
+    sqlx::raw_sql(
+        "begin; set local hub.actor='fixture'; set local hub.actor_kind='seed';
+         insert into plan.ticket_estimate(ticket_seq,effort_sp)
+             select seq,1 from public.tickets where project='bulk';
+         insert into plan.ticket_wsjf(ticket_seq,business_value,time_criticality,risk_opportunity)
+             select seq,1,1,1 from public.tickets where project='bulk';
+         commit; analyze;",
+    )
+    .execute(&owner)
+    .await?;
+    let ids: Vec<String> = sqlx::query_scalar(
+        "select graph.short_id(g.node_id) from graph.ticket g join public.tickets t on t.seq=g.ticket_seq
+         where t.project='bulk' order by t.seq limit 40",
+    )
+    .fetch_all(&owner)
+    .await?;
+    let plans: String = ids
+        .iter()
+        .map(|id| format!(r#"hub_effort("{id}",2). hub_delay("{id}",3,5,8)."#))
+        .collect();
+    let (status, saved) = write("alice", &plans).await;
+    assert_eq!(status, 200, "{saved}");
+    for (table, changed) in [
+        ("ticket_estimate", "effort_sp=2"),
+        ("ticket_wsjf", "risk_opportunity=8"),
+    ] {
+        let counts: (i64, i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "select count(*) filter (where v.valid_to is null), count(*) filter (where v.valid_to is not null),
+                 count(*) filter (where v.valid_to is null and {changed})
+             from plan.{table} v join public.tickets t on t.seq=v.ticket_seq where t.project='bulk'"
+        )))
+        .fetch_one(&owner)
+        .await?;
+        assert_eq!(counts, (3000, 40, 40), "{table}");
+    }
     // Two parallel appends both stay, and a retry adds nothing.
     let label = |id: &str, text: &str| {
         format!(
