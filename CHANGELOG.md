@@ -6,6 +6,15 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.27.1] - 2026-12-30
+
+### Fixed
+
+- A new version of an estimate or of the WSJF inputs closes the previous one through the index of its key. It checked
+  the right to write on every live row, so a program with a few tickets ran out of time.
+- A Datalog program that hits a limit says which one: the time of one statement, the time of the whole program or its
+  complexity. The code is logged.
+
 ## [0.27.0] - 2026-12-29
 
 ### Added

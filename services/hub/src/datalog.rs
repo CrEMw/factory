@@ -260,7 +260,14 @@ fn db_error(error: sqlx::Error) -> Error {
             return Error(StatusCode::CONFLICT, "Conflicting Datalog assertion".into());
         }
         Some("22023" | "23514") => "Invalid Datalog declaration or fact",
-        Some("57014" | "54000" | "25P04") => "Datalog query exceeded its resource limit",
+        Some(limit @ ("57014" | "25P04" | "54000")) => {
+            tracing::warn!(code = limit, "Datalog limit");
+            match limit {
+                "57014" => "One statement of the Datalog program ran out of time",
+                "25P04" => "The Datalog program ran out of time. Split it into smaller programs",
+                _ => "The Datalog program is too complex for the database",
+            }
+        }
         _ => {
             tracing::error!(?code, "Datalog database error");
             return Error(
