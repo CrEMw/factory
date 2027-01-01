@@ -1255,8 +1255,8 @@ async fn serialize(tx: &mut Tx, audience: &str) -> Result<()> {
     Ok(())
 }
 
-/// The only declaration of the seed that people write facts for.
-const NOTE: &str = "hub_note";
+/// The declarations of the seed that people write facts for.
+const OWN: [&str; 2] = ["hub_note", "hub_view"];
 
 // Owner-only seed. The source schema and all rules use the ordinary Datalog compiler.
 #[tracing::instrument(name = "datalog.declare_graph", skip_all)]
@@ -1275,7 +1275,7 @@ pub(crate) async fn declare_graph(tx: &mut Tx) -> anyhow::Result<()> {
         match stmt {
             Stmt::Decl(d) => {
                 anyhow::ensure!(
-                    d.name == NOTE || !old.get(&d.name).is_some_and(|p| p.writes),
+                    OWN.contains(&d.name.as_str()) || !old.get(&d.name).is_some_and(|p| p.writes),
                     "graph predicate already in use: {}",
                     d.name
                 );
@@ -1299,7 +1299,12 @@ pub(crate) async fn declare_graph(tx: &mut Tx) -> anyhow::Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!(e))?;
     sqlx::query("update datalog.predicate set managed=true where name=any($1) and not managed")
-        .bind(names.iter().filter(|n| **n != NOTE).collect::<Vec<_>>())
+        .bind(
+            names
+                .iter()
+                .filter(|n| !OWN.contains(n))
+                .collect::<Vec<_>>(),
+        )
         .execute(&mut **tx)
         .await?;
     let valid: bool = sqlx::query_scalar(

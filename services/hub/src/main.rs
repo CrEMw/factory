@@ -103,10 +103,11 @@ struct Ticket {
     updated_at: chrono::DateTime<chrono::Utc>,
     due_on: Option<String>,
     waiting_for: Option<String>,
+    repeat_every: Option<String>,
 }
 
 const TICKET_COLUMNS: &str = "seq, project, code, summary, status, priority, tags, body, transcript_ref, created_at, updated_at, \
-     due_on::text, waiting_for";
+     due_on::text, waiting_for, repeat_every";
 
 /// Who took a ticket into work (view ticket_holder).
 #[derive(Serialize, sqlx::FromRow)]
@@ -189,6 +190,9 @@ struct TicketPatch {
     /// The day the ticket is due, YYYY-MM-DD: no field (leave as is) or null (clear).
     #[serde(default, deserialize_with = "some_or_null")]
     due_on: Option<Option<String>>,
+    /// The next ticket after this one is done, P7D, P2W, P1M or P1Y: no field (leave as is) or null (clear).
+    #[serde(default, deserialize_with = "some_or_null")]
+    repeat_every: Option<Option<String>>,
     /// Handle of the person whose answer the ticket waits for: no field (leave as is) or null (clear).
     #[serde(default, deserialize_with = "some_or_null")]
     waiting_for: Option<Option<String>>,
@@ -203,6 +207,19 @@ fn some_or_null<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<Option<String>>, D::Error> {
     Option::<String>::deserialize(d).map(Some)
+}
+
+const REPEAT_RULE: &str = "repeat: P and a number of D, W, M or Y, such as P2W";
+
+fn valid_repeat(every: &str) -> bool {
+    every
+        .strip_prefix('P')
+        .and_then(|r| r.strip_suffix(['D', 'W', 'M', 'Y']))
+        .is_some_and(|n| {
+            (1..=3).contains(&n.len())
+                && !n.starts_with('0')
+                && n.bytes().all(|b| b.is_ascii_digit())
+        })
 }
 
 const DUE_RULE: &str = "due date: a day as YYYY-MM-DD";
@@ -590,6 +607,10 @@ async fn update_ticket(
     if due.flatten().is_some_and(|d| !valid_day(d)) {
         return Err(bad(DUE_RULE));
     }
+    let repeat = patch.repeat_every.as_ref().map(|r| non_empty(r.as_deref()));
+    if repeat.flatten().is_some_and(|r| !valid_repeat(r)) {
+        return Err(bad(REPEAT_RULE));
+    }
     let waiting = patch.waiting_for.as_ref().map(|w| non_empty(w.as_deref()));
     let tags: Option<Vec<&str>> = patch
         .tags
@@ -622,7 +643,8 @@ async fn update_ticket(
             body = coalesce($5, body), priority = case when $6 then $7 else priority end, \
             tags = coalesce($8, tags), updated_at = now(), \
             due_on = case when $10 then $11::date else due_on end, \
-            waiting_for = case when $12 then $13 else waiting_for end \
+            waiting_for = case when $12 then $13 else waiting_for end, \
+            repeat_every = case when $14 then $15 else repeat_every end \
          where code = $1 and ($9::timestamptz is null or updated_at = $9) returning {TICKET_COLUMNS}"
     )))
     .bind(&code)
@@ -638,6 +660,8 @@ async fn update_ticket(
     .bind(due.flatten())
     .bind(waiting.is_some())
     .bind(waiting.flatten())
+    .bind(repeat.is_some())
+    .bind(repeat.flatten())
     .fetch_optional(&mut *tx)
     .instrument(telemetry::db_span("update ticket"))
     .await
@@ -852,7 +876,9 @@ fn legacy_api() -> Router<PgPool> {
         .route("/api/projects", get(list_projects))
         .route("/api/ticket-page", get(query::get_ticket_page))
         .route("/api/ticket-stats", get(query::get_ticket_stats))
+        .route("/api/ticket-weeks", get(query::get_ticket_weeks))
         .route("/api/document-page", get(query::get_document_page))
+        .route("/api/document-check", post(documents::check_document))
         .route("/api/documents", get(list_documents))
         // The static sync path takes precedence over the {*path} template: documents live under docs/, no sync path among them.
         .route(

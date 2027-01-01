@@ -2,6 +2,13 @@
 import type { Messages } from '#lib/i18n/types';
 
 export default {
+  'docs.list.freshNav': 'Not checked for long',
+  'docs.list.stale': 'not checked for {n} days',
+  'docs.list.colFresh': 'Changed or checked',
+  'docs.doc.changed': 'changed {date}',
+  'docs.doc.checked': 'checked {date} by {person}',
+  'docs.doc.check': 'Still right',
+  'docs.doc.checkSaved': 'Noted',
   'docs.list.title': 'Documents',
   'docs.list.repoNav': 'Repository',
   'docs.list.allRepos': 'All repositories',

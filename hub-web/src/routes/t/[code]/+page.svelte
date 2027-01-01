@@ -33,6 +33,14 @@
   const stated = (c: NonNullable<NonNullable<(typeof history)[number]['meta']>['claim']>) =>
     [c.model, c.effort, c.ultracode ? 'ultracode' : undefined, c.session].filter(Boolean).join(' · ');
   const keep = () => ({ update }: { update: (o?: { reset?: boolean }) => Promise<void> }) => update({ reset: false });
+  const REPEATS = [
+    ['P1D', t('tickets.repeat.day')],
+    ['P1W', t('tickets.repeat.week')],
+    ['P2W', t('tickets.repeat.twoWeeks')],
+    ['P1M', t('tickets.repeat.month')],
+    ['P3M', t('tickets.repeat.quarter')],
+    ['P1Y', t('tickets.repeat.year')]
+  ];
 </script>
 
 <svelte:head><title>{ticket.code}: {ticket.summary} · {data.hubName}</title></svelte:head>
@@ -40,6 +48,7 @@
 <main>
   <p class="crumbs">
     <a href="/?project={encodeURIComponent(ticket.project)}">{ticket.project}</a> / <code>{ticket.code}</code>
+    · <a href="/?new={encodeURIComponent(ticket.code)}#new">{t('tickets.ticket.again')}</a>
     · <a href="/meetings?ticket={encodeURIComponent(ticket.code)}">{t('meetings.ticketNavigation')}</a>
   </p>
   <h1>{ticket.summary}</h1>
@@ -49,10 +58,11 @@
     <span class="muted">{t('tickets.ticket.meta', { seq: ticket.seq, created: when.format(new Date(ticket.created_at)), updated: when.format(new Date(ticket.updated_at)) })}</span>
   </p>
   {#if ticket.tags.length}<p class="tag">{ticket.tags.join(' · ')}</p>{/if}
-  {#if ticket.waiting_for || ticket.due_on || ticket.holder}
+  {#if ticket.waiting_for || ticket.due_on || ticket.repeat_every || ticket.holder}
     <p class="meta small">
       {#if ticket.waiting_for}<a class="tag" href="/?waiting={encodeURIComponent(ticket.waiting_for)}&view=list">{t('tickets.index.waitsFor', { person: ticket.waiting_for })}</a>{/if}
       {#if ticket.due_on}<span class="tag">{t('tickets.index.due', { day: ticket.due_on })}</span>{/if}
+      {#if ticket.repeat_every}<span class="tag">{t('tickets.ticket.repeats', { every: REPEATS.find(([every]) => every === ticket.repeat_every)?.[1] ?? ticket.repeat_every })}</span>{/if}
       {#if ticket.holder}
         <span>{t('tickets.index.heldBy', { person: authorText(ticket.holder.holder), since: when.format(new Date(ticket.holder.since)) })}</span>
         {#if ticket.holder.session}<span>{t('tickets.ticket.session')} <code>{ticket.holder.session}</code></span>{/if}
@@ -134,7 +144,15 @@
         >
         <input type="hidden" name="due_on_was" value={ticket.due_on ?? ''} />
         <input type="hidden" name="waiting_for_was" value={ticket.waiting_for ?? ''} />
+        <input type="hidden" name="repeat_every_was" value={ticket.repeat_every ?? ''} />
         <label>{t('tickets.field.due')} <input name="due_on" type="date" min="2000-01-01" max="2100-12-31" value={ticket.due_on ?? ''} /></label>
+        <label title={t('tickets.ticket.repeatHint')}
+          >{t('tickets.field.repeat')} <select name="repeat_every" value={ticket.repeat_every ?? ''}>
+            <option value="">—</option>
+            {#each REPEATS as [every, name] (every)}<option value={every}>{name}</option>{/each}
+            {#if ticket.repeat_every && !REPEATS.some(([every]) => every === ticket.repeat_every)}<option>{ticket.repeat_every}</option>{/if}
+          </select></label
+        >
         {#if data.fields}
           <label title={t('tickets.ticket.waitingHint')}
             >{t('tickets.field.waiting')} <select name="waiting_for" value={ticket.waiting_for ?? ''}>
@@ -182,6 +200,30 @@
           </form>
         {/if}
       </section>
+
+      {#if data.own.length}
+        <section class="card fields">
+          <h2>{t('tickets.own.title')}</h2>
+          <form method="POST" action="?/own" use:enhance={keep}>
+            {#each data.own as f (f.name)}
+              {@const text = f.values.join('\n')}
+              <input type="hidden" name="{f.name}_was" value={JSON.stringify(f.values)} />
+              <label
+                >{f.name.replace(/^[^_]+_/, '').replaceAll('_', ' ')}
+                {#if !f.one || f.type === 'string'}
+                  <textarea name={f.name} rows={Math.min(6, text.split('\n').length + (f.one ? 0 : 1))} value={text} title={f.one ? undefined : t('tickets.own.lines')}></textarea>
+                {:else if f.type === 'boolean'}
+                  <select name={f.name} value={text}><option value="">—</option><option value="true">{t('tickets.own.yes')}</option><option value="false">{t('tickets.own.no')}</option></select>
+                {:else}
+                  <input name={f.name} type={f.type} step="any" value={text} />
+                {/if}
+              </label>
+            {/each}
+            <button>{t('tickets.common.save')}</button>
+            {#if form?.ownMessage}<p role="alert">{form.ownMessage}</p>{:else if form?.ownSaved}<p class="muted" role="status">{t('tickets.common.saved')}</p>{/if}
+          </form>
+        </section>
+      {/if}
 
       <section class="card plan">
         <h2>{t('tickets.estimate.title')}</h2>
@@ -436,6 +478,10 @@
     gap: 6px;
     align-items: baseline;
     overflow-wrap: anywhere;
+  }
+  .check input {
+    flex: none;
+    width: auto;
   }
   .links h2 {
     margin: 0;

@@ -15,20 +15,28 @@ import {
   type TicketItem,
   type TicketPage,
   type TicketRow,
-  type TicketStats
+  type Ticket,
+  type TicketStats,
+  type TicketWeek
 } from '#lib/server/hub';
+import { isMonth, monthDays } from '#lib/month';
+import { removeProgram, savedViews, saveProgram } from '#lib/server/saved-views';
 import { ticketFilters, ticketQuery } from '#lib/server/ticket-filters';
+import { parseTags } from '#lib/tags';
 import { t } from '#lib/i18n/index';
 
-const VIEWS = ['board', 'prio', 'list'] as const;
+const VIEWS = ['board', 'prio', 'list', 'month'] as const;
 type View = (typeof VIEWS)[number];
 const PAGE = 100;
 /** The board shows only the latest closed tickets: otherwise the done column is almost the whole archive. */
 const DONE_ON_BOARD = 20;
 const ACTIVE_CAP = 500;
+/** A ticket with this tag is a template: the form for a new ticket offers it. */
+const TEMPLATE = 'template';
 
-// View and filters live in the URL: ?view=board|prio|list, ?project, ?status (list), ?priority,
+// View and filters live in the URL: ?view=board|prio|list|month, ?project, ?status (list), ?priority,
 // ?tag, ?q, ?assignee (handle or none), ?component (slug), ?ready, ?waiting, ?holder, ?overdue, ?quiet (days), ?sort, ?offset. hub filters and counts, the page gets only what is shown.
+// The month view has ?month (YYYY-MM). ?new=<code> fills the form for a new ticket from this one.
 // ?t=<code> is the old Roadmap link to a ticket.
 export const load: PageServerLoad = async ({ fetch, url, locals }) => {
   const actor = formActor(locals);
@@ -51,17 +59,27 @@ export const load: PageServerLoad = async ({ fetch, url, locals }) => {
           page({ status: 'done', sort: 'updated', limit: DONE_ON_BOARD })
         ])
       : null;
-  const [list, stats, projects, people, components] = await Promise.all([
+  const asked = sp.get('month') ?? '';
+  const month = isMonth(asked) ? asked : new Date().toLocaleDateString('sv').slice(0, 7);
+  const days = monthDays(month);
+  const from = sp.get('new')?.trim();
+  const [list, stats, projects, people, components, saved, templates, draft, weeks] = await Promise.all([
     view === 'board'
       ? null
       : view === 'prio'
         ? page({ status: f.status, sort: 'prio', limit: ACTIVE_CAP, ...ready })
+        : view === 'month'
+          ? page({ status: f.status, sort: 'prio', limit: ACTIVE_CAP, due_from: days.first, due_to: days.last, ...ready })
         : page({ status: f.status, sort: f.sort, limit: PAGE, offset: f.offset, ...ready }),
     getJson<TicketStats>(fetch, `/api/ticket-stats?${statsQuery}`, actor),
     getJson<ProjectCount[]>(fetch, '/api/projects', actor),
     // Assignee and component filters: the page works without them (hub rollout, failure).
     getOptionalJson<Person[]>(fetch, '/api/people', actor),
-    getOptionalJson<Component[]>(fetch, '/api/components', actor)
+    getOptionalJson<Component[]>(fetch, '/api/components', actor),
+    savedViews(fetch, actor),
+    getOptionalJson<TicketPage>(fetch, `/api/ticket-page?tag=${TEMPLATE}&status=all&limit=${PAGE}`, actor),
+    from ? getOptionalJson<Ticket>(fetch, `/api/tickets/${encodeURIComponent(from)}`, actor) : null,
+    view === 'month' ? getOptionalJson<TicketWeek[]>(fetch, `/api/ticket-weeks?${new URLSearchParams(f.project ? { project: f.project } : {})}`, actor) : null
   ]);
   return {
     view,
@@ -72,10 +90,24 @@ export const load: PageServerLoad = async ({ fetch, url, locals }) => {
     list,
     stats,
     projects,
+    saved,
+    templates: typeof templates === 'string' ? [] : templates.items.map(({ code, summary }) => ({ code, summary })),
+    draft:
+      draft && typeof draft !== 'string'
+        ? { code: draft.code, project: draft.project, priority: draft.priority, summary: draft.summary, body: draft.body, tags: draft.tags.filter((tag) => tag !== TEMPLATE) }
+        : null,
+    month: view === 'month' ? { month, ...days, stats: typeof weeks === 'string' ? null : weeks } : null,
     people: typeof people === 'string' ? [] : people.filter((p) => !p.retired),
     components: typeof components === 'string' ? [] : components.filter((c) => !c.retired)
   };
 };
+
+async function writeView(fetch: typeof globalThis.fetch, locals: App.Locals, program: string, done: { viewSaved?: boolean }) {
+  const res = await sendJson(fetch, 'POST', '/api/datalog/write', { program }, formActor(locals));
+  if (!res.ok) return fail(res.status, { message: await refused('POST /api/datalog/write', res) });
+  await res.body?.cancel();
+  return done;
+}
 
 export const actions: Actions = {
   create: async ({ request, fetch, locals }) => {
@@ -85,11 +117,24 @@ export const actions: Actions = {
       project: form.get('project'),
       summary: form.get('summary'),
       body: formText(form.get('body')),
-      priority: priority || null
+      priority: priority || null,
+      tags: parseTags(formText(form.get('tags')))
     }, formActor(locals));
     if (!res.ok) return fail(res.status, { message: await refused('POST /api/tickets', res), create: true });
     const ticket = (await res.json()) as TicketRow;
     redirect(303, `/t/${encodeURIComponent(ticket.code)}`);
+  },
+  // A saved view is a fact of its author, or of a circle when the form names one.
+  saveView: async ({ request, fetch, url, locals }) => {
+    const form = await request.formData();
+    const program = saveProgram(formText(form.get('name')), url.search, formText(form.get('circle')));
+    if (!program) return fail(400, { message: t('tickets.views.need') });
+    return writeView(fetch, locals, program, { viewSaved: true });
+  },
+  removeView: async ({ request, fetch, locals }) => {
+    const form = await request.formData();
+    const [name, query, circle] = ['name', 'query', 'circle'].map((key) => formText(form.get(key)));
+    return writeView(fetch, locals, removeProgram({ name, query, circle }), {});
   },
   // Status change from the board (drag and drop) and from the list (dropdown).
   status: async ({ request, fetch, locals }) => {
