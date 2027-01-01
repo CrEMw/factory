@@ -503,6 +503,13 @@ export const ru = {
   'tickets.components.error.bad': 'Нужны slug (латиница, цифры, дефис) и название.',
   'tickets.components.error.exists': 'Компонент {slug} уже есть.',
   // docs
+  'docs.list.freshNav': 'Давно не проверяли',
+  'docs.list.stale': 'не проверяли {n} дн.',
+  'docs.list.colFresh': 'Изменён или проверен',
+  'docs.doc.changed': 'изменён {date}',
+  'docs.doc.checked': 'проверен {date}, {person}',
+  'docs.doc.check': 'Ещё верно',
+  'docs.doc.checkSaved': 'Отмечено',
   'docs.list.title': 'Документы',
   'docs.list.repoNav': 'Репа',
   'docs.list.allRepos': 'Все репы',

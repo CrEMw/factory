@@ -878,6 +878,7 @@ fn legacy_api() -> Router<PgPool> {
         .route("/api/ticket-stats", get(query::get_ticket_stats))
         .route("/api/ticket-weeks", get(query::get_ticket_weeks))
         .route("/api/document-page", get(query::get_document_page))
+        .route("/api/document-check", post(documents::check_document))
         .route("/api/documents", get(list_documents))
         // The static sync path takes precedence over the {*path} template: documents live under docs/, no sync path among them.
         .route(

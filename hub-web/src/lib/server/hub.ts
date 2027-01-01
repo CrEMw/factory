@@ -89,6 +89,8 @@ export type DocumentRow = {
   title: string;
   created_at: string;
   retired_at: string | null;
+  /** The last change or check. Missing in an older hub. */
+  fresh_at?: string;
   tickets: number;
 };
 export type TicketRef = { code: string; project: string; summary: string; status: string; rel: string };
@@ -126,11 +128,14 @@ export type DocumentLink = {
   role: string;
   retired: boolean;
 };
-export type Document = Omit<DocumentRow, 'tickets'> & {
+export type Document = Omit<DocumentRow, 'tickets' | 'fresh_at'> & {
   body: string;
   sha256: string;
   source_revision: string | null;
   synced_at: string;
+  /** Who last said that the document is still right. Missing in an older hub. */
+  checked_at?: string | null;
+  checked_by?: string | null;
   /** Project from the repo registry (in_project edge). */
   project?: string | null;
   /** Missing in an older hub. */

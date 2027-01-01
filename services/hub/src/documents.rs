@@ -217,6 +217,9 @@ pub struct Document {
     created_at: chrono::DateTime<chrono::Utc>,
     synced_at: chrono::DateTime<chrono::Utc>,
     retired_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// When a person or an agent last said that the document is still right, and who.
+    checked_at: Option<chrono::DateTime<chrono::Utc>>,
+    checked_by: Option<String>,
 }
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -257,6 +260,37 @@ pub struct DocumentQuery {
     repo: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Check {
+    repo: String,
+    path: String,
+}
+
+/// POST /api/document-check: the document is still right today.
+pub async fn check_document(
+    State(db): State<PgPool>,
+    actor: tx::Actor,
+    Json(check): Json<Check>,
+) -> Result<StatusCode, AppError> {
+    let mut tx = tx::begin_graph(&db, &actor).await?;
+    let known = sqlx::query(
+        "insert into document_check (repo, path) select repo, path from documents \
+         where repo = $1 and path = $2 and retired_at is null",
+    )
+    .bind(&check.repo)
+    .bind(&check.path)
+    .execute(&mut *tx)
+    .instrument(telemetry::db_span("check document"))
+    .await
+    .map_err(|e| crate::graph::db_error(e, "check document"))?;
+    if known.rows_affected() == 0 {
+        return Err(AppError::Client(StatusCode::NOT_FOUND, "no such document"));
+    }
+    tx.commit().await.context("commit document check")?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub async fn get_document(
     State(db): State<PgPool>,
     actor: tx::Actor,
@@ -267,8 +301,11 @@ pub async fn get_document(
     let repo = resolve_repo(q.repo.as_deref(), DEFAULT_REPO.as_deref())?;
     let mut tx = tx::begin_graph(&db, &actor).await?;
     let document: Option<Document> = sqlx::query_as(
-        "select repo, path, role, title, body, sha256, source_revision, created_at, synced_at, retired_at \
-         from documents where repo = $1 and path = $2",
+        "select d.repo, d.path, role, title, body, sha256, source_revision, created_at, synced_at, retired_at, \
+                c.at as checked_at, c.actor as checked_by \
+         from documents d left join lateral (select at, actor from document_check c \
+              where (c.repo, c.path) = (d.repo, d.path) order by at desc limit 1) c on true \
+         where d.repo = $1 and d.path = $2",
     )
     .bind(repo)
     .bind(&path)

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { enhance } from '$app/forms';
   import { documentHref } from '#lib/document-url';
+  import { authorText } from '#lib/history';
   import { dateFormat, t, type Key } from '#lib/i18n/index';
 
   let { data, form } = $props();
@@ -35,7 +36,15 @@
     {t('docs.doc.created', { date: when.format(new Date(d.created_at)) })}
     {#if d.source_revision}· {t('docs.doc.revision')} <code>{d.source_revision.slice(0, 10)}</code>{/if}
     {#if d.retired_at}· {t('docs.doc.retired', { date: when.format(new Date(d.retired_at)) })}{/if}
+    · {t('docs.doc.changed', { date: when.format(new Date(d.synced_at)) })}
+    {#if d.checked_at}· {t('docs.doc.checked', { date: when.format(new Date(d.checked_at)), person: authorText(d.checked_by ?? '') })}{/if}
   </p>
+  {#if !d.retired_at}
+    <form class="check" method="POST" action={action('check')} use:enhance={keep}>
+      <button class="secondary">{t('docs.doc.check')}</button>
+      {#if form?.checkMessage}<span role="alert">{form.checkMessage}</span>{:else if form?.checked}<span class="muted" role="status">{t('docs.doc.checkSaved')}</span>{/if}
+    </form>
+  {/if}
 
   {#if d.project}
     <section class="card tickets">
@@ -98,6 +107,13 @@
 </main>
 
 <style>
+  .check {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 16px;
+  }
   .crumbs {
     margin: 12px 0 4px;
     color: var(--muted);

@@ -24,7 +24,8 @@ use crate::{
     telemetry, tx, valid_priority, valid_project, valid_status,
 };
 
-pub const MAX_LIMIT: i64 = 500;
+pub const MAX_DAYS: i32 = 3650;
+const MAX_LIMIT: i64 = 500;
 pub const DEFAULT_LIMIT: i64 = 100;
 
 #[derive(Deserialize, Default)]
@@ -182,7 +183,7 @@ pub fn parse(q: &PageQuery) -> Result<(Filters, Sort, i64, i64), AppError> {
         d => Ok(d.map(str::to_owned)),
     };
     let (due_from, due_to) = (day(&q.due_from)?, day(&q.due_to)?);
-    if q.quiet.is_some_and(|days| !(1..=3650).contains(&days)) {
+    if q.quiet.is_some_and(|days| !(1..=MAX_DAYS).contains(&days)) {
         return Err(bad("quiet: 1 to 3650 days"));
     }
     let assignee = match non_empty(q.assignee.as_deref()).map(str::to_lowercase) {
@@ -593,6 +594,8 @@ pub struct DocQuery {
     pub repo: Option<String>,
     /// true: retired documents too (only live ones by default).
     pub include_retired: Option<String>,
+    /// Only documents that nobody changed or checked for so many days, the oldest first.
+    pub stale: Option<i32>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
 }
@@ -605,6 +608,8 @@ pub struct DocumentItem {
     pub title: String,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub retired_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The last change of the text or the last check, whichever is later.
+    pub fresh_at: chrono::DateTime<chrono::Utc>,
     pub tickets: i64,
 }
 
@@ -660,6 +665,13 @@ fn flag(v: Option<&str>) -> Result<bool, AppError> {
     }
 }
 
+/// A text that changed is as fresh as one that a person checked.
+macro_rules! fresh_at {
+    () => {
+        "greatest(d.synced_at, (select max(c.at) from document_check c where (c.repo, c.path) = (d.repo, d.path)))"
+    };
+}
+
 pub async fn get_document_page(
     State(db): State<PgPool>,
     actor: tx::Actor,
@@ -683,8 +695,20 @@ pub async fn get_document_page(
     if offset < 0 {
         return Err(bad("offset: 0 or more"));
     }
+    if q.stale.is_some_and(|days| !(1..=MAX_DAYS).contains(&days)) {
+        return Err(bad("stale: 1 to 3650 days"));
+    }
     let filter = |b: &mut QueryBuilder<Postgres>, with_role: bool| {
         b.push(" where true");
+        if let Some(days) = q.stale {
+            b.push(concat!(
+                " and ",
+                fresh_at!(),
+                " < now() - make_interval(days => "
+            ))
+            .push_bind(days)
+            .push(")");
+        }
         if with_role && let Some(r) = &role {
             b.push(" and d.role = ").push_bind(r.clone());
         }
@@ -717,17 +741,24 @@ pub async fn get_document_page(
         .instrument(telemetry::db_span("count documents"))
         .await
         .context("count documents")?;
-    let mut rows = QueryBuilder::new(
-        "select d.repo, d.path, d.role, d.title, d.created_at, d.retired_at, \
+    let mut rows = QueryBuilder::new(concat!(
+        "select d.repo, d.path, d.role, d.title, d.created_at, d.retired_at, ",
+        fresh_at!(),
+        " as fresh_at, \
                 (select count(*) from ticket_documents l \
                   where l.repo = d.repo and l.path = d.path and l.valid_to is null) as tickets \
-         from documents d",
-    );
+         from documents d"
+    ));
     filter(&mut rows, true);
-    rows.push(" order by d.created_at desc, d.repo, d.path limit ")
-        .push_bind(limit)
-        .push(" offset ")
-        .push_bind(offset);
+    // The list of stale documents begins with the oldest.
+    rows.push(if q.stale.is_some() {
+        " order by fresh_at, d.repo, d.path limit "
+    } else {
+        " order by d.created_at desc, d.repo, d.path limit "
+    })
+    .push_bind(limit)
+    .push(" offset ")
+    .push_bind(offset);
     let items = rows
         .build_query_as()
         .fetch_all(&mut *tx)

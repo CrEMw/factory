@@ -544,6 +544,37 @@ async fn domain_routes_follow_circle_grants() {
         "{page}"
     );
 
+    // A document that nobody changed for a year is stale until someone who writes in its circle checks it (migration 1062).
+    let document = page["items"][0].clone();
+    sqlx::query("update public.documents set synced_at = now() - interval '1 year' where repo = $1 and path = $2")
+        .bind(document["repo"].as_str())
+        .bind(document["path"].as_str())
+        .execute(&owner)
+        .await
+        .unwrap();
+    let stale = || async {
+        let path = "/api/document-page?stale=90";
+        ok(&hub, "carol", "human", "GET", path, Value::Null).await["total"].clone()
+    };
+    assert_eq!(stale().await, 1);
+    let check = json!({"repo": document["repo"], "path": document["path"]});
+    for (user, kind, body, want) in [
+        ("bob", "agent", &check, StatusCode::FORBIDDEN),
+        ("mallory", "human", &check, StatusCode::FORBIDDEN),
+        (
+            "carol",
+            "human",
+            &json!({"repo": "a/b", "path": "none.md"}),
+            StatusCode::NOT_FOUND,
+        ),
+        ("carol", "human", &check, StatusCode::NO_CONTENT),
+    ] {
+        let path = "/api/document-check";
+        let (status, out) = call(&hub, user, kind, "POST", path, body.clone()).await;
+        assert_eq!(status, want, "{user}: {out}");
+    }
+    assert_eq!(stale().await, 0);
+
     // People and components: a writer of the home circle creates them; an agent, a reader without canWrite and an
     // actor outside the circle are refused.
     ok(

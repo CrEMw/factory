@@ -33,6 +33,16 @@ async function edgeError(res: Response): Promise<string> {
 // A link proposed by topic (state proposed): a person confirms or rejects it. Sync from git does not
 // re-create a rejected one.
 export const actions: Actions = {
+  // The document is still right today.
+  check: async ({ fetch, params, url, locals }) => {
+    const actor = formActor(locals);
+    if (!actor) return fail(401, { checkMessage: needSession() });
+    const qs = url.searchParams.get('repo') ? `?repo=${encodeURIComponent(url.searchParams.get('repo')!)}` : '';
+    const { repo, path } = await getJson<Document>(fetch, `/api/documents/${params.path.split('/').map(encodeURIComponent).join('/')}${qs}`, actor);
+    const res = await sendJson(fetch, 'POST', '/api/document-check', { repo, path }, actor);
+    if (!res.ok) return fail(res.status, { checkMessage: await edgeError(res) });
+    return { checked: true };
+  },
   confirm: async ({ request, fetch, locals }) => {
     const actor = formActor(locals);
     if (!actor) return fail(401, { linkMessage: needSession() });

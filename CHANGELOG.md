@@ -16,6 +16,10 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 - A ticket repeats: `hub_repeat(T,"P1M")` or the field on its page. When it is done, the next one is created with the next date,
   the same people, components and circle. There is never more than one open. Migration 1061.
 - A ticket with the tag `template` is offered in the form for a new ticket, and any ticket has the link "new ticket like this".
+- Fields that an installation declares for its tickets, such as `decl severity(ticket: hub_node, level: string)@"team" one`, show on
+  the page of a ticket and change there, with a check of their type.
+- The document list shows documents that nobody changed or checked for 30, 90 or 180 days, and a document has the button Still right.
+  In the API it is `stale` of `/api/document-page` and `POST /api/document-check`. Migration 1062.
 
 ## [0.30.0] - 2027-01-01
 
