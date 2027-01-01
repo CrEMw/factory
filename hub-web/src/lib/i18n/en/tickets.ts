@@ -154,6 +154,8 @@ export default {
   'tickets.inbox.intro': 'New assignments to you, mentions, comments and status changes of your tickets.',
   'tickets.inbox.none': 'Nothing here yet.',
   'tickets.inbox.failed': 'The inbox failed to load: hub returned an error. Reload the page later.',
+  'tickets.inbox.missing': 'The inbox will appear once it is rolled out in hub.',
+  'tickets.inbox.notRead': 'Not marked: the hub did not answer. Try again.',
   'tickets.inbox.needSession': 'Sign in to see your inbox.',
   'tickets.inbox.readAll': 'Mark all as read',
   'tickets.inbox.unread': 'new',

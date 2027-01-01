@@ -70,17 +70,18 @@ CREATE FUNCTION public.ticket_comment_log() RETURNS trigger
     LANGUAGE plpgsql SET search_path TO 'pg_catalog', 'pg_temp' AS $$
 DECLARE
     v_who text[] := public.hub_actor();
-    v_seq bigint := CASE TG_OP WHEN 'DELETE' THEN OLD.ticket_seq ELSE NEW.ticket_seq END;
 BEGIN
     INSERT INTO public.ticket_change(ticket_seq, field, old, new, actor, actor_kind)
-    VALUES (v_seq, 'comment', CASE TG_OP WHEN 'DELETE' THEN to_jsonb(OLD.id) END,
+    VALUES (CASE TG_OP WHEN 'DELETE' THEN OLD.ticket_seq ELSE NEW.ticket_seq END, 'comment', CASE TG_OP WHEN 'DELETE' THEN to_jsonb(OLD.id) END,
             CASE TG_OP WHEN 'INSERT' THEN to_jsonb(NEW.id) END, v_who[1], v_who[2]);
-    UPDATE public.tickets SET updated_at = now() WHERE seq = v_seq; -- wakes the change feed
     RETURN NULL;
 END;
 $$;
 CREATE TRIGGER ticket_comment_log AFTER INSERT OR DELETE ON public.ticket_comment
     FOR EACH ROW EXECUTE FUNCTION public.ticket_comment_log();
+-- Wakes the subscriptions. The ticket itself stays unchanged, so an open edit of it is not refused.
+CREATE TRIGGER record_comment_event AFTER INSERT ON public.ticket_change
+    FOR EACH ROW WHEN (NEW.field = 'comment') EXECUTE FUNCTION plan.record_ticket_event();
 
 CREATE VIEW datalog.hub_comment WITH (security_invoker = true) AS
 SELECT DISTINCT o.ref AS c0, to_jsonb(c.text) AS c1, o.writer_circle, o.private_owner

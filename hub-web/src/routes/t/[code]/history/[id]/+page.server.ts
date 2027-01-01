@@ -2,7 +2,7 @@
 import { error, fail, redirect } from '@sveltejs/kit';
 import type { Actions, PageServerLoad } from './$types';
 import { formActor, formText, getJson, getOptionalJson, refused, sendJson, type TextChange, type Ticket } from '#lib/server/hub';
-import { textDiff } from '#lib/server/text-diff';
+import { textDiff, textVersion } from '#lib/server/text-diff';
 import { t } from '#lib/i18n/index';
 
 const paths = ({ code, id }: { code: string; id: string }) => {
@@ -19,7 +19,7 @@ export const load: PageServerLoad = async ({ fetch, params, locals }) => {
   return {
     code: ticket.code,
     summary: ticket.summary,
-    updatedAt: ticket.updated_at,
+    version: textVersion(ticket),
     at,
     author,
     before: after === null ? before : null,
@@ -29,16 +29,21 @@ export const load: PageServerLoad = async ({ fetch, params, locals }) => {
 };
 
 export const actions: Actions = {
-  // The text comes from the hub again, not from the form. if_updated_at: the ticket is still the one that was on the page.
+  // The text comes from the hub again, not from the form. Refused when the texts of the ticket are no longer the ones that
+  // were on the page; if_updated_at closes the gap between this check and the write.
   default: async ({ request, fetch, params, locals }) => {
     const actor = formActor(locals);
     const path = paths(params);
-    const change = await getOptionalJson<TextChange>(fetch, path.change, actor);
-    const res =
-      typeof change === 'string'
-        ? null
-        : await sendJson(fetch, 'PATCH', path.ticket, { body: change.before, if_updated_at: formText((await request.formData()).get('updated_at')) }, actor).catch(() => null);
-    if (!res) return fail(502, { message: t('tickets.version.failed') });
+    const [form, now, change] = await Promise.all([
+      request.formData(),
+      getOptionalJson<Ticket>(fetch, path.ticket, actor),
+      getOptionalJson<TextChange>(fetch, path.change, actor)
+    ]);
+    const failed = () => fail(502, { message: t('tickets.version.failed') });
+    if (typeof now === 'string' || typeof change === 'string') return failed();
+    if (textVersion(now) !== formText(form.get('version'))) return fail(409, { message: t('tickets.version.changed') });
+    const res = await sendJson(fetch, 'PATCH', path.ticket, { body: change.before, if_updated_at: now.updated_at }, actor).catch(() => null);
+    if (!res) return failed();
     if (!res.ok) {
       const text = await refused('PATCH ticket text', res);
       return fail(res.status, { message: text.includes('"ticket_changed"') ? t('tickets.version.changed') : text });

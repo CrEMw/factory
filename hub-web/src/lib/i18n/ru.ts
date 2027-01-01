@@ -340,6 +340,8 @@ export const ru = {
   'tickets.inbox.intro': 'Новые назначения на вас, упоминания, комментарии и смена статуса ваших тикетов.',
   'tickets.inbox.none': 'Пока пусто.',
   'tickets.inbox.failed': 'Входящие не загрузились: хаб ответил ошибкой. Обновите страницу позже.',
+  'tickets.inbox.missing': 'Входящие появятся, когда их выкатят в хабе.',
+  'tickets.inbox.notRead': 'Не отмечено: хаб не ответил. Попробуйте ещё раз.',
   'tickets.inbox.needSession': 'Войдите, чтобы увидеть входящие.',
   'tickets.inbox.readAll': 'Отметить всё прочитанным',
   'tickets.inbox.unread': 'новое',

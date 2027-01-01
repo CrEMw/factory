@@ -32,7 +32,7 @@
 
   {#if data.restorable}
     <form method="POST" use:enhance>
-      <input type="hidden" name="updated_at" value={data.updatedAt} />
+      <input type="hidden" name="version" value={data.version} />
       <button>{t('tickets.version.restore')}</button>
     </form>
   {/if}

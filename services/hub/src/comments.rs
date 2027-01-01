@@ -31,15 +31,19 @@ async fn ticket(tx: &mut Transaction<'_, Postgres>, code: &str) -> Result<(i64, 
         .ok_or(AppError::Client(StatusCode::NOT_FOUND, "no such ticket"))
 }
 
-/// Adds a comment. Also the write of `hub_comment` in Datalog.
+/// Adds a comment. `once` is for a fact in Datalog: a repeat of the actor's own comment changes nothing.
 pub(crate) async fn add(
     tx: &mut Transaction<'_, Postgres>,
     seq: i64,
     text: &str,
+    once: bool,
 ) -> sqlx::Result<()> {
-    sqlx::query("insert into public.ticket_comment (ticket_seq, text) values ($1, $2)")
+    sqlx::query("insert into public.ticket_comment (ticket_seq, text) select $1, $2 where not ($3 and exists ( \
+           select from public.ticket_comment where ticket_seq = $1 and text = $2 and actor = current_setting('hub.actor')))",
+    )
         .bind(seq)
         .bind(text)
+        .bind(once)
         .execute(&mut **tx)
         .await
         .map(|_| ())
@@ -86,7 +90,9 @@ pub(crate) async fn create(
             "graph write not authorized",
         ));
     }
-    add(&mut tx, seq, text).await.context("insert comment")?;
+    add(&mut tx, seq, text, false)
+        .await
+        .context("insert comment")?;
     tx.commit().await.context("commit comment")?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -106,6 +112,17 @@ pub(crate) async fn withdraw(
         .context("delete comment")?
         .rows_affected();
     if gone == 0 {
+        let exists: bool = sqlx::query_scalar(
+            "select exists(select from ticket_comment where id = $1 and ticket_seq = $2)",
+        )
+        .bind(id)
+        .bind(seq)
+        .fetch_one(&mut *tx)
+        .await
+        .context("find comment")?;
+        if !exists {
+            return Err(AppError::Client(StatusCode::NOT_FOUND, "no such comment"));
+        }
         return Err(AppError::Client(
             StatusCode::FORBIDDEN,
             "only your own comment can be withdrawn",
@@ -155,12 +172,14 @@ pub(crate) async fn inbox(
 ) -> Result<Json<Value>, AppError> {
     let mut tx = tx::begin_graph(&db, &actor).await?;
     let inbox: Value = sqlx::query_scalar(
-        "with mine as materialized ( \
-           select n.id, n.reason, n.read_at is not null as read, c.at, c.new, c.actor_kind as kind, \
-                  coalesce(c.meta->>'owner', c.actor) as author, t.code, t.summary \
-           from notification n join ticket_change c on c.id = n.change_id join tickets t on t.seq = c.ticket_seq) \
-         select jsonb_build_object('unread', (select count(*) from mine where not read), 'items', \
-           (select coalesce(jsonb_agg(to_jsonb(m) order by m.id desc), '[]') from (select * from mine order by id desc limit $1) m))",
+        "select jsonb_build_object( \
+           'unread', (select count(*) from notification n join ticket_change c on c.id = n.change_id \
+             join tickets t on t.seq = c.ticket_seq where n.read_at is null), \
+           'items', (select coalesce(jsonb_agg(jsonb_build_object('id', n.id, 'reason', n.reason, \
+               'read', n.read_at is not null, 'at', c.at, 'new', c.new, 'kind', c.actor_kind, \
+               'author', coalesce(c.meta->>'owner', c.actor), 'code', t.code, 'summary', t.summary) order by n.id desc), '[]') \
+             from (select * from notification order by id desc limit $1) n \
+             join ticket_change c on c.id = n.change_id join tickets t on t.seq = c.ticket_seq))",
     )
     .bind(query.limit.unwrap_or(INBOX).clamp(0, INBOX))
     .fetch_one(&mut *tx)

@@ -172,7 +172,7 @@ async fn discussion_texts_and_inbox_follow_the_circles() {
             if status.is_success() {
                 let change = text.as_object_mut().unwrap();
                 assert!(change.remove("at").is_some());
-                assert_eq!(change.remove("author"), Some(json!("user:alice")));
+                assert_eq!(change.remove("author"), Some(json!("alice")));
             }
             (status, text)
         }
@@ -259,6 +259,10 @@ async fn discussion_texts_and_inbox_follow_the_circles() {
         StatusCode::FORBIDDEN
     );
     ok(&hub, "bob", "human", "DELETE", &id(1), Value::Null).await;
+    assert_eq!(
+        refused(&hub, "bob", "human", "DELETE", &id(1), Value::Null).await,
+        StatusCode::NOT_FOUND
+    );
 
     // The same discussion in Datalog and in both searches. Datalog names a ticket by its object ID.
     let id: String = sqlx::query_scalar(
@@ -272,8 +276,11 @@ async fn discussion_texts_and_inbox_follow_the_circles() {
         let hub = &hub;
         async move { call(hub, user, "agent", "POST", crate::datalog::WRITE_PATH, body).await }
     };
-    let (status, out) = write("bob", r#"hub_comment("$A", "From Datalog")."#).await;
-    assert_eq!(status, StatusCode::OK, "{out}");
+    // The same fact twice is one comment.
+    for _ in 0..2 {
+        let (status, out) = write("bob", r#"hub_comment("$A", "From Datalog")."#).await;
+        assert_eq!(status, StatusCode::OK, "{out}");
+    }
     let (status, _) = write("carol", r#"hub_comment("$A", "No")."#).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, _) = write("bob", r#"retract hub_comment("$A", "Payments are late")."#).await;

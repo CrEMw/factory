@@ -311,10 +311,11 @@ export async function getJson<T>(fetch: typeof globalThis.fetch, path: string, a
 export async function getOptionalJson<T>(
   fetch: typeof globalThis.fetch,
   path: string,
-  actor?: Actor
+  actor?: Actor,
+  signal?: AbortSignal
 ): Promise<T | 'missing' | 'failed'> {
   try {
-    const res = await hubFetch(fetch, path, { headers: actorHeaders(actor) });
+    const res = await hubFetch(fetch, path, { headers: actorHeaders(actor), signal });
     if (await missingRoute(res)) return 'missing';
     if (!res.ok) {
       await refused(`GET ${path}`, res);

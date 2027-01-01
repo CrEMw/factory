@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { fail } from '@sveltejs/kit';
 import type { Actions, PageServerLoad } from './$types';
 import {
@@ -18,6 +17,7 @@ import {
   type TicketLinks
 } from '#lib/server/hub';
 import { renderMarkdown } from '#lib/server/markdown';
+import { textVersion } from '#lib/server/text-diff';
 import { parseEdgeId } from '#lib/server/node-id';
 import { parseEstimate, parseWsjf } from '#lib/plan/forms';
 import type { TicketPlanFields } from '#lib/plan/types';
@@ -66,10 +66,6 @@ export const load: PageServerLoad = async ({ fetch, params, locals }) => {
     signedIn: !!locals.user
   };
 };
-
-/** What the edit form changes, as a version: a parallel change of the status or the assignee is no conflict. */
-const textVersion = ({ summary, body, tags }: Pick<Ticket, 'summary' | 'body' | 'tags'>) =>
-  createHash('sha256').update(JSON.stringify([summary, body, tags])).digest('hex');
 
 // Link from the form: select value "rel:dir". out: this ticket is src (blocks, part of, duplicate), in: the other one is src.
 const LINK_KINDS: Record<string, { rel: string; out: boolean }> = {

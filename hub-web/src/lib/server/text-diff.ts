@@ -1,4 +1,10 @@
+import { createHash } from 'node:crypto';
 import { diff } from 'node:util';
+import type { Ticket } from '#lib/server/hub';
+
+/** What the edit form changes, as a version: a parallel change of the status or the assignee is no conflict. */
+export const textVersion = ({ summary, body, tags }: Pick<Ticket, 'summary' | 'body' | 'tags'>) =>
+  createHash('sha256').update(JSON.stringify([summary, body, tags])).digest('hex');
 
 /** Unchanged lines shown around a change. */
 const CONTEXT = 3;

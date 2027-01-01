@@ -1,10 +1,15 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { enhance } from '$app/forms';
   import { authorText } from '#lib/history';
   import { dateFormat, t } from '#lib/i18n/index';
   import type { ActionData, PageData } from './$types';
 
   let { discussion, failed, signedIn, form }: { discussion: PageData['discussion']; failed: boolean; signedIn: boolean; form: ActionData } = $props();
+
+  // Kept here: the result of another form on the page must not clear what is typed.
+  let text = $state(untrack(() => form?.comment ?? ''));
+  let sending = $state(false);
 
   const when = dateFormat({ dateStyle: 'medium', timeStyle: 'short' });
 </script>
@@ -24,7 +29,7 @@
             {#if c.mine}
               <form method="POST" action="?/withdraw" use:enhance={({ cancel }) => { if (!confirm(t('tickets.comments.confirm'))) cancel(); }}>
                 <input type="hidden" name="id" value={c.id} />
-                <button class="ghost">{t('tickets.comments.withdraw')}</button>
+                <button class="withdraw">{t('tickets.comments.withdraw')}</button>
               </form>
             {/if}
           </div>
@@ -37,10 +42,20 @@
     {#if !signedIn}
       <p class="muted small">{t('tickets.comments.needSession')}</p>
     {:else if discussion.writable}
-      <form class="new" method="POST" action="?/comment" use:enhance>
-        <label>{t('tickets.comments.text')} <textarea name="text" rows="3" required value={form?.comment ?? ''}></textarea></label>
+      <form class="new" method="POST" action="?/comment"
+        use:enhance={({ cancel }) => {
+          if (sending) return cancel();
+          sending = true;
+          return async ({ result, update }) => {
+            await update({ reset: false });
+            if (result.type === 'success') text = '';
+            sending = false;
+          };
+        }}
+      >
+        <label>{t('tickets.comments.text')} <textarea name="text" rows="3" required bind:value={text}></textarea></label>
         <p class="muted small">{t('tickets.comments.hint')}</p>
-        <button>{t('tickets.comments.send')}</button>
+        <button disabled={sending}>{t('tickets.comments.send')}</button>
       </form>
     {/if}
   {/if}
@@ -78,6 +93,13 @@
   .small {
     margin: 0;
     font-size: 13px;
+  }
+  .withdraw {
+    padding: 0;
+    background: none;
+    color: var(--muted);
+    font-weight: 400;
+    text-decoration: underline;
   }
   .new {
     display: grid;

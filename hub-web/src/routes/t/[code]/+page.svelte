@@ -85,7 +85,7 @@
                   {#if e.meta?.client}<code title={t('tickets.history.client', { client: e.meta.client })}>{e.meta.client.slice(0, 8)}</code>{/if}
                 </p>
                 <ul class="small">
-                  {#each e.rows as r, j (j)}<li>{changeText(r)}{#if r.version}<span> · <a href="/t/{encodeURIComponent(ticket.code)}/history/{r.version}">{t('tickets.history.compare')}</a></span>{/if}</li>{/each}
+                  {#each e.rows as r, j (j)}<li>{changeText(r)}{#if r.version}{' · '}<a href="/t/{encodeURIComponent(ticket.code)}/history/{r.version}">{t('tickets.history.compare')}</a>{/if}</li>{/each}
                 </ul>
                 {#if e.meta?.claim?.why}<p class="small">{e.meta.claim.why}</p>{/if}
                 {#if e.meta?.claim && stated(e.meta.claim)}<p class="muted small">{t('tickets.history.stated')}: {stated(e.meta.claim)}</p>{/if}

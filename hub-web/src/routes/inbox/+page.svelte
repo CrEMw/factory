@@ -5,7 +5,7 @@
   import { dateFormat, t } from '#lib/i18n/index';
   import { refreshWhileVisible } from '#lib/live';
 
-  let { data } = $props();
+  let { data, form } = $props();
 
   const when = dateFormat({ dateStyle: 'medium', timeStyle: 'short' });
   const unread = $derived(data.inbox?.items.filter((n) => !n.read) ?? []);
@@ -23,7 +23,7 @@
   {#if !data.signedIn}
     <p>{t('tickets.inbox.needSession')}</p>
   {:else if !data.inbox}
-    <p role="alert">{t('tickets.inbox.failed')}</p>
+    <p class="muted">{t('tickets.inbox.missing')}</p>
   {:else}
     {#if unread.length}
       <form method="POST" action="?/read" use:enhance>
@@ -31,6 +31,7 @@
         <button>{t('tickets.inbox.readAll')}</button>
       </form>
     {/if}
+    {#if form?.message}<p role="alert">{form.message}</p>{/if}
     <ul class="card">
       {#each data.inbox.items as n (n.id)}
         <li class:unread={!n.read}>

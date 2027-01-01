@@ -264,7 +264,9 @@ async fn comment(tx: &mut Tx, id: &str, text: &str, retract: bool) -> Result<()>
     .map_err(db_error)?;
     let seq = seq.ok_or_else(|| Error(StatusCode::NOT_FOUND, format!("No ticket {id}")))?;
     if !retract {
-        return crate::comments::add(tx, seq, text).await.map_err(db_error);
+        return crate::comments::add(tx, seq, text, true)
+            .await
+            .map_err(db_error);
     }
     let gone = sqlx::query("delete from public.ticket_comment where ticket_seq=$1 and text=$2")
         .bind(seq)
