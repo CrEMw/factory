@@ -5,6 +5,7 @@
   import { wsjfText } from '#lib/plan/flags';
   import { dateFormat, t } from '#lib/i18n/index';
   import { changeText, groupHistory } from '#lib/history';
+  import TextEditor from './TextEditor.svelte';
 
   let { data, form } = $props();
 
@@ -59,6 +60,9 @@
       <article class="card prose">
         {#if ticket.body}{@html data.html}{:else}<p class="muted">{t('tickets.ticket.noBody')}</p>{/if}
       </article>
+
+      <!-- The page component stays on the way to another ticket; the draft must not. -->
+      {#key ticket.code}<TextEditor {ticket} version={data.textVersion} {form} />{/key}
 
       <section class="card history">
         <h2>{t('tickets.history.title')}</h2>

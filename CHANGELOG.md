@@ -6,6 +6,25 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.28.0] - 2027-01-01
+
+### Added
+
+- The ticket page edits the summary, the text and the tags. A save is refused when one of them changed meanwhile, for
+  example when an agent added to the text. `PATCH /api/tickets/{code}` takes `if_updated_at` for this.
+- The board and the lists reload every 15 seconds while the tab is visible, no card is being dragged and
+  the form of a new ticket is closed.
+- The search box of the ticket pages finds words in the text, with Russian and English stemming.
+
+### Changed
+
+- Search reads the words stored with each ticket and document (migration 1058). It split every text on each query. The
+  migration rewrites both tables once.
+
+### Security
+
+- `minimatch` 11.0.25 in the development app host (CPU use on a crafted pattern).
+
 ## [0.27.1] - 2026-12-30
 
 ### Fixed

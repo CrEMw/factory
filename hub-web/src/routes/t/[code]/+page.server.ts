@@ -1,7 +1,9 @@
+import { createHash } from 'node:crypto';
 import { fail } from '@sveltejs/kit';
 import type { Actions, PageServerLoad } from './$types';
 import {
   formActor,
+  formText,
   getJson,
   getOptionalJson,
   missingRoute,
@@ -18,6 +20,7 @@ import { renderMarkdown } from '#lib/server/markdown';
 import { parseEdgeId } from '#lib/server/node-id';
 import { parseEstimate, parseWsjf } from '#lib/plan/forms';
 import type { TicketPlanFields } from '#lib/plan/types';
+import { parseTags } from '#lib/tags';
 import { t } from '#lib/i18n/index';
 
 export const load: PageServerLoad = async ({ fetch, params, locals }) => {
@@ -52,9 +55,14 @@ export const load: PageServerLoad = async ({ fetch, params, locals }) => {
     history: typeof historyGot === 'string' ? null : historyGot,
     historyFailed: historyGot === 'failed',
     html: renderMarkdown(ticket.body),
+    textVersion: textVersion(ticket),
     signedIn: !!locals.user
   };
 };
+
+/** What the edit form changes, as a version: a parallel change of the status or the assignee is no conflict. */
+const textVersion = ({ summary, body, tags }: Pick<Ticket, 'summary' | 'body' | 'tags'>) =>
+  createHash('sha256').update(JSON.stringify([summary, body, tags])).digest('hex');
 
 // Link from the form: select value "rel:dir". out: this ticket is src (blocks, part of, duplicate), in: the other one is src.
 const LINK_KINDS: Record<string, { rel: string; out: boolean }> = {
@@ -131,6 +139,37 @@ export const actions: Actions = {
     );
     if (!res.ok) return fail(res.status, { message: await refused('PATCH ticket', res) });
     return { saved: true };
+  },
+
+  // Title, text and tags. Refused when they changed since the form was opened: an agent may have added to the text.
+  // if_updated_at closes the gap between this check and the write.
+  edit: async ({ request, fetch, params, locals }) => {
+    const form = await request.formData();
+    const edit = {
+      summary: formText(form.get('summary')),
+      body: formText(form.get('body')),
+      tags: formText(form.get('tags')),
+      version: formText(form.get('version'))
+    };
+    const actor = formActor(locals);
+    const path = `/api/tickets/${encodeURIComponent(params.code)}`;
+    const failed = () => fail(502, { editMessage: t('tickets.edit.failed'), edit });
+    const now = await getOptionalJson<Ticket>(fetch, path, actor);
+    if (typeof now === 'string') return failed();
+    if (textVersion(now) !== edit.version) return fail(409, { editMessage: t('tickets.edit.changed'), edit });
+    // Untouched tags stay as they are: one written elsewhere may have a comma.
+    const tags = edit.tags === now.tags.join(', ') ? undefined : parseTags(edit.tags);
+    const res = await sendJson(
+      fetch,
+      'PATCH',
+      path,
+      { summary: edit.summary, body: edit.body, tags, if_updated_at: now.updated_at },
+      actor
+    ).catch(() => null);
+    if (!res) return failed();
+    if (res.ok) return { editSaved: true };
+    const text = await refused('PATCH ticket text', res);
+    return fail(res.status, { editMessage: text.includes('"ticket_changed"') ? t('tickets.edit.changed') : text, edit });
   },
 
   // Assignee and components: the whole component set from the checkboxes, an empty assignee clears it.

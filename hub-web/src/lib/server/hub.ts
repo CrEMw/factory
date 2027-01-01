@@ -252,6 +252,11 @@ export async function refused(what: string, res: Response): Promise<string> {
   return text;
 }
 
+/** Text of a form field: browsers submit line breaks as CRLF, the hub keeps LF. */
+export function formText(value: FormDataEntryValue | null): string {
+  return String(value ?? '').replaceAll('\r\n', '\n');
+}
+
 export function parseHubJson(text: string, path: string, ok = true): unknown {
   const [pathname] = path.split('?', 1);
   const collection = pathname === '/api/graph' ? 'edges'

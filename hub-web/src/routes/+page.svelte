@@ -1,7 +1,9 @@
 <script lang="ts">
+  import { onMount, untrack } from 'svelte';
   import { enhance } from '$app/forms';
   import { page } from '$app/state';
   import { dateFormat, t } from '#lib/i18n/index';
+  import { refreshWhileVisible } from '#lib/live';
 
   let { data, form } = $props();
 
@@ -66,6 +68,8 @@
   let moveStatus = $state('');
   let dragging = $state<string | null>(null);
   let over = $state<string | null>(null);
+  let creating = $state(untrack(() => !!form && 'create' in form));
+  onMount(() => refreshWhileVisible(() => dragging !== null || creating));
   function drop(status: string) {
     over = null;
     if (!dragging || !moveForm) return;
@@ -298,7 +302,7 @@
     {/if}
   {/if}
 
-  <details class="card new" open={!!form && 'create' in form}>
+  <details class="card new" bind:open={creating}>
     <summary>{t('tickets.index.new')}</summary>
     <form method="POST" action="?/create" use:enhance class="create">
       <label
