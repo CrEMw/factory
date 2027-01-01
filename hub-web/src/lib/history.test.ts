@@ -25,6 +25,8 @@ test('history: one write is one event; a change in words', () => {
   );
   assert.equal(changeText(rows[0]), 'status: open → doing');
   assert.equal(changeText(rows[1]), 'text changed');
+  assert.equal(changeText(row('t', 'a', 'comment', null, 7)), 'commented');
+  assert.equal(changeText(row('t', 'a', 'comment', 7)), 'comment withdrawn');
   assert.equal(changeText(row('t', 'a', 'tags', [], ['x', 'y'])), 'tags: — → x, y');
   assert.equal(changeText(row('t', 'a', 'edge:blocks', null, { src: 'a', dst: 'b', state: 'proposed', close_reason: null })), 'link blocks: a → b, proposed');
   assert.equal(changeText(row('t', 'a', 'estimate', null, { effort_sp: 3 })), 'estimate: {"effort_sp":3}');

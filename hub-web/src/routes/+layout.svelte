@@ -17,13 +17,15 @@
   const plan = $derived(page.url.pathname.startsWith('/plan'));
   const next = $derived(page.url.pathname.startsWith('/next'));
   const backlog = $derived(page.url.pathname.startsWith('/backlog'));
-  const tickets = $derived(!docs && !meetings && !agents && !people && !components && !graph && !plan && !next && !backlog);
+  const inbox = $derived(page.url.pathname.startsWith('/inbox'));
+  const tickets = $derived(!inbox && !docs && !meetings && !agents && !people && !components && !graph && !plan && !next && !backlog);
 </script>
 
 <header class="top">
   <a class="brand" href="/">{data.hubName}</a>
   <nav aria-label={t('core.nav.label')}>
     <a href="/" aria-current={tickets ? 'page' : undefined}>{t('core.nav.tickets')}</a>
+    {#if data.unread !== null}<a href="/inbox" aria-current={inbox ? 'page' : undefined}>{t('core.nav.inbox')}{#if data.unread} <span class="unread">{data.unread}</span>{/if}</a>{/if}
     <a href="/graph" aria-current={graph ? 'page' : undefined}>{t('core.nav.graph')}</a>
     <a href="/plan" aria-current={plan ? 'page' : undefined}>{t('core.nav.plan')}</a>
     <a href="/next" aria-current={next ? 'page' : undefined}>{t('core.nav.next')}</a>
@@ -61,6 +63,14 @@
   nav a {
     color: var(--muted);
     text-decoration: none;
+  }
+  .unread {
+    padding: 0 6px;
+    border-radius: 999px;
+    background: var(--accent);
+    color: var(--accent-text);
+    font-size: 12px;
+    font-weight: 600;
   }
   nav a[aria-current='page'] {
     color: var(--text);

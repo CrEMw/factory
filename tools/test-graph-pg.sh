@@ -108,10 +108,10 @@ port="$(docker port "$name" 5432/tcp | sed -n 's/^127\.0\.0\.1:\([0-9]*\)$/\1/p'
 # One of them (src/project_graph_pg_tests.rs) checks project and membership writes on its own scoped database, another
 # (src/scoped_domain_pg_tests.rs) the domain routes under circle grants, and one
 # (src/circle_policy_seed_pg_tests.rs) the circle-policy.json seed of `hub migrate`.
-# One covers ranked search visibility.
+# One covers ranked search visibility, one the discussion, kept texts and inbox.
 # Six cover Datalog, private facts, circle ownership, handoff dispatch and the predicates of the graph, one the shared object counter.
-n=60
-[ ! -d services/hub/migrations ] || n=66
+n=61
+[ ! -d services/hub/migrations ] || n=67
 [ ! -f services/hub/src/pg_tests_chain.rs ] || n=$((n + 1))
 (cd services && HUB_TEST_DB_URI="postgres://postgres:x@127.0.0.1:$port/hub_rs" \
   cargo test --locked -q -p hub pg_tests -- --ignored --test-threads=1) >"$out2" 2>&1 || { cat "$out2" >&2; exit 1; }

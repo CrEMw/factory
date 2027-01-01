@@ -216,8 +216,21 @@ export type Actor = { kind: 'human' | 'agent'; id: string; fresh?: boolean; meta
 export type Claim = { why: string; model?: string; effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max'; ultracode?: boolean; session?: string };
 /** Provenance of a write: client and claim from hub-web, owner and owner_unbound from hub. */
 export type ActorMeta = { client?: string; claim?: Claim; owner?: string | null; owner_unbound?: boolean };
-/** A row of GET /api/tickets/{code}/history: a journal row (field, created, edge:<rel>) or an estimate or WSJF version. */
-export type HistoryRow = { at: string; field: string; old: unknown; new: unknown; actor: string; actor_kind: string; meta: ActorMeta | null };
+/** A row of GET /api/tickets/{code}/history: a journal row (field, created, edge:<rel>) or an estimate or WSJF version.
+ * `version` names a change of the text whose previous text is kept. */
+export type HistoryRow = { at: string; field: string; old: unknown; new: unknown; actor: string; actor_kind: string; meta: ActorMeta | null; version?: number | null };
+/** GET /api/tickets/{code}/history/{id}: the text before and after one change; `after` is null when it was not kept. */
+export type TextChange = { at: string; author: string; before: string; after: string | null };
+/** GET /api/tickets/{code}/comments. */
+export type Discussion = {
+  writable: boolean;
+  comments: { id: number; text: string; author: string; kind: string; at: string; mine: boolean }[];
+};
+/** GET /api/notifications, newest first. */
+export type Inbox = {
+  unread: number;
+  items: { id: number; reason: 'assigned' | 'mentioned' | 'comment' | 'status'; read: boolean; at: string; new: unknown; author: string; kind: string; code: string; summary: string }[];
+};
 
 export const FRESH_MS = 5 * 60_000;
 
@@ -316,7 +329,7 @@ export async function getOptionalJson<T>(
 
 export async function sendJson(
   fetch: typeof globalThis.fetch,
-  method: 'POST' | 'PATCH' | 'PUT',
+  method: 'POST' | 'PATCH' | 'PUT' | 'DELETE',
   path: string,
   body: unknown,
   actor?: Actor

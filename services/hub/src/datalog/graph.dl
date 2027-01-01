@@ -9,6 +9,11 @@ decl hub_body(ticket: hub_node, body: string) one.
 decl hub_priority(ticket: hub_node, priority: string) one.
 decl hub_tag(ticket: hub_node, tag: string).
 decl hub_status(ticket: hub_node, status: string) one.
+% The discussion of a ticket: hub_comment writes, hub_discussion also has the time and the author.
+decl hub_comment(ticket: hub_node, text: string).
+decl hub_discussion(ticket: hub_node, at: string, author: string, kind: string, text: string).
+% The title (summary) or text (body) before each change.
+decl hub_text_before(ticket: hub_node, field: string, at: string, author: string, text: string).
 % People write facts of this one themselves.
 decl hub_note(about: hub_node, text: string).
 decl hub_dispatch(handoff: hub_node, state: string, destination: string, circle: string).

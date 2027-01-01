@@ -6,6 +6,17 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+### Added
+
+- A ticket has a discussion on its page, in `/api/tickets/{code}/comments` and in Datalog: `hub_comment(T,Text)` writes and
+  `hub_discussion(T,At,Author,Kind,Text)` reads. Both searches find the words of comments. Whoever reads the ticket reads
+  them. The author withdraws a comment, and its text is then gone.
+- The history of a ticket keeps the previous text of each change (migration 1059). The page shows the changed lines and
+  restores the earlier text. In Datalog it is `hub_text_before(T,Field,At,Author,Text)`. Changes made before the migration have no text.
+- The inbox: a new assignment to you, `@name` in a text or a comment, a comment or a new status on a ticket that you
+  created or are assigned to, and answers after your comment. The menu shows the number of new entries. Your own changes
+  are not listed. It needs a login bound to a person.
+
 ## [0.28.0] - 2027-01-01
 
 ### Added

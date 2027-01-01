@@ -5,6 +5,7 @@
   import { wsjfText } from '#lib/plan/flags';
   import { dateFormat, t } from '#lib/i18n/index';
   import { changeText, groupHistory } from '#lib/history';
+  import Discussion from './Discussion.svelte';
   import TextEditor from './TextEditor.svelte';
 
   let { data, form } = $props();
@@ -64,6 +65,8 @@
       <!-- The page component stays on the way to another ticket; the draft must not. -->
       {#key ticket.code}<TextEditor {ticket} version={data.textVersion} {form} />{/key}
 
+      {#key ticket.code}<Discussion discussion={data.discussion} failed={data.discussionFailed} signedIn={data.signedIn} {form} />{/key}
+
       <section class="card history">
         <h2>{t('tickets.history.title')}</h2>
         {#if data.historyFailed}
@@ -82,7 +85,7 @@
                   {#if e.meta?.client}<code title={t('tickets.history.client', { client: e.meta.client })}>{e.meta.client.slice(0, 8)}</code>{/if}
                 </p>
                 <ul class="small">
-                  {#each e.rows as r, j (j)}<li>{changeText(r)}</li>{/each}
+                  {#each e.rows as r, j (j)}<li>{changeText(r)}{#if r.version}<span> · <a href="/t/{encodeURIComponent(ticket.code)}/history/{r.version}">{t('tickets.history.compare')}</a></span>{/if}</li>{/each}
                 </ul>
                 {#if e.meta?.claim?.why}<p class="small">{e.meta.claim.why}</p>{/if}
                 {#if e.meta?.claim && stated(e.meta.claim)}<p class="muted small">{t('tickets.history.stated')}: {stated(e.meta.claim)}</p>{/if}

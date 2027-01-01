@@ -207,7 +207,7 @@ fn push_where(b: &mut QueryBuilder<Postgres>, f: &Filters, skip_status: bool) {
     }
     if let Some(q) = &f.q {
         // The code is compared exactly (lowercase), the summary as a case-insensitive substring, the tag exactly, and
-        // the stored words with Russian and English stemming.
+        // the stored words of the ticket and its comments with Russian and English stemming.
         let like = format!(
             "%{}%",
             q.replace('\\', "\\\\")
@@ -222,7 +222,9 @@ fn push_where(b: &mut QueryBuilder<Postgres>, f: &Filters, skip_status: bool) {
             .push_bind(q.clone())
             .push(" = any(tags) or words @@ websearch_to_tsquery('russian', ")
             .push_bind(q.clone())
-            .push("))");
+            .push(") or seq in (select ticket_seq from ticket_comment where words @@ websearch_to_tsquery('russian', ")
+            .push_bind(q.clone())
+            .push(")))");
     }
     if f.ready {
         b.push(READY);
@@ -705,7 +707,8 @@ mod tests {
             "select 1 from tickets where true and project = $1 and status = any($2) \
              and (priority is null or priority = any($3)) and $4 = any(tags) \
              and (code = $5 or summary ilike $6 or $7 = any(tags) \
-             or words @@ websearch_to_tsquery('russian', $8))"
+             or words @@ websearch_to_tsquery('russian', $8) \
+             or seq in (select ticket_seq from ticket_comment where words @@ websearch_to_tsquery('russian', $9)))"
         );
     }
 

@@ -19,10 +19,14 @@ export function groupHistory(rows: HistoryRow[]): HistoryEvent[] {
 const value = (v: unknown): string =>
   v === null || v === undefined ? '—' : typeof v === 'string' ? v : Array.isArray(v) ? v.join(', ') || '—' : JSON.stringify(v);
 
+/** A person by handle, any other actor by its ID. */
+export const authorText = (author: string): string => (author.includes(':') ? author : `@${author}`);
+
 /** One change: `field: old → new`; the text only as changed (the journal keeps its md5); a link by its rel. */
 export function changeText(r: HistoryRow): string {
   if (r.field === 'created') return t('tickets.history.created');
   if (r.field === 'body') return t('tickets.history.bodyChanged');
+  if (r.field === 'comment') return t(r.new === null ? 'tickets.history.commentWithdrawn' : 'tickets.history.commented');
   if (r.field.startsWith('edge:')) {
     const e = (r.new ?? {}) as { src?: string; dst?: string; state?: string; close_reason?: string | null };
     return `${t('tickets.history.link', { rel: r.field.slice(5) })}: ${e.src} → ${e.dst}, ${e.close_reason ?? e.state}`;
