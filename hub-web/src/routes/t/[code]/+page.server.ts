@@ -18,7 +18,8 @@ import {
 } from '#lib/server/hub';
 import { renderMarkdown } from '#lib/server/markdown';
 import { textVersion } from '#lib/server/text-diff';
-import { parseEdgeId } from '#lib/server/node-id';
+import { encodeNodeId, parseEdgeId } from '#lib/server/node-id';
+import { changeProgram, parseValues, readOwnFields } from '#lib/server/own-fields';
 import { parseEstimate, parseWsjf } from '#lib/plan/forms';
 import type { TicketPlanFields } from '#lib/plan/types';
 import { parseTags } from '#lib/tags';
@@ -42,6 +43,7 @@ export const load: PageServerLoad = async ({ fetch, params, locals }) => {
     getOptionalJson<Discussion>(fetch, `/api/tickets/${code}/comments`, actor)
   ]);
   const links = typeof got === 'string' ? null : got;
+  const own = await readOwnFields(fetch, encodeNodeId(String(ticket.seq)), actor);
   const fields =
     typeof people === 'string' || typeof components === 'string' || ticket.components === undefined
       ? null
@@ -52,6 +54,7 @@ export const load: PageServerLoad = async ({ fetch, params, locals }) => {
     links,
     linksFailed: got === 'failed',
     fields,
+    own: own.fields,
     fieldsFailed: people === 'failed' || components === 'failed',
     planFields: typeof planGot === 'string' ? null : planGot,
     history: typeof historyGot === 'string' ? null : historyGot,
@@ -220,6 +223,29 @@ export const actions: Actions = {
     );
     if (!res.ok) return fail(res.status, { fieldsMessage: await edgeError(res) });
     return { fieldsSaved: true };
+  },
+
+  // Fields that the installation declared. The form sends what it showed, and only the difference is written, as one program.
+  own: async ({ request, fetch, params, locals }) => {
+    const form = await request.formData();
+    const actor = formActor(locals);
+    const ticket = await getJson<Ticket>(fetch, `/api/tickets/${encodeURIComponent(params.code)}`, actor);
+    const id = encodeNodeId(String(ticket.seq));
+    const { circle, fields } = await readOwnFields(fetch, id, actor);
+    const changes: string[] = [];
+    for (const field of fields.filter((f) => form.has(f.name))) {
+      const was = parseValues(field, formText(form.get(`${field.name}_was`)));
+      const now = parseValues(field, formText(form.get(field.name)));
+      if (!was || !now) return fail(400, { ownMessage: t('tickets.own.badValue', { name: field.name }) });
+      changes.push(changeProgram(field, id, circle, was, now));
+    }
+    const program = changes.filter(Boolean).join('\n');
+    if (program) {
+      const res = await sendJson(fetch, 'POST', '/api/datalog/write', { program }, actor);
+      if (!res.ok) return fail(res.status, { ownMessage: res.status === 409 ? t('tickets.own.changed') : await refused('own fields', res) });
+      await res.body?.cancel();
+    }
+    return { ownSaved: true };
   },
 
   link: async ({ request, fetch, params, locals }) => {

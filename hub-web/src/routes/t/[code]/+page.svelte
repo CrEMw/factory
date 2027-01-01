@@ -201,6 +201,30 @@
         {/if}
       </section>
 
+      {#if data.own.length}
+        <section class="card fields">
+          <h2>{t('tickets.own.title')}</h2>
+          <form method="POST" action="?/own" use:enhance={keep}>
+            {#each data.own as f (f.name)}
+              {@const text = f.values.join('\n')}
+              <input type="hidden" name="{f.name}_was" value={text} />
+              <label
+                >{f.name}
+                {#if !f.one}
+                  <textarea name={f.name} rows={Math.min(6, f.values.length + 1)} value={text} title={t('tickets.own.lines')}></textarea>
+                {:else if f.type === 'boolean'}
+                  <select name={f.name} value={text}><option value="">—</option><option value="true">{t('tickets.own.yes')}</option><option value="false">{t('tickets.own.no')}</option></select>
+                {:else}
+                  <input name={f.name} type={f.type === 'string' ? 'text' : f.type} step="any" value={text} />
+                {/if}
+              </label>
+            {/each}
+            <button>{t('tickets.common.save')}</button>
+            {#if form?.ownMessage}<p role="alert">{form.ownMessage}</p>{:else if form?.ownSaved}<p class="muted" role="status">{t('tickets.common.saved')}</p>{/if}
+          </form>
+        </section>
+      {/if}
+
       <section class="card plan">
         <h2>{t('tickets.estimate.title')}</h2>
         <form method="POST" action="?/estimate" use:enhance={keep}>

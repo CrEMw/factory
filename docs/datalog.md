@@ -94,6 +94,10 @@ in which you can write: `hub_note("4r", "Call back on Monday")@"AI Team".` Migra
 People also write `hub_view(Name, Query)`, a saved selection of tickets. The query is the one of the ticket list, as in
 `hub_view("My overdue", "assignee=alice&overdue=true&view=list").`
 
+A stored predicate of two places, the first named `ticket`, is a field on the page of every ticket, with a check of its type:
+`decl severity(ticket: hub_node, level: string)@"AI Team" one.` The page shows and writes the values in the circle of the ticket.
+With `one` a ticket has one value, without it one a line. It takes the right `schema` in the circle to declare a field.
+
 A query reads the circle in the same way, and a variable finds it: `?- discussed(T, M, _)@C.`
 A private fact has no circle, so it never matches a literal with `@`. A rule can use `@` in its body too.
 A rule computes its facts, so they have no circle of their own. Only a rule that renames one other
