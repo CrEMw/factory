@@ -173,6 +173,8 @@ struct TicketPatch {
     properties: Option<serde_json::Value>,
     /// Atomically record the initial remaining duration when starting scheduled work.
     remaining_hd: Option<i64>,
+    /// Refuse with ticket_changed when the ticket changed after this updated_at, so an edit loses no parallel write.
+    if_updated_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 // Distinguishes "no field" (None) from "priority: null" (Some(None)).
@@ -559,7 +561,7 @@ async fn update_ticket(
             project = coalesce($2, project), summary = coalesce($3, summary), status = coalesce($4, status), \
             body = coalesce($5, body), priority = case when $6 then $7 else priority end, \
             tags = coalesce($8, tags), updated_at = now() \
-         where code = $1 returning {TICKET_COLUMNS}"
+         where code = $1 and ($9::timestamptz is null or updated_at = $9) returning {TICKET_COLUMNS}"
     )))
     .bind(&code)
     .bind(project)
@@ -569,22 +571,28 @@ async fn update_ticket(
     .bind(priority.is_some())
     .bind(priority.flatten())
     .bind(tags)
+    .bind(patch.if_updated_at)
     .fetch_optional(&mut *tx)
     .instrument(telemetry::db_span("update ticket"))
     .await
     .context("update ticket")?;
     let Some(ticket) = row else {
         // Row security skips a visible ticket that the actor may not write: that is a refusal, not a missing ticket.
-        let visible: bool =
-            sqlx::query_scalar("select exists (select from tickets where code = $1)")
+        let updated_at: Option<chrono::DateTime<chrono::Utc>> =
+            sqlx::query_scalar("select updated_at from tickets where code = $1")
                 .bind(&code)
-                .fetch_one(&mut *tx)
+                .fetch_optional(&mut *tx)
                 .await
                 .context("select ticket")?;
-        return Err(if visible {
-            AppError::Client(StatusCode::FORBIDDEN, "graph write not authorized")
-        } else {
-            AppError::Client(StatusCode::NOT_FOUND, "no such ticket")
+        return Err(match updated_at {
+            None => AppError::Client(StatusCode::NOT_FOUND, "no such ticket"),
+            Some(at) if patch.if_updated_at.is_some_and(|expected| expected != at) => {
+                AppError::Json(
+                    StatusCode::CONFLICT,
+                    serde_json::json!({"error": "ticket_changed"}),
+                )
+            }
+            Some(_) => AppError::Client(StatusCode::FORBIDDEN, "graph write not authorized"),
         });
     };
     set_ticket_properties(&mut tx, ticket.seq, patch.properties.as_ref()).await?;

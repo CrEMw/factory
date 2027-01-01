@@ -35,7 +35,7 @@ pub struct PageQuery {
     /// Comma separated: p0..p3 and none (no priority).
     pub priority: Option<String>,
     pub tag: Option<String>,
-    /// Text: an exact code, a summary substring or an exact tag.
+    /// Text: an exact code, a summary substring, an exact tag, or words of the summary and body (web search syntax).
     pub q: Option<String>,
     /// seq (newest first), updated (recently changed), prio (p0 → p3, then newest).
     pub sort: Option<String>,
@@ -206,7 +206,8 @@ fn push_where(b: &mut QueryBuilder<Postgres>, f: &Filters, skip_status: bool) {
         b.push(" and ").push_bind(t.clone()).push(" = any(tags)");
     }
     if let Some(q) = &f.q {
-        // The code is compared exactly (lowercase), the summary as a case-insensitive substring, the tag exactly.
+        // The code is compared exactly (lowercase), the summary as a case-insensitive substring, the tag exactly, and
+        // the stored words with Russian and English stemming.
         let like = format!(
             "%{}%",
             q.replace('\\', "\\\\")
@@ -219,7 +220,9 @@ fn push_where(b: &mut QueryBuilder<Postgres>, f: &Filters, skip_status: bool) {
             .push_bind(like)
             .push(" or ")
             .push_bind(q.clone())
-            .push(" = any(tags))");
+            .push(" = any(tags) or words @@ websearch_to_tsquery('russian', ")
+            .push_bind(q.clone())
+            .push("))");
     }
     if f.ready {
         b.push(READY);
@@ -701,7 +704,8 @@ mod tests {
             sql,
             "select 1 from tickets where true and project = $1 and status = any($2) \
              and (priority is null or priority = any($3)) and $4 = any(tags) \
-             and (code = $5 or summary ilike $6 or $7 = any(tags))"
+             and (code = $5 or summary ilike $6 or $7 = any(tags) \
+             or words @@ websearch_to_tsquery('russian', $8))"
         );
     }
 

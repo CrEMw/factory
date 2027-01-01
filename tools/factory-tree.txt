@@ -136,6 +136,7 @@ hub-web/src/lib/i18n/i18n.test.ts
 hub-web/src/lib/i18n/index.ts
 hub-web/src/lib/i18n/ru.ts
 hub-web/src/lib/i18n/types.ts
+hub-web/src/lib/live.ts
 hub-web/src/lib/plan/Fever.svelte
 hub-web/src/lib/plan/Gantt.svelte
 hub-web/src/lib/plan/approve.ts
@@ -199,6 +200,8 @@ hub-web/src/lib/server/mcp.ts
 hub-web/src/lib/server/meetings.ts
 hub-web/src/lib/server/node-id.ts
 hub-web/src/lib/server/oauth-flow.ts
+hub-web/src/lib/tags.test.ts
+hub-web/src/lib/tags.ts
 hub-web/src/routes/+layout.server.ts
 hub-web/src/routes/+layout.svelte
 hub-web/src/routes/+page.server.ts
@@ -240,6 +243,7 @@ hub-web/src/routes/plan/[root]/+page.server.ts
 hub-web/src/routes/plan/[root]/+page.svelte
 hub-web/src/routes/t/[code]/+page.server.ts
 hub-web/src/routes/t/[code]/+page.svelte
+hub-web/src/routes/t/[code]/TextEditor.svelte
 hub-web/tsconfig.json
 hub-web/vite.config.ts
 services/.dockerignore
@@ -308,6 +312,7 @@ services/hub/baseline/1054_read_tables.sql
 services/hub/baseline/1055_private_facts.sql
 services/hub/baseline/1056_generic_operations.sql
 services/hub/baseline/1057_typed_version_key.sql
+services/hub/baseline/1058_search_words.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/examples/transcripts.dl

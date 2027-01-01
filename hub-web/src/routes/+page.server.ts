@@ -5,6 +5,7 @@ import {
   getOptionalJson,
   refused,
   formActor,
+  formText,
   sendJson,
   STATUSES,
   type Component,
@@ -96,7 +97,7 @@ export const actions: Actions = {
     const res = await sendJson(fetch, 'POST', '/api/tickets', {
       project: form.get('project'),
       summary: form.get('summary'),
-      body: form.get('body') ?? '',
+      body: formText(form.get('body')),
       priority: priority || null
     }, formActor(locals));
     if (!res.ok) return fail(res.status, { message: await refused('POST /api/tickets', res), create: true });

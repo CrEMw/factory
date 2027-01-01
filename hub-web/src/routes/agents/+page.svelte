@@ -1,9 +1,9 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { enhance } from '$app/forms';
-  import { invalidateAll } from '$app/navigation';
   import { readSeen, writeSeen } from '#lib/agents-seen';
   import { dateFormat, t } from '#lib/i18n/index';
+  import { refreshWhileVisible } from '#lib/live';
 
   let { data, form } = $props();
 
@@ -19,10 +19,7 @@
     try {
       seen = readSeen(localStorage);
     } catch {}
-    // Poll every 15 s, paused on a hidden tab.
-    const timer = setInterval(() => {
-      if (document.visibilityState === 'visible') invalidateAll();
-    }, 15_000);
+    const stop = refreshWhileVisible();
     const remember = () => {
       const last = data.messages.at(-1)?.id;
       if (last && document.visibilityState === 'hidden') {
@@ -33,7 +30,7 @@
     };
     document.addEventListener('visibilitychange', remember);
     return () => {
-      clearInterval(timer);
+      stop();
       document.removeEventListener('visibilitychange', remember);
       remember();
     };

@@ -112,6 +112,34 @@ async fn search_returns_only_visible_objects_ranked() {
             .is_empty()
     );
 
+    // The search box of the ticket pages finds a word of the text too, in the same circles. The
+    // list keeps the tickets of retired nodes, as without a search.
+    let page = |user: &'static str, q: &str| {
+        let path = format!("/api/ticket-page?q={q}");
+        let hub = &hub;
+        async move {
+            let (status, page) = call(hub, user, "human", "GET", &path, Value::Null).await;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            let mut codes: Vec<_> = page["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["code"].as_str().unwrap().to_owned())
+                .collect();
+            codes.sort();
+            codes
+        }
+    };
+    assert_eq!(
+        page("alice", "invoicing").await,
+        ["body", "humans", "retired", "shown"]
+    );
+    assert_eq!(
+        page("bob", "invoicing").await,
+        ["body", "hidden", "retired", "shown"]
+    );
+    assert_eq!(page("alice", "nvoic").await, ["humans", "retired", "shown"]);
+
     // A new predicate cannot take the name of the search.
     sqlx::raw_sql(
         "update graph.circle_member set can_write=true, agent_write=true, can_schema=true
@@ -120,6 +148,33 @@ async fn search_returns_only_visible_objects_ranked() {
     .execute(&owner)
     .await
     .unwrap();
+    // An edit of the version that the person read is saved once; a second one from the same version is refused.
+    let (_, ticket) = call(
+        &hub,
+        "alice",
+        "human",
+        "GET",
+        "/api/tickets/body",
+        Value::Null,
+    )
+    .await;
+    let edit = |body: &str| {
+        let patch = json!({"body": body, "if_updated_at": ticket["updated_at"]});
+        let hub = &hub;
+        async move { call(hub, "alice", "human", "PATCH", "/api/tickets/body", patch).await }
+    };
+    let (status, saved) = edit("a parcel").await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let (status, refused) = edit("lost").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"], "ticket_changed");
+    // The stored words follow the text.
+    assert_eq!(page("alice", "parcels").await, ["body"]);
+    assert_eq!(
+        page("alice", "invoicing").await,
+        ["humans", "retired", "shown"]
+    );
+
     let program = r#"decl search(id: string)@"home"."#;
     let (status, result) = call(
         &hub,
