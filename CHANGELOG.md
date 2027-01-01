@@ -21,6 +21,10 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 - Search reads the words stored with each ticket and document (migration 1058). It split every text on each query. The
   migration rewrites both tables once.
 
+### Security
+
+- `minimatch` 11.0.25 in the development app host (CPU use on a crafted pattern).
+
 ## [0.27.1] - 2026-12-30
 
 ### Fixed
