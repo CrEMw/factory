@@ -30,22 +30,23 @@ async fn refused(
 }
 
 /// A person of the home circle with a bound login of the same name.
-async fn person(owner: &PgPool, name: &str, object: &str) {
+async fn person(owner: &PgPool, name: &str, aliases: &[&str], object: &str) {
     let mut tx = owner.begin().await.unwrap();
     sqlx::query(
         "select set_config('hub.actor', 'user:' || $1, true), set_config('hub.actor_kind', 'human', true), \
                 set_config('hub.fresh', 'on', true), set_config('hub.entra_tenant_id', $2, true), \
-                set_config('hub.entra_object_id', $3, true)",
+                set_config('hub.entra_object_id', $3, true), set_config('test.aliases', $4, true)",
     )
     .bind(name)
     .bind("aa000000-0000-4000-8000-000000000001")
     .bind(object)
+    .bind(aliases.join(" "))
     .execute(&mut *tx)
     .await
     .unwrap();
     for sql in [
         "with n as (insert into graph.node (kind, key, circle_labels, writer_circle) values ('person', $1, array['home'], 'home') returning id) \
-         insert into graph.person (node_id, handle, name, aliases) select id, $1, $1, array[$1 || '.b'] from n",
+         insert into graph.person (node_id, handle, name, aliases) select id, $1, $1, string_to_array(current_setting('test.aliases'), ' ') from n",
         "insert into graph.person_directory_identity (handle, tenant_id, object_id, registered_by, registered_kind) \
          select $1, current_setting('hub.entra_tenant_id')::uuid, current_setting('hub.entra_object_id')::uuid, 'user:admin', 'human'",
         "insert into graph.person_login (user_id, handle) values ($1, $1)",
@@ -118,12 +119,20 @@ async fn discussion_texts_and_inbox_follow_the_circles() {
     .execute(&owner)
     .await
     .unwrap();
-    for (name, object) in [
-        ("alice", "bb000000-0000-4000-8000-000000000001"),
-        ("bob", "bb000000-0000-4000-8000-000000000002"),
-        ("carol", "bb000000-0000-4000-8000-000000000003"),
+    for (name, aliases, object) in [
+        ("alice", &[][..], "bb000000-0000-4000-8000-000000000001"),
+        (
+            "bob",
+            &["bob.b"][..],
+            "bb000000-0000-4000-8000-000000000002",
+        ),
+        (
+            "carol",
+            &["bob.c", "\u{411}\u{43e}\u{431}"][..],
+            "bb000000-0000-4000-8000-000000000003",
+        ),
     ] {
-        person(&owner, name, object).await;
+        person(&owner, name, aliases, object).await;
     }
 
     let seeds = crate::seed::Seeds {
@@ -338,6 +347,18 @@ async fn discussion_texts_and_inbox_follow_the_circles() {
         unread(&hub, "alice").await.is_empty(),
         "nobody hears of their own change"
     );
+    // The whole name counts: this is an alias of Carol, not Bob and a full stop. Letters of any script, in any case.
+    for name in ["@bob.c", "(@\u{431}\u{43e}\u{431}.)"] {
+        clear(&hub, "bob").await;
+        ok(&hub, "alice", "human", "POST", comments, say(name)).await;
+        assert_eq!(
+            unread(&hub, "carol").await,
+            heard("mentioned", "a"),
+            "{name}"
+        );
+        assert!(unread(&hub, "bob").await.is_empty(), "{name}");
+        clear(&hub, "carol").await;
+    }
     // An agent reads the inbox of its person and cannot clear it.
     let read_it = json!({"ids": [1]});
     assert_eq!(

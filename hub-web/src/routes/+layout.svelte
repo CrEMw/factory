@@ -65,6 +65,7 @@
     text-decoration: none;
   }
   .unread {
+    margin-left: 4px;
     padding: 0 6px;
     border-radius: 999px;
     background: var(--accent);

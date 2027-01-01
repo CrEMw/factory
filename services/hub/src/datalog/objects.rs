@@ -224,6 +224,11 @@ pub(super) async fn write(
             edges.push((!retract, lit.pred.clone(), id.clone(), value.clone()));
         }
     }
+    // A comment also writes rows of its ticket (the journal of the tracker), so the order of a program must not matter.
+    if !comments.is_empty() {
+        let all = tickets.keys().chain(comments.iter().map(|c| &c.0));
+        lock(tx, &all.cloned().collect()).await?;
+    }
     for (id, change) in tickets {
         let seq = ticket(tx, &id, change.circle.as_deref(), &change.fields).await?;
         change.save_plan(tx, seq).await?;

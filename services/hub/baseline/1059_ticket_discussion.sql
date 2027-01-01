@@ -1,6 +1,9 @@
 -- The previous text of a ticket, the discussion of a ticket, and the inbox of a person. All three hang on the journal
 -- public.ticket_change, which every writer of tickets and links fills, so no writer changes.
 
+-- The order of every writer: tickets, then the journal. The previous release still writes while this runs.
+LOCK TABLE public.tickets IN SHARE ROW EXCLUSIVE MODE;
+
 -- Previous text. old and new keep the size and md5; the text after a change is the next body_before or the current body.
 -- NULL: changed before this migration. Rows are kept for good, like the journal.
 ALTER TABLE public.ticket_change ADD COLUMN body_before text;
@@ -119,7 +122,7 @@ GRANT SELECT, UPDATE (read_at) ON public.notification TO hub;
 CREATE FUNCTION public.notify_people() RETURNS trigger
     LANGUAGE plpgsql SECURITY DEFINER SET search_path TO 'pg_catalog', 'pg_temp' AS $$
 DECLARE
-    v_text text;
+    v_text text COLLATE pg_unicode_fast; -- letters and case of every script, also in a database with locale C
 BEGIN
     IF NEW.field = 'comment' THEN
         IF NEW.new IS NULL THEN RETURN NULL; END IF;
@@ -142,7 +145,7 @@ BEGIN
         JOIN graph.person_login l ON (l.account, l.handle) = (p.account, p.handle) AND l.retired_at IS NULL
         WHERE strpos(v_text, '@') > 0 AND p.account = NEW.account
           AND EXISTS (SELECT FROM unnest(p.handle || p.aliases) name
-                      WHERE v_text ~* ('(^|[^[:alnum:]_.@/-])@' || regexp_replace(name, '([^[:alnum:]])', '\\\1', 'g') || '($|[^[:alnum:]_-])'))
+                      WHERE v_text ~* ('(^|[^[:alnum:]_.@/-])@' || regexp_replace(name, '([^[:alnum:]])', '\\\1', 'g') || '\.*($|[^[:alnum:]_.-])'))
           AND (NEW.field = 'comment' OR NOT EXISTS (
               SELECT FROM public.notification n JOIN public.ticket_change c ON c.id = n.change_id
               WHERE n.recipient = 'user:' || l.user_id AND n.reason = 'mentioned' AND c.ticket_seq = NEW.ticket_seq AND c.field <> 'comment'))

@@ -226,7 +226,7 @@ export type Discussion = {
   writable: boolean;
   comments: { id: number; text: string; author: string; kind: string; at: string; mine: boolean }[];
 };
-/** GET /api/notifications, newest first. */
+/** GET /api/notifications: the unread ones first, then the newest. */
 export type Inbox = {
   unread: number;
   items: { id: number; reason: 'assigned' | 'mentioned' | 'comment' | 'status'; read: boolean; at: string; new: unknown; author: string; kind: string; code: string; summary: string }[];

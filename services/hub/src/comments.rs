@@ -12,7 +12,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 
 use crate::{AppError, tx};
 
-/// Notifications on one page of the inbox, newest first.
+/// Notifications in one answer: the unread ones first, then the newest.
 const INBOX: i64 = 100;
 
 #[derive(Deserialize)]
@@ -29,6 +29,23 @@ async fn ticket(tx: &mut Transaction<'_, Postgres>, code: &str) -> Result<(i64, 
         .await
         .context("select ticket")?
         .ok_or(AppError::Client(StatusCode::NOT_FOUND, "no such ticket"))
+}
+
+/// The ticket for a write, locked as its other writers lock it: a weaker lock could deadlock with them.
+async fn writable_ticket(tx: &mut Transaction<'_, Postgres>, code: &str) -> Result<i64, AppError> {
+    let (seq, writable) = ticket(tx, code).await?;
+    if !writable {
+        return Err(AppError::Client(
+            StatusCode::FORBIDDEN,
+            "graph write not authorized",
+        ));
+    }
+    sqlx::query("select from tickets where seq = $1 for no key update")
+        .bind(seq)
+        .execute(&mut **tx)
+        .await
+        .context("lock ticket")?;
+    Ok(seq)
 }
 
 /// Adds a comment. `once` is for a fact in Datalog: a repeat of the actor's own comment changes nothing.
@@ -83,13 +100,7 @@ pub(crate) async fn create(
         ));
     }
     let mut tx = tx::begin_graph(&db, &actor).await?;
-    let (seq, writable) = ticket(&mut tx, &code).await?;
-    if !writable {
-        return Err(AppError::Client(
-            StatusCode::FORBIDDEN,
-            "graph write not authorized",
-        ));
-    }
+    let seq = writable_ticket(&mut tx, &code).await?;
     add(&mut tx, seq, text, false)
         .await
         .context("insert comment")?;
@@ -103,7 +114,7 @@ pub(crate) async fn withdraw(
     Path((code, id)): Path<(String, i64)>,
 ) -> Result<StatusCode, AppError> {
     let mut tx = tx::begin_graph(&db, &actor).await?;
-    let (seq, _) = ticket(&mut tx, &code).await?;
+    let seq = writable_ticket(&mut tx, &code).await?;
     let gone = sqlx::query("delete from ticket_comment where id = $1 and ticket_seq = $2")
         .bind(id)
         .bind(seq)
@@ -176,10 +187,12 @@ pub(crate) async fn inbox(
            'unread', (select count(*) from notification n join ticket_change c on c.id = n.change_id \
              join tickets t on t.seq = c.ticket_seq where n.read_at is null), \
            'items', (select coalesce(jsonb_agg(jsonb_build_object('id', n.id, 'reason', n.reason, \
-               'read', n.read_at is not null, 'at', c.at, 'new', c.new, 'kind', c.actor_kind, \
-               'author', coalesce(c.meta->>'owner', c.actor), 'code', t.code, 'summary', t.summary) order by n.id desc), '[]') \
-             from (select * from notification order by id desc limit $1) n \
-             join ticket_change c on c.id = n.change_id join tickets t on t.seq = c.ticket_seq))",
+               'read', n.read_at is not null, 'at', n.at, 'new', n.new, 'kind', n.actor_kind, \
+               'author', n.author, 'code', n.code, 'summary', n.summary) order by n.read_at is not null, n.id desc), '[]') \
+             from (select * from (select * from notification order by read_at is not null, id desc) m \
+               cross join lateral (select c.at, c.new, c.actor_kind, coalesce(c.meta->>'owner', c.actor) as author, t.code, t.summary \
+                 from ticket_change c join tickets t on t.seq = c.ticket_seq where c.id = m.change_id limit 1) c \
+               order by m.read_at is not null, m.id desc limit $1) n))",
     )
     .bind(query.limit.unwrap_or(INBOX).clamp(0, INBOX))
     .fetch_one(&mut *tx)

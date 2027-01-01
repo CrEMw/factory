@@ -6,6 +6,8 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.29.0] - 2027-01-01
+
 ### Added
 
 - A ticket has a discussion on its page, in `/api/tickets/{code}/comments` and in Datalog: `hub_comment(T,Text)` writes and

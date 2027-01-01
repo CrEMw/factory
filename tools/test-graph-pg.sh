@@ -29,7 +29,8 @@ name="hub-graph-pg-$$"
 # Pinned by digest (multi-arch index of postgres:18.7); the tag is for reading only.
 image=docker.io/library/postgres:18.7@sha256:c699303802144847d238196173655dbbecf7a96aeca1565f2b02eb671a1f0b6b
 trap 'docker rm -fv "$name" >/dev/null 2>&1 || true' EXIT INT TERM
-docker run -d --rm --name "$name" -p 127.0.0.1::5432 -e POSTGRES_PASSWORD=x -e POSTGRES_DB=hub "$image" >/dev/null
+# Locale C, as CloudNativePG creates the database of an installation.
+docker run -d --rm --name "$name" -p 127.0.0.1::5432 -e POSTGRES_PASSWORD=x -e POSTGRES_INITDB_ARGS="--locale=C --encoding=UTF8" -e POSTGRES_DB=hub "$image" >/dev/null
 i=0
 until docker exec "$name" pg_isready -q -U postgres -d hub 2>/dev/null; do
   i=$((i + 1))
