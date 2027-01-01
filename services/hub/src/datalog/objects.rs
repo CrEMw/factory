@@ -8,7 +8,7 @@ use super::program::{Error, Result};
 use super::{Actor, Tx, db_error};
 use crate::{AppError, graph};
 
-const FIELDS: [&str; 11] = [
+const FIELDS: [&str; 12] = [
     "hub_title",
     "hub_project",
     "hub_body",
@@ -17,6 +17,7 @@ const FIELDS: [&str; 11] = [
     "hub_tag",
     "hub_due",
     "hub_waiting",
+    "hub_repeat",
     "hub_effort",
     "hub_delay",
     "hub_comment",
@@ -346,9 +347,10 @@ async fn ticket(
             Vec<String>,
             Option<String>,
             Option<String>,
+            Option<String>,
         );
         let row: Option<Row> = sqlx::query_as(
-            "select t.seq,t.summary,t.project,t.body,t.priority,t.status,t.tags,t.due_on::text,t.waiting_for from public.tickets t
+            "select t.seq,t.summary,t.project,t.body,t.priority,t.status,t.tags,t.due_on::text,t.waiting_for,t.repeat_every from public.tickets t
              where t.seq=(select g.ticket_seq from graph.ticket g where g.account=public.instance_account() and g.node_id=$1)
              for no key update",
         )
@@ -356,7 +358,8 @@ async fn ticket(
         .fetch_optional(&mut **tx)
         .await
         .map_err(db_error)?;
-        let Some((found, title, project, body, priority, status, tags, due, waiting)) = row else {
+        let Some((found, title, project, body, priority, status, tags, due, waiting, repeat)) = row
+        else {
             // Row security skips a visible ticket that the actor may not write.
             let visible: bool = sqlx::query_scalar(
                 "select exists(select from graph.ticket where account=public.instance_account() and node_id=$1)",
@@ -384,6 +387,7 @@ async fn ticket(
             ("hub_status", Some(status)),
             ("hub_due", due),
             ("hub_waiting", waiting),
+            ("hub_repeat", repeat),
         ]
         .into_iter()
         .filter_map(|(field, value)| Some((field.to_owned(), [value?].into())))
@@ -423,7 +427,7 @@ async fn ticket(
         required("hub_status")?,
     );
     let priority = one("hub_priority");
-    let (due, waiting) = (one("hub_due"), one("hub_waiting"));
+    let (due, waiting, repeat) = (one("hub_due"), one("hub_waiting"), one("hub_repeat"));
     let wanted = after.get("hub_tag").cloned().unwrap_or_default();
     let mut tags = old_tags;
     tags.retain(|t| wanted.contains(t));
@@ -446,6 +450,7 @@ async fn ticket(
             "hub_tag: up to 30, each 1 to 60 bytes",
         ),
         (due.is_none_or(crate::valid_day), crate::DUE_RULE),
+        (repeat.is_none_or(crate::valid_repeat), crate::REPEAT_RULE),
     ] {
         if !valid {
             return Err(Error::new(message));
@@ -504,17 +509,25 @@ async fn ticket(
         .await
         .map_err(db_error)?;
     // An update of its own, so that the journal and the inbox hear of them on a new ticket too.
-    if ["hub_due", "hub_waiting"]
-        .iter()
-        .any(|f| one(f) != before.get(*f).and_then(|v| v.first().map(String::as_str)))
-    {
-        sqlx::query("update public.tickets set due_on=$2::date,waiting_for=$3 where seq=$1")
-            .bind(seq)
-            .bind(due)
-            .bind(waiting)
-            .execute(&mut **tx)
-            .await
-            .map_err(db_error)?;
+    // Only the changed ones: a ticket that is done has just passed its repetition on.
+    let changed = ["hub_due", "hub_waiting", "hub_repeat"]
+        .map(|f| one(f) != before.get(f).and_then(|v| v.first().map(String::as_str)));
+    if changed.contains(&true) {
+        sqlx::query(
+            "update public.tickets set due_on=case when $2 then $3::date else due_on end,
+             waiting_for=case when $4 then $5 else waiting_for end,
+             repeat_every=case when $6 then $7 else repeat_every end where seq=$1",
+        )
+        .bind(seq)
+        .bind(changed[0])
+        .bind(due)
+        .bind(changed[1])
+        .bind(waiting)
+        .bind(changed[2])
+        .bind(repeat)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_error)?;
     }
     Ok(seq)
 }

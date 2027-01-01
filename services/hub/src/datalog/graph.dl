@@ -12,6 +12,8 @@ decl hub_status(ticket: hub_node, status: string) one.
 % The day a ticket is due (YYYY-MM-DD), and the handle of the person whose answer it waits for.
 decl hub_due(ticket: hub_node, day: string) one.
 decl hub_waiting(ticket: hub_node, person: string) one.
+% A finished ticket makes the next one after this time: P7D, P2W, P1M, P1Y.
+decl hub_repeat(ticket: hub_node, every: string) one.
 % Who took a ticket in work, in which session, and since when. Times are UTC or carry their offset.
 decl hub_holder(ticket: hub_node, person: string, session: string, since: string).
 decl hub_created(ticket: hub_node, at: string) one.
@@ -25,6 +27,8 @@ decl hub_discussion(ticket: hub_node, at: string, author: string, kind: string, 
 decl hub_text_before(ticket: hub_node, field: string, at: string, author: string, text: string).
 % People write facts of this one themselves.
 decl hub_note(about: hub_node, text: string).
+% A saved selection of tickets: the query of the list page. Without a circle only its author sees it.
+decl hub_view(name: string, query: string) one.
 decl hub_dispatch(handoff: hub_node, state: string, destination: string, circle: string).
 decl hub_accepted(handoff: hub_node, destination: string, receipt: string).
 decl hub_delivered(handoff: hub_node, destination: string, source: string).

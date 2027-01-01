@@ -600,4 +600,69 @@ async fn attention(hub: &Router, owner: &PgPool, id: &str) {
     let recent =
         r#"?- hub_updated(T,At), At > "2026-01-01", hub_created(T,Made), Made <= At, T = "$A"."#;
     assert_eq!(rows(recent).await.as_array().unwrap().len(), 1);
+
+    // A repeated ticket makes the next one once, with its date, people and circle (migration 1061).
+    let due =
+        json!({"due_on": "2026-01-31", "repeat_every": "P1M", "status": "open", "tags": ["rent"]});
+    patch(due).await;
+    patch(json!({"status": "done"})).await;
+    let next = page("tag=rent&status=open").await;
+    assert_eq!(next.len(), 1);
+    let path = format!("/api/tickets/{}", next[0]);
+    let made = ok(hub, "carol", "human", "GET", &path, Value::Null).await;
+    assert_eq!(made["repeat_every"], "P1M");
+    assert_eq!(made["assignee"], "bob");
+    let day = made["due_on"].as_str().unwrap();
+    assert!(day > "2026-12", "{day}");
+    assert_eq!(page("tag=rent&due_to=2027-01-01").await, ["a"]);
+    for status in ["open", "done"] {
+        patch(json!({ "status": status })).await;
+    }
+    assert_eq!(page("tag=rent&status=open").await, next);
+    for bad in ["P0D", "P1H", "weekly"] {
+        let body = json!({ "repeat_every": bad });
+        let status = refused(hub, "alice", "human", "PATCH", "/api/tickets/a", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    let again = format!(
+        r#"hub_status("{0}","done"). ?- hub_repeat(T,"P1M"), hub_due(T,D)."#,
+        next[0]
+    );
+    let (status, out) = write("bob", &again).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(out["rows"].as_array().unwrap().len(), 1, "{out}");
+    let weeks = ok(
+        hub,
+        "carol",
+        "human",
+        "GET",
+        "/api/ticket-weeks?project=demo",
+        Value::Null,
+    )
+    .await;
+    let weeks = weeks.as_array().unwrap();
+    assert_eq!(weeks.len(), 12);
+    assert!(weeks[11]["done"].as_i64() >= Some(2), "{weeks:?}");
+
+    // A saved selection is private, and shared when it names a circle.
+    for program in [
+        r#"hub_view("Mine","assignee=bob")."#,
+        r#"hub_view("Mine","assignee=bob&view=list")."#,
+        r#"hub_view("All","view=list")@"home"."#,
+    ] {
+        let (status, out) = call(
+            hub,
+            "bob",
+            "human",
+            "POST",
+            crate::datalog::WRITE_PATH,
+            json!({"program": program}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{out}");
+    }
+    assert_eq!(
+        rows("?- hub_view(N,Q).").await,
+        json!([["All", "view=list"]])
+    );
 }

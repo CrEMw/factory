@@ -139,7 +139,7 @@ export const actions: Actions = {
       { status, project: form.get('project'), priority: priority || null,
         // Only what the person changed: the answer may have ended the wait while the page was open.
         ...Object.fromEntries(
-          ['due_on', 'waiting_for']
+          ['due_on', 'waiting_for', 'repeat_every']
             .filter((name) => form.has(name) && form.get(name) !== form.get(`${name}_was`))
             .map((name) => [name, formText(form.get(name)) || null])
         ),

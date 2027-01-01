@@ -52,6 +52,9 @@ pub struct PageQuery {
     pub waiting: Option<String>,
     /// Who took the ticket into work: a handle.
     pub holder: Option<String>,
+    /// Tickets due from this day to that one, both included: YYYY-MM-DD.
+    pub due_from: Option<String>,
+    pub due_to: Option<String>,
     /// true: unfinished tickets past their due day.
     pub overdue: Option<String>,
     /// Unfinished tickets without any change (fields, links, comments) for this many days.
@@ -80,6 +83,8 @@ pub struct Filters {
     /// Some(None): any person.
     pub waiting: Option<Option<String>>,
     pub holder: Option<String>,
+    pub due_from: Option<String>,
+    pub due_to: Option<String>,
     pub overdue: bool,
     pub quiet: Option<i32>,
 }
@@ -172,6 +177,11 @@ pub fn parse(q: &PageQuery) -> Result<(Filters, Sort, i64, i64), AppError> {
     {
         return Err(bad("waiting: handle or any; holder: handle"));
     }
+    let day = |value: &Option<String>| match non_empty(value.as_deref()) {
+        Some(d) if !crate::valid_day(d) => Err(bad(crate::DUE_RULE)),
+        d => Ok(d.map(str::to_owned)),
+    };
+    let (due_from, due_to) = (day(&q.due_from)?, day(&q.due_to)?);
     if q.quiet.is_some_and(|days| !(1..=3650).contains(&days)) {
         return Err(bad("quiet: 1 to 3650 days"));
     }
@@ -198,6 +208,8 @@ pub fn parse(q: &PageQuery) -> Result<(Filters, Sort, i64, i64), AppError> {
             component,
             waiting,
             holder,
+            due_from,
+            due_to,
             overdue,
             quiet: q.quiet,
         },
@@ -295,6 +307,13 @@ fn push_where(b: &mut QueryBuilder<Postgres>, f: &Filters, skip_status: bool) {
         b.push(" and seq in (select ticket_seq from ticket_holder where holder = ")
             .push_bind(h.clone())
             .push(")");
+    }
+    for (op, day) in [(">=", &f.due_from), ("<=", &f.due_to)] {
+        if let Some(d) = day {
+            b.push(format!(" and due_on {op} "))
+                .push_bind(d.clone())
+                .push("::date");
+        }
     }
     if f.overdue {
         b.push(concat!(" and due_on < ", local_date!("now()")));
@@ -507,6 +526,55 @@ pub async fn ticket_stats(
         .await
         .context("active tags")?;
     Ok(Stats { cells, active_tags })
+}
+
+/// Weeks of the summary, this one included.
+const WEEKS: i32 = 12;
+
+#[derive(Deserialize, Default)]
+pub struct WeeksQuery {
+    pub project: Option<String>,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+pub struct Week {
+    /// Monday, a local day.
+    pub week: String,
+    pub created: i64,
+    /// Tickets that became done; one that was done twice counts once a week.
+    pub done: i64,
+}
+
+/// GET /api/ticket-weeks: how many tickets were created and done in each of the last weeks.
+pub async fn get_ticket_weeks(
+    State(db): State<PgPool>,
+    actor: tx::Actor,
+    Query(q): Query<WeeksQuery>,
+) -> Result<Json<Vec<Week>>, AppError> {
+    let mut tx = tx::begin_graph(&db, &actor).await?;
+    let weeks = sqlx::query_as(concat!(
+        "with w as (select generate_series(date_trunc('week', ",
+        local_date!("now()"),
+        ") - make_interval(weeks => $1 - 1), ",
+        local_date!("now()"),
+        ", '1 week')::date as week), \
+         t as (select seq, date_trunc('week', ",
+        local_date!("created_at"),
+        ")::date as week from tickets where $2::text is null or project = $2), \
+         d as (select distinct c.ticket_seq, date_trunc('week', ",
+        local_date!("c.at"),
+        ")::date as week from ticket_change c where c.account = (select public.instance_account()) \
+          and c.field = 'status' and c.new = '\"done\"' and c.ticket_seq in (select seq from t)) \
+         select w.week::text, (select count(*) from t where t.week = w.week) as created, \
+          (select count(*) from d where d.week = w.week) as done from w order by w.week"
+    ))
+    .bind(WEEKS)
+    .bind(non_empty(q.project.as_deref()))
+    .fetch_all(&mut *tx)
+    .instrument(telemetry::db_span("select ticket weeks"))
+    .await
+    .context("select ticket weeks")?;
+    Ok(Json(weeks))
 }
 
 pub async fn get_ticket_stats(

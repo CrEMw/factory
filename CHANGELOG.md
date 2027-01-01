@@ -6,6 +6,17 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.31.0] - 2027-01-01
+
+### Added
+
+- A selection of tickets is saved under a name, for its author or for a circle: `hub_view("Name","assignee=alice&view=list")`.
+- The view Month shows tickets on the day they are due, and how many tickets were created and done in each of the last 12 weeks.
+  `/api/ticket-page` filters by `due_from` and `due_to`, and `/api/ticket-weeks` returns the weeks.
+- A ticket repeats: `hub_repeat(T,"P1M")` or the field on its page. When it is done, the next one is created with the next date,
+  the same people, components and circle. There is never more than one open. Migration 1061.
+- A ticket with the tag `template` is offered in the form for a new ticket, and any ticket has the link "new ticket like this".
+
 ## [0.30.0] - 2027-01-01
 
 ### Added

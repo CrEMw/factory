@@ -30,7 +30,7 @@
   const BOARD = ['open', 'doing', 'done'] as const;
   const STATUSES = [...BOARD, 'cancelled'] as const;
   const PRIOS = ['p0', 'p1', 'p2', 'p3'] as const;
-  const VIEW_NAMES = { board: t('tickets.index.view.board'), prio: t('tickets.index.view.prio'), list: t('tickets.index.view.list') };
+  const VIEW_NAMES = { board: t('tickets.index.view.board'), prio: t('tickets.index.view.prio'), list: t('tickets.index.view.list'), month: t('tickets.index.view.month') };
   const STATUS_NAMES: Record<string, string> = {
     open: t('tickets.index.status.open'),
     doing: t('tickets.index.status.doing'),
@@ -42,6 +42,7 @@
   function href(change: Record<string, string | number | null>): string {
     const q = new URLSearchParams(page.url.search);
     if (!('offset' in change)) q.delete('offset');
+    q.delete('new');
     for (const [k, v] of Object.entries(change)) {
       if (v === null || v === '') q.delete(k);
       else q.set(k, String(v));
@@ -49,6 +50,7 @@
     return q.size ? `?${q}` : '?';
   }
 
+  const circleName = (id: string) => data.saved.circles.find((c) => c.id === id)?.name ?? id;
   const total = $derived(data.projects.reduce((n, p) => n + p.tickets, 0));
   // Counters from hub stats: by status, and by priority among active tickets (open, doing).
   const byStatus = $derived(
@@ -71,6 +73,7 @@
   // Board drag and drop: a card is dropped on a column, a hidden form submits ?/status.
   const QUIET_DAYS = [14, 30, 60];
   const today = new Date().toLocaleDateString('sv'); // YYYY-MM-DD
+  const isLate = (item: Item, due: string) => due < today && (item.status === 'open' || item.status === 'doing');
   const attention = $derived<{ name: string; on: boolean; change: Record<string, string | number | null> }[]>([
     { name: t('tickets.index.ready'), on: data.filters.ready, change: { ready: data.filters.ready ? null : 'true' } },
     { name: t('tickets.index.waiting'), on: !!data.filters.waiting, change: { waiting: data.filters.waiting ? null : 'any' } },
@@ -80,6 +83,13 @@
       return { name: t('tickets.index.quiet', { n: days }), on, change: { quiet: on ? null : days } };
     })
   ]);
+  // Action names live in the query too, and the filters must stay in it.
+  const action = (name: string) => `?/${name}${page.url.search.replace(/^\?/, '&')}`;
+  const monthName = dateFormat({ month: 'long', year: 'numeric', timeZone: 'UTC' });
+  const weekday = dateFormat({ weekday: 'short', timeZone: 'UTC' });
+  const dayMonth = dateFormat({ day: 'numeric', month: 'short', timeZone: 'UTC' });
+  const byDay = $derived(Map.groupBy(data.month && data.list ? data.list.items : [], (item) => item.due_on));
+  const weekMax = $derived(Math.max(1, ...(data.month?.stats ?? []).flatMap((w) => [w.created, w.done])));
   const exportHref = (format: string) => `/export${href({ format, offset: null })}`;
   let ticked = $state<string[]>([]);
   // A tick lives only while its row is on the page.
@@ -94,6 +104,9 @@
   let dragging = $state<string | null>(null);
   let over = $state<string | null>(null);
   let creating = $state(untrack(() => !!form && 'create' in form));
+  $effect(() => {
+    if (data.draft) creating = true;
+  });
   onMount(() => refreshWhileVisible(() => dragging !== null || creating || ticked.length > 0));
   function drop(status: string) {
     over = null;
@@ -110,7 +123,7 @@
 {#snippet marks(item: Item)}
   {#if item.waiting_for}<span class="tag mark">{t('tickets.index.waitsFor', { person: item.waiting_for })}</span>{/if}
   {#each item.blockers ?? [] as b (b)}<a class="tag mark" href="/t/{encodeURIComponent(b)}">{t('tickets.index.blockedBy', { code: b })}</a>{/each}
-  {#if item.due_on}<span class="tag" class:mark={item.due_on < today}>{t('tickets.index.due', { day: item.due_on })}</span>{/if}
+  {#if item.due_on}<span class="tag" class:mark={isLate(item, item.due_on)}>{t('tickets.index.due', { day: item.due_on })}</span>{/if}
   {#if item.holder && item.held_since}<span>{t('tickets.index.heldBy', { person: authorText(item.holder), since: when.format(new Date(item.held_since)) })}</span>{/if}
 {/snippet}
 
@@ -147,6 +160,33 @@
     </nav>
   </div>
 
+  <div class="bar">
+    {#if data.saved.views.length}
+      <ul class="saved" aria-label={t('tickets.views.title')}>
+        {#each data.saved.views as v (`${v.circle} ${v.name}`)}
+          <li>
+            <a href="?{v.query}" title={v.circle ? t('tickets.views.sharedWith', { circle: circleName(v.circle) }) : t('tickets.views.own')}>{v.name}</a>
+            <form method="POST" action={action('removeView')} use:enhance>
+              <input type="hidden" name="name" value={v.name} /><input type="hidden" name="query" value={v.query} /><input type="hidden" name="circle" value={v.circle} />
+              <button class="remove" aria-label={t('tickets.views.remove', { name: v.name })}>×</button>
+            </form>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+    <details class="save">
+      <summary>{t('tickets.views.save')}</summary>
+      <form method="POST" action={action('saveView')} use:enhance>
+        <input name="name" required maxlength="60" autocomplete="off" aria-label={t('tickets.views.name')} placeholder={t('tickets.views.name')} />
+        <select name="circle" aria-label={t('tickets.views.who')}>
+          <option value="">{t('tickets.views.own')}</option>
+          {#each data.saved.circles as c (c.id)}<option value={c.id}>{t('tickets.views.sharedWith', { circle: c.name })}</option>{/each}
+        </select>
+        <button>{t('tickets.common.save')}</button>
+      </form>
+    </details>
+  </div>
+
   <nav class="chips" aria-label={t('tickets.index.projects')}>
     <a href={href({ project: null })} class:active={!data.filters.project}>{t('tickets.index.allProjects')} <span>{total}</span></a>
     {#each data.projects as p (p.project)}
@@ -156,12 +196,12 @@
 
   <div class="bar">
     <form method="GET" class="search" role="search">
-      {#each ['view', 'project', 'status', 'priority', 'tag', 'assignee', 'component', 'ready', 'waiting', 'holder', 'overdue', 'quiet', 'sort'] as k (k)}
+      {#each ['view', 'project', 'status', 'priority', 'tag', 'assignee', 'component', 'ready', 'waiting', 'holder', 'overdue', 'quiet', 'sort', 'month'] as k (k)}
         {#if page.url.searchParams.get(k)}<input type="hidden" name={k} value={page.url.searchParams.get(k)} />{/if}
       {/each}
       <input type="search" name="q" value={data.filters.q} placeholder={t('tickets.index.searchPlaceholder')} aria-label={t('tickets.index.search')} />
     </form>
-    {#if data.view === 'list'}
+    {#if data.view === 'list' || data.view === 'month'}
       <nav class="chips" aria-label={t('tickets.field.status')}>
         {#each [['open,doing', t('tickets.index.filter.active')], ['open', 'open'], ['doing', 'doing'], ['done', 'done'], ['cancelled', t('tickets.index.filter.cancelled')], ['all', t('tickets.common.all')]] as [s, name] (s)}
           <a href={href({ status: s === 'open,doing' ? null : s })} class:active={data.filters.status === s}
@@ -185,7 +225,7 @@
       {#each attention as a (a.name)}<a href={href(a.change)} class:active={a.on} aria-current={a.on ? 'true' : undefined}>{a.name}</a>{/each}
       {#if data.filters.holder}<a class="active" href={href({ holder: null })}>{t('tickets.index.holder', { person: data.filters.holder })} ×</a>{/if}
     </nav>
-    {#if data.list}<p class="export small">{t('tickets.index.export')} <a href={exportHref('csv')} download>CSV</a> · <a href={exportHref('md')} download>Markdown</a></p>{/if}
+    {#if data.list && !data.month}<p class="export small">{t('tickets.index.export')} <a href={exportHref('csv')} download>CSV</a> · <a href={exportHref('md')} download>Markdown</a></p>{/if}
   </div>
 
   {#if data.people.length || data.components.length || data.filters.assignee || data.filters.component}
@@ -200,7 +240,7 @@
         <a href={href({ assignee: 'none' })} class:active={data.filters.assignee === 'none'}>{t('tickets.index.noAssignee')}</a>
       </nav>
       <form method="GET" class="component">
-        {#each ['view', 'project', 'status', 'priority', 'tag', 'assignee', 'q', 'ready', 'waiting', 'holder', 'overdue', 'quiet', 'sort'] as k (k)}
+        {#each ['view', 'project', 'status', 'priority', 'tag', 'assignee', 'q', 'ready', 'waiting', 'holder', 'overdue', 'quiet', 'sort', 'month'] as k (k)}
           {#if page.url.searchParams.get(k)}<input type="hidden" name={k} value={page.url.searchParams.get(k)} />{/if}
         {/each}
         <select name="component" aria-label={t('tickets.field.component')} value={data.filters.component} onchange={(e) => e.currentTarget.form?.requestSubmit()}>
@@ -225,6 +265,7 @@
   {/if}
 
   {#if form?.message}<p role="alert">{form.message}</p>{/if}
+  {#if form && 'viewSaved' in form}<p role="status">{t('tickets.common.saved')}</p>{/if}
   {#if form && 'changed' in form}<p role="status">{t('tickets.bulk.changed', { n: form.changed ?? 0 })}</p>{/if}
 
   {#if data.board}
@@ -298,6 +339,46 @@
     {/each}
     {#if data.list.total > data.list.items.length}
       <p class="muted">{t('tickets.index.capped', { shown: data.list.items.length, total: data.list.total })}</p>
+    {/if}
+  {:else if data.month && data.list}
+    <div class="month-head">
+      <a href={href({ month: data.month.before })} aria-label={t('tickets.month.before')}>←</a>
+      <h2>{monthName.format(new Date(data.month.first))}</h2>
+      <a href={href({ month: data.month.after })} aria-label={t('tickets.month.after')}>→</a>
+      <span class="muted">{t('tickets.month.count', { n: data.list.total })}</span>
+    </div>
+    <div class="month card">
+      {#each data.month.weeks[0] as day (day)}<div class="weekday muted" aria-hidden="true">{weekday.format(new Date(day))}</div>{/each}
+      {#each data.month.weeks.flat() as day (day)}
+        {@const items = byDay.get(day) ?? []}
+        <section class="day" class:other={!day.startsWith(data.month.month)} class:today={day === today} class:none={!items.length} aria-label={dayMonth.format(new Date(day))}>
+          <h3><span class="number">{Number(day.slice(8))}</span><span class="full">{weekday.format(new Date(day))}, {dayMonth.format(new Date(day))}</span></h3>
+          {#each items as item (item.code)}
+            <a class="due" class:late={isLate(item, day)} class:finished={item.status === 'done' || item.status === 'cancelled'} href="/t/{encodeURIComponent(item.code)}"
+              ><code>{item.code}</code> {item.summary}</a
+            >
+          {/each}
+        </section>
+      {/each}
+    </div>
+    {#if !data.list.items.length}<p class="empty">{t('tickets.month.nothing')}</p>{/if}
+    {#if data.list.total > data.list.items.length}<p class="muted">{t('tickets.index.capped', { shown: data.list.items.length, total: data.list.total })}</p>{/if}
+    {#if data.month.stats}
+      <section class="card table weeks">
+        <h2>{t('tickets.weeks.title')}{#if data.filters.project}<span class="muted">{data.filters.project}</span>{/if}</h2>
+        <table>
+          <thead><tr><th>{t('tickets.weeks.week')}</th><th>{t('tickets.weeks.created')}</th><th>{t('tickets.weeks.done')}</th></tr></thead>
+          <tbody>
+            {#each data.month.stats as w (w.week)}
+              <tr>
+                <td class="nowrap">{dayMonth.format(new Date(w.week))}</td>
+                <td><span class="count">{w.created}</span><span class="line" style:width="{(w.created / weekMax) * 70}%"></span></td>
+                <td><span class="count">{w.done}</span><span class="line finished" style:width="{(w.done / weekMax) * 70}%"></span></td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </section>
     {/if}
   {:else if data.list}
     <div class="card table">
@@ -377,8 +458,15 @@
     {/if}
   {/if}
 
-  <details class="card new" bind:open={creating}>
+  <details id="new" class="card new" bind:open={creating}>
     <summary>{t('tickets.index.new')}</summary>
+    {#if data.templates.length}
+      <p class="templates">
+        {t('tickets.index.template')}
+        {#each data.templates as item (item.code)}<a href="{href({ new: item.code })}#new" aria-current={data.draft?.code === item.code ? 'true' : undefined}>{item.summary}</a>{/each}
+      </p>
+    {/if}
+    {#key data.draft?.code}
     <form method="POST" action="?/create" use:enhance class="create">
       <label
         >{t('tickets.field.project')} <input
@@ -388,7 +476,7 @@
           list="projects"
           pattern="[a-z0-9][a-z0-9\-]{'{'}0,39{'}'}"
           title={t('tickets.index.projectPattern')}
-          value={data.filters.project}
+          value={data.draft?.project ?? data.filters.project}
         /></label
       >
       <datalist id="projects">
@@ -397,13 +485,15 @@
       <label
         >{t('tickets.field.priority')} <select name="priority">
           <option value="">—</option>
-          <option>p0</option><option>p1</option><option selected>p2</option><option>p3</option>
+          {#each PRIOS as p (p)}<option selected={p === (data.draft ? data.draft.priority : 'p2')}>{p}</option>{/each}
         </select></label
       >
-      <label class="wide">{t('tickets.field.summary')} <input name="summary" required autocomplete="off" /></label>
-      <label class="wide">{t('tickets.index.body')} <textarea name="body" rows="4"></textarea></label>
+      <label class="wide">{t('tickets.field.summary')} <input name="summary" required autocomplete="off" value={data.draft?.summary ?? ''} /></label>
+      <label class="wide">{t('tickets.index.body')} <textarea name="body" rows="4" value={data.draft?.body ?? ''}></textarea></label>
+      <label class="wide">{t('tickets.index.tagsField')} <input name="tags" autocomplete="off" value={data.draft?.tags.join(', ') ?? ''} /></label>
       <button>{t('tickets.common.add')}</button>
     </form>
+    {/key}
   </details>
 </main>
 
@@ -470,6 +560,152 @@
   .mark {
     color: var(--text);
     border-color: var(--accent);
+  }
+  .saved {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin: 0 0 12px;
+    padding: 0;
+    list-style: none;
+  }
+  .saved li {
+    display: flex;
+    align-items: center;
+    padding-left: 10px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--card);
+    font-size: 14px;
+  }
+  .saved a {
+    color: var(--text);
+    text-decoration: none;
+  }
+  .remove {
+    padding: 4px 10px;
+    border: 0;
+    background: none;
+    color: var(--muted);
+  }
+  .save {
+    margin: 4px 0 12px;
+    font-size: 14px;
+  }
+  .save summary {
+    color: var(--muted);
+    cursor: pointer;
+  }
+  .save form {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 8px;
+  }
+  .save input,
+  .save select {
+    width: auto;
+    max-width: 100%;
+  }
+  .month-head {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 8px;
+  }
+  .month-head h2 {
+    margin: 0;
+    font-size: 18px;
+  }
+  .month-head a {
+    padding: 4px 12px;
+    text-decoration: none;
+  }
+  .month {
+    display: grid;
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+    overflow: hidden;
+  }
+  .weekday,
+  .day {
+    padding: 6px 8px;
+    font-size: 13px;
+  }
+  .day {
+    min-height: 96px;
+    border-top: 1px solid var(--line);
+  }
+  .day:not(:nth-child(7n + 1)) {
+    border-left: 1px solid var(--line);
+  }
+  .day h3 {
+    margin: 0 0 4px;
+    font-size: 13px;
+    font-weight: 400;
+  }
+  .day .full {
+    display: none;
+  }
+  .day.other h3 {
+    color: var(--muted);
+    opacity: 0.5;
+  }
+  .day.today .number {
+    padding: 1px 7px;
+    border-radius: 10px;
+    background: var(--accent);
+    color: var(--accent-text);
+  }
+  .due {
+    display: -webkit-box;
+    overflow: hidden;
+    margin-bottom: 6px;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    color: var(--text);
+    text-decoration: none;
+  }
+  .due:hover {
+    color: var(--accent);
+  }
+  .due.late {
+    font-weight: 600;
+  }
+  .due.finished {
+    color: var(--muted);
+    text-decoration: line-through;
+  }
+  .weeks {
+    margin-top: 20px;
+  }
+  .weeks h2 {
+    padding: 12px 12px 0;
+  }
+  .weeks td:not(:first-child) {
+    width: 45%;
+  }
+  .count {
+    display: inline-block;
+    min-width: 2.5em;
+    font-variant-numeric: tabular-nums;
+  }
+  .line {
+    display: inline-block;
+    height: 8px;
+    border-radius: 2px;
+    background: var(--muted);
+  }
+  .line.finished {
+    background: var(--accent);
+  }
+  .templates {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    margin: 0;
+    padding: 0 16px 12px;
+    font-size: 14px;
   }
   .component {
     margin-bottom: 12px;
@@ -612,6 +848,21 @@
     }
   }
   @media (max-width: 640px) {
+    .month {
+      display: block;
+    }
+    .weekday,
+    .day.none,
+    .day .number {
+      display: none;
+    }
+    .day {
+      min-height: 0;
+      border-left: 0;
+    }
+    .day .full {
+      display: inline;
+    }
     .create {
       grid-template-columns: 1fr;
     }

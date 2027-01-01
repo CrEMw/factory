@@ -137,6 +137,8 @@ hub-web/src/lib/i18n/index.ts
 hub-web/src/lib/i18n/ru.ts
 hub-web/src/lib/i18n/types.ts
 hub-web/src/lib/live.ts
+hub-web/src/lib/month.test.ts
+hub-web/src/lib/month.ts
 hub-web/src/lib/plan/Fever.svelte
 hub-web/src/lib/plan/Gantt.svelte
 hub-web/src/lib/plan/approve.ts
@@ -167,6 +169,7 @@ hub-web/src/lib/server/auth-pg.test.ts
 hub-web/src/lib/server/auth.ts
 hub-web/src/lib/server/browser-meetings.test.ts
 hub-web/src/lib/server/browser-meetings.ts
+hub-web/src/lib/server/datalog-text.ts
 hub-web/src/lib/server/graphql-circle-domain.ts
 hub-web/src/lib/server/graphql-content-domain.test.ts
 hub-web/src/lib/server/graphql-content-domain.ts
@@ -200,6 +203,8 @@ hub-web/src/lib/server/mcp.ts
 hub-web/src/lib/server/meetings.ts
 hub-web/src/lib/server/node-id.ts
 hub-web/src/lib/server/oauth-flow.ts
+hub-web/src/lib/server/saved-views.test.ts
+hub-web/src/lib/server/saved-views.ts
 hub-web/src/lib/server/text-diff.test.ts
 hub-web/src/lib/server/text-diff.ts
 hub-web/src/lib/server/ticket-export.test.ts
@@ -328,6 +333,7 @@ services/hub/baseline/1057_typed_version_key.sql
 services/hub/baseline/1058_search_words.sql
 services/hub/baseline/1059_ticket_discussion.sql
 services/hub/baseline/1060_ticket_attention.sql
+services/hub/baseline/1061_repeating_tickets.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/examples/transcripts.dl
