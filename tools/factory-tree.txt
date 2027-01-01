@@ -200,6 +200,8 @@ hub-web/src/lib/server/mcp.ts
 hub-web/src/lib/server/meetings.ts
 hub-web/src/lib/server/node-id.ts
 hub-web/src/lib/server/oauth-flow.ts
+hub-web/src/lib/server/text-diff.test.ts
+hub-web/src/lib/server/text-diff.ts
 hub-web/src/lib/tags.test.ts
 hub-web/src/lib/tags.ts
 hub-web/src/routes/+layout.server.ts
@@ -224,6 +226,8 @@ hub-web/src/routes/d/[...path]/+page.svelte
 hub-web/src/routes/graph/+page.server.ts
 hub-web/src/routes/graph/+page.svelte
 hub-web/src/routes/health/+server.ts
+hub-web/src/routes/inbox/+page.server.ts
+hub-web/src/routes/inbox/+page.svelte
 hub-web/src/routes/login/+page.server.ts
 hub-web/src/routes/login/+page.svelte
 hub-web/src/routes/login/fresh/+page.server.ts
@@ -243,7 +247,10 @@ hub-web/src/routes/plan/[root]/+page.server.ts
 hub-web/src/routes/plan/[root]/+page.svelte
 hub-web/src/routes/t/[code]/+page.server.ts
 hub-web/src/routes/t/[code]/+page.svelte
+hub-web/src/routes/t/[code]/Discussion.svelte
 hub-web/src/routes/t/[code]/TextEditor.svelte
+hub-web/src/routes/t/[code]/history/[id]/+page.server.ts
+hub-web/src/routes/t/[code]/history/[id]/+page.svelte
 hub-web/tsconfig.json
 hub-web/vite.config.ts
 services/.dockerignore
@@ -313,6 +320,7 @@ services/hub/baseline/1055_private_facts.sql
 services/hub/baseline/1056_generic_operations.sql
 services/hub/baseline/1057_typed_version_key.sql
 services/hub/baseline/1058_search_words.sql
+services/hub/baseline/1059_ticket_discussion.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/examples/transcripts.dl
@@ -345,6 +353,8 @@ services/hub/src/ccpm/tests.rs
 services/hub/src/ccpm/wsjf.rs
 services/hub/src/circle_policy_seed_pg_tests.rs
 services/hub/src/circles_pg_tests.rs
+services/hub/src/comments.rs
+services/hub/src/comments_pg_tests.rs
 services/hub/src/config.rs
 services/hub/src/datalog.rs
 services/hub/src/datalog/events.rs

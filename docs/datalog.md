@@ -158,6 +158,9 @@ blocks(T, "6b").
 - A new value replaces the old one: `hub_status("4r", "done").` To take a ticket only if it is still open, name the
   old value: `retract hub_status("4r", "open"). hub_status("4r", "doing").`
 - A ticket is never withdrawn. Set its status to `cancelled`.
+- `hub_comment("4r", "Text").` adds to the discussion of a ticket, and `@name` in the text notifies a person. `retract` withdraws
+  your own comment with that text. Read the discussion with its authors and times, and the texts before each change, with
+  `?- hub_discussion("4r", At, Author, Kind, Text).` and `?- hub_text_before("4r", "body", At, Author, Text).` Migration 1059.
 - `blocks("4r", "6b").` asserts a link and `retract blocks("4r", "6b").` withdraws it. The same goes for every relation
   that the ontology lets you write. A program can withdraw one `part_of` and assert another.
 - Fields and links belong to the circles of their objects, so they take no `@`. Both objects must be visible to

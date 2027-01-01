@@ -8,7 +8,7 @@ use super::program::{Error, Result};
 use super::{Actor, Tx, db_error};
 use crate::{AppError, graph};
 
-const FIELDS: [&str; 8] = [
+const FIELDS: [&str; 9] = [
     "hub_title",
     "hub_project",
     "hub_body",
@@ -17,6 +17,7 @@ const FIELDS: [&str; 8] = [
     "hub_tag",
     "hub_effort",
     "hub_delay",
+    "hub_comment",
 ];
 
 /// The new objects of a program by the variable that names each.
@@ -192,6 +193,7 @@ pub(super) async fn write(
     }
     let mut seen = BTreeSet::new();
     let mut edges = vec![];
+    let mut comments = vec![];
     for (mut lit, retract) in links {
         bind(&mut lit, &new);
         if matches!(lit.pred.as_str(), "hub_effort" | "hub_delay") {
@@ -213,16 +215,26 @@ pub(super) async fn write(
         if !seen.insert((lit.pred.clone(), id.clone(), value.clone())) {
             return Err(Error::new("Only one change per fact key in a program"));
         }
-        if FIELDS.contains(&lit.pred.as_str()) {
+        if lit.pred == "hub_comment" {
+            comments.push((id.clone(), value.clone(), retract));
+        } else if FIELDS.contains(&lit.pred.as_str()) {
             let change = (lit.pred.clone(), value.clone(), retract);
             tickets.entry(id.clone()).or_default().fields.push(change);
         } else {
             edges.push((!retract, lit.pred.clone(), id.clone(), value.clone()));
         }
     }
+    // A comment also writes rows of its ticket (the journal of the tracker), so the order of a program must not matter.
+    if !comments.is_empty() {
+        let all = tickets.keys().chain(comments.iter().map(|c| &c.0));
+        lock(tx, &all.cloned().collect()).await?;
+    }
     for (id, change) in tickets {
         let seq = ticket(tx, &id, change.circle.as_deref(), &change.fields).await?;
         change.save_plan(tx, seq).await?;
+    }
+    for (id, text, retract) in comments {
+        comment(tx, &id, &text, retract).await?;
     }
     // Withdrawals come first, so a program can replace the only link of its kind.
     edges.sort();
@@ -240,6 +252,41 @@ pub(super) async fn write(
             })?;
     }
     Ok(new)
+}
+
+/// Adds a comment to a ticket or withdraws the actor's own comments with this text.
+async fn comment(tx: &mut Tx, id: &str, text: &str, retract: bool) -> Result<()> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(Error::new("hub_comment needs a text"));
+    }
+    let seq: Option<i64> = sqlx::query_scalar(
+        "select ticket_seq from graph.ticket where account=public.instance_account() and node_id=$1",
+    )
+    .bind(object(id))
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db_error)?;
+    let seq = seq.ok_or_else(|| Error(StatusCode::NOT_FOUND, format!("No ticket {id}")))?;
+    if !retract {
+        return crate::comments::add(tx, seq, text, true)
+            .await
+            .map_err(db_error);
+    }
+    let gone = sqlx::query("delete from public.ticket_comment where ticket_seq=$1 and text=$2")
+        .bind(seq)
+        .bind(text)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_error)?
+        .rows_affected();
+    if gone == 0 {
+        return Err(Error(
+            StatusCode::CONFLICT,
+            format!("No comment of yours with this text on ticket {id}"),
+        ));
+    }
+    Ok(())
 }
 
 /// Holds the rows behind these objects until the transaction ends. An object without a row of its own needs no lock:

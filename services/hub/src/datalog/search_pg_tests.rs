@@ -95,6 +95,15 @@ async fn search_returns_only_visible_objects_ranked() {
     assert_eq!(docs[0]["code"], Value::Null);
     let russian = search(&hub, "alice", "agent", "text: \"\u{43f}\u{43b}\u{430}\u{442}\u{435}\u{436} \u{43a}\u{43b}\u{438}\u{435}\u{43d}\u{442}\"").await;
     assert_eq!(titles(&russian), ["Invoices"]);
+    // Letter case does not matter, also in a database with locale C.
+    let capitals = search(
+        &hub,
+        "alice",
+        "agent",
+        "text: \"\u{41a}\u{41b}\u{418}\u{415}\u{41d}\u{422}\"",
+    )
+    .await;
+    assert_eq!(titles(&capitals), ["Invoices"]);
     // The person sees what their agents may not.
     let human = search(&hub, "alice", "human", r#"text: "invoice""#).await;
     assert_eq!(

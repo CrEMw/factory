@@ -19,15 +19,21 @@ item as (
     join graph.ticket g on g.node_id = o.id join public.tickets t on t.seq = g.ticket_seq
     where o.kind = 'ticket'
     union all
+    select o.ref, o.kind, t.code, t.summary, c.words from o
+    join graph.ticket g on g.node_id = o.id join public.tickets t on t.seq = g.ticket_seq
+    join public.ticket_comment c on c.ticket_seq = g.ticket_seq
+    where o.kind = 'ticket'
+    union all
     select o.ref, o.kind, null, d.title, d.words from o
     join graph.document g on g.node_id = o.id join public.documents d on (d.repo, d.path) = (g.repo, g.path)
     where o.kind = 'document' and d.retired_at is null
 ),
 hit as (
-    select ref, kind, code, title, ts_rank(words, query) as rank
+    select ref, kind, code, title, max(ts_rank(words, query)) as rank
     from item
-    cross join websearch_to_tsquery('russian', $1) query
+    cross join public.search_query($1) query
     where ($2::text[] is null or kind = any($2)) and words @@ query
+    group by ref, kind, code, title
     order by rank desc, ref
     limit $3
 )
@@ -99,7 +105,7 @@ pub(super) fn field() -> Field {
         })
     })
     .description(
-        "Words in ticket and document titles and bodies, best match first. Web search syntax.",
+        "Words in ticket and document titles and bodies and in ticket comments, best match first. Web search syntax.",
     )
     .argument(InputValue::new("text", TypeRef::named_nn(TypeRef::STRING)))
     .argument(InputValue::new(

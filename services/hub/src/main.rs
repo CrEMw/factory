@@ -5,6 +5,9 @@ mod capacity;
 mod circle_policy_seed_pg_tests;
 #[cfg(test)]
 mod circles_pg_tests;
+mod comments;
+#[cfg(test)]
+mod comments_pg_tests;
 // Critical chain computation: parts of the module (Plan::buffer, fixture parsing) are used only by tests and the next stage (pages).
 #[allow(dead_code)]
 mod ccpm;
@@ -366,7 +369,8 @@ async fn get_ticket(
 
 /// Write history of a ticket, newest first, at most 200 rows: the `ticket_change` journal (fields, creation, links
 /// as `edge:<rel>`) and the estimate and WSJF versions (`estimate`, `wsjf`, `new` is the version), each with its
-/// actor and the provenance `meta` of its transaction (tx.rs).
+/// actor and the provenance `meta` of its transaction (tx.rs). `version` names a change of the text whose previous text
+/// is kept (`/history/{id}`).
 async fn ticket_history(
     State(db): State<PgPool>,
     actor: tx::Actor,
@@ -376,15 +380,16 @@ async fn ticket_history(
     let version = |table: &str, field: &str| {
         format!(
             "select valid_from, '{field}', null::jsonb, to_jsonb(v) - 'id' - 'account' - 'ticket_seq' - 'valid_from' \
-             - 'valid_to' - 'actor' - 'actor_kind' - 'closed_by' - 'meta', actor, actor_kind, meta \
+             - 'valid_to' - 'actor' - 'actor_kind' - 'closed_by' - 'meta', actor, actor_kind, meta, null::bigint \
              from {table} v where v.ticket_seq = t.seq"
         )
     };
     let rows: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "select coalesce((select json_agg(h order by h.at desc) from ( \
            select * from ( \
-             select c.at, c.field, c.old, c.new, c.actor, c.actor_kind, c.meta from ticket_change c where c.ticket_seq = t.seq \
-             union all {} union all {}) h(at, field, old, new, actor, actor_kind, meta) \
+             select c.at, c.field, c.old, c.new, c.actor, c.actor_kind, c.meta, \
+                    case when c.body_before is not null then c.id end as version from ticket_change c where c.ticket_seq = t.seq \
+             union all {} union all {}) h(at, field, old, new, actor, actor_kind, meta, version) \
            order by h.at desc limit 200) h), '[]')::text \
          from tickets t where t.code = $1",
         version("plan.ticket_estimate", "estimate"),
@@ -708,6 +713,20 @@ fn legacy_api() -> Router<PgPool> {
         .route("/api/tickets/{code}", get(get_ticket).patch(update_ticket))
         .route("/api/tickets/{code}/links", get(graph::ticket_links))
         .route("/api/tickets/{code}/history", get(ticket_history))
+        .route(
+            "/api/tickets/{code}/history/{id}",
+            get(comments::text_change),
+        )
+        .route(
+            "/api/tickets/{code}/comments",
+            get(comments::list).post(comments::create),
+        )
+        .route(
+            "/api/tickets/{code}/comments/{id}",
+            axum::routing::delete(comments::withdraw),
+        )
+        .route("/api/notifications", get(comments::inbox))
+        .route("/api/notifications/read", post(comments::mark_read))
         .route("/api/tickets/{code}/fields", post(people::set_fields))
         .route("/api/tickets/{code}/estimate", put(plan::put_estimate))
         .route("/api/tickets/{code}/wsjf", put(plan::put_wsjf))

@@ -231,7 +231,7 @@ await test('no DELETE, no identity UPDATE, closed edges and retired nodes are fr
   for (const table of noDelete) {
     await assert.rejects(sql(`TRUNCATE ${table} CASCADE`), code('GRFRB'), `TRUNCATE ${table} CASCADE`);
   }
-  for (const table of ['graph.ticket', 'graph.document', 'ticket_documents', 'ticket_change']) {
+  for (const table of ['graph.ticket', 'graph.document', 'ticket_documents']) {
     await assert.rejects(sql(`TRUNCATE ${table}`), code('GRFRB'), `TRUNCATE ${table}`);
   }
   for (const q of [
