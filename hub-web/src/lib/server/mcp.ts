@@ -2,7 +2,7 @@ import { createMcpHandler, McpServer } from '@modelcontextprotocol/server';
 import { GraphQLError } from 'graphql';
 import * as z from 'zod/v4';
 import { createGraphqlContext } from '#lib/server/graphql-hub';
-import { output, registerGraphqlTools } from '#lib/server/graphql-mcp';
+import { claim, output, registerGraphqlTools } from '#lib/server/graphql-mcp';
 import type { Claim } from '#lib/server/hub';
 
 const INSTRUCTIONS = 'The Hub exposes GraphQL through query and subscribe. For an unfamiliar type, field or relation, ' +
@@ -21,7 +21,8 @@ const readInput = z.strictObject({
   after: z.array(z.union([z.string(), z.number(), z.boolean()])).min(1).optional()
 });
 const writeInput = z.strictObject({
-  program: boundedText(256 * 1024), operation_id: z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/).optional()
+  program: boundedText(256 * 1024), operation_id: z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/).optional(),
+  ...claim.partial().shape
 });
 const readResult = z.object({ columns: z.array(z.string()), rows: z.array(z.array(z.unknown())), truncated: z.boolean() });
 const writeResult = z.object({ statements: z.number().int(), private: z.number().int(), replayed: z.boolean().optional(),
@@ -52,6 +53,8 @@ function registerDatalogTools(server: McpServer, userId?: string, clientId?: str
     description: 'Read visible facts with one ?- query. Optional temporary rules and facts must precede the query ' +
       'and use fresh predicate names. No declarations or retractions. ' +
       'hub_name(X, "ABC-1") finds an object by its name, title or key, and by the code or the old key of a ticket. ' +
+      'hub_updated(T, At), hub_created(T, At) and hub_change(T, At, Field, Author, Kind, Session, Old, New) have the dates and the journal of tickets: ' +
+      'hub_updated(T, At), At > "2027-01-31". ' +
       'includes(Text, "part") keeps the texts with this part in any letter case: hub_project(T, "demo"), hub_title(T, X), includes(X, "login"). ' +
       'Returns columns, rows (limit, 100 by default) and truncated. For the next page send the same program with the last row as after.',
     annotations: { readOnlyHint: true },
@@ -65,6 +68,9 @@ function registerDatalogTools(server: McpServer, userId?: string, clientId?: str
       'ticket(T)@"circle". hub_title(T, "Title"). hub_project(T, "project"). creates a ticket, and T is its ID in the whole program. ' +
       'hub_body, hub_priority, hub_status and hub_tag set its other fields, blocks(T, "6b"). links it. These take no circle. ' +
       'hub_comment(T, "Text"). adds to the discussion of a ticket, and @name in it notifies a person. retract withdraws your own comment. ' +
+      'hub_due(T, "2027-05-31"). sets the day it is due. hub_waiting(T, "handle"). says that it waits for the answer of a person, who is notified: ' +
+      'put the question in hub_comment. The answer of the person ends the wait. ' +
+      'Send session, model, effort and why with each write: the history shows them, and hub_holder(T, Person, Session, Since) tells who works on a ticket. ' +
       'hub_effort(T,3). hub_delay(T,5,3,1). set points and the three delay inputs (business, criticality, opportunity) without @ or retract. ' +
       'Use 1, 2, 3, 5, 8, 13 or 21. Read the computed score in hundredths with hub_wsjf(T,S). ' +
       '+hub_body(T, N) :- hub_body(T, O), T = "4r", concat(O, "\\nDone", N). writes the facts that its condition gives now and keeps no rule. ' +
@@ -76,7 +82,8 @@ function registerDatalogTools(server: McpServer, userId?: string, clientId?: str
       'hub_grant("user:ID", "circle", right). gives write, agent_read, agent_write, schema or owner. Use retract to withdraw a member or a right.',
     annotations: { readOnlyHint: false },
     inputSchema: writeInput
-  }, (input, ctx) => run('write', input, ctx.mcpReq.signal, { why: 'Write with write_datalog' }));
+  }, ({ program, operation_id, why = 'Write with write_datalog', ...stated }, ctx) =>
+    run('write', { program, operation_id }, ctx.mcpReq.signal, { why, ...stated }));
 }
 
 export function mcpServerName(env: Record<string, string | undefined> = process.env): string {

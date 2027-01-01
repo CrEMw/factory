@@ -9,6 +9,15 @@ decl hub_body(ticket: hub_node, body: string) one.
 decl hub_priority(ticket: hub_node, priority: string) one.
 decl hub_tag(ticket: hub_node, tag: string).
 decl hub_status(ticket: hub_node, status: string) one.
+% The day a ticket is due (YYYY-MM-DD), and the handle of the person whose answer it waits for.
+decl hub_due(ticket: hub_node, day: string) one.
+decl hub_waiting(ticket: hub_node, person: string) one.
+% Who took a ticket in work, in which session, and since when. Times are UTC or carry their offset.
+decl hub_holder(ticket: hub_node, person: string, session: string, since: string).
+decl hub_created(ticket: hub_node, at: string) one.
+% The last change of any kind, and every change. An empty session, old or new means that there is none.
+decl hub_updated(ticket: hub_node, at: string) one.
+decl hub_change(ticket: hub_node, at: string, field: string, author: string, kind: string, session: string, old: string, new: string).
 % The discussion of a ticket: hub_comment writes, hub_discussion also has the time and the author.
 decl hub_comment(ticket: hub_node, text: string).
 decl hub_discussion(ticket: hub_node, at: string, author: string, kind: string, text: string).

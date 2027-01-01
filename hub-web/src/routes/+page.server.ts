@@ -3,6 +3,7 @@ import type { Actions, PageServerLoad } from './$types';
 import {
   getJson,
   getOptionalJson,
+  PRIORITIES,
   refused,
   formActor,
   formText,
@@ -16,6 +17,7 @@ import {
   type TicketRow,
   type TicketStats
 } from '#lib/server/hub';
+import { ticketFilters, ticketQuery } from '#lib/server/ticket-filters';
 import { t } from '#lib/i18n/index';
 
 const VIEWS = ['board', 'prio', 'list'] as const;
@@ -26,7 +28,7 @@ const DONE_ON_BOARD = 20;
 const ACTIVE_CAP = 500;
 
 // View and filters live in the URL: ?view=board|prio|list, ?project, ?status (list), ?priority,
-// ?tag, ?q, ?assignee (handle or none), ?component (slug), ?sort, ?offset. hub filters and counts, the page gets only what is shown.
+// ?tag, ?q, ?assignee (handle or none), ?component (slug), ?ready, ?waiting, ?holder, ?overdue, ?quiet (days), ?sort, ?offset. hub filters and counts, the page gets only what is shown.
 // ?t=<code> is the old Roadmap link to a ticket.
 export const load: PageServerLoad = async ({ fetch, url, locals }) => {
   const actor = formActor(locals);
@@ -34,32 +36,17 @@ export const load: PageServerLoad = async ({ fetch, url, locals }) => {
   const legacy = sp.get('t')?.trim();
   if (legacy) redirect(308, `/t/${encodeURIComponent(legacy)}`);
   const view: View = VIEWS.find((v) => v === sp.get('view')) ?? 'board';
-  const f = {
-    project: sp.get('project')?.trim() || '',
-    status: sp.get('status')?.trim() || 'open,doing',
-    priority: sp.get('priority')?.trim() || '',
-    tag: sp.get('tag')?.trim() || '',
-    q: sp.get('q')?.trim() || '',
-    assignee: sp.get('assignee')?.trim() || '',
-    component: sp.get('component')?.trim() || '',
-    sort: sp.get('sort')?.trim() || '',
-    offset: Math.max(0, Number(sp.get('offset')) || 0)
-  };
-  const page = (extra: Record<string, string | number>) => {
-    const q = new URLSearchParams();
-    const filters = { project: f.project, priority: f.priority, tag: f.tag, q: f.q, assignee: f.assignee, component: f.component };
-    for (const [k, v] of Object.entries({ ...filters, ...extra })) {
-      if (v !== '' && v !== undefined) q.set(k, String(v));
-    }
-    return getJson<TicketPage>(fetch, `/api/ticket-page?${q}`, actor);
-  };
-  const statsQuery = new URLSearchParams();
-  for (const k of ['project', 'tag', 'q', 'assignee', 'component'] as const) if (f[k]) statsQuery.set(k, f[k]);
+  const f = ticketFilters(sp);
+  const page = (extra: Record<string, string | number>) => getJson<TicketPage>(fetch, `/api/ticket-page?${ticketQuery(f, extra)}`, actor);
+  // Ready means open: the other columns keep their tickets, the lists show only what can be started.
+  const ready: Record<string, string> = f.ready ? { ready: 'true', status: 'open' } : {};
+  const statsQuery = ticketQuery(f);
+  statsQuery.delete('priority');
 
   const columns =
     view === 'board'
       ? await Promise.all([
-          page({ status: 'open', sort: 'prio', limit: ACTIVE_CAP }),
+          page({ status: 'open', sort: 'prio', limit: ACTIVE_CAP, ...ready }),
           page({ status: 'doing', sort: 'prio', limit: ACTIVE_CAP }),
           page({ status: 'done', sort: 'updated', limit: DONE_ON_BOARD })
         ])
@@ -68,8 +55,8 @@ export const load: PageServerLoad = async ({ fetch, url, locals }) => {
     view === 'board'
       ? null
       : view === 'prio'
-        ? page({ status: f.status, sort: 'prio', limit: ACTIVE_CAP })
-        : page({ status: f.status, sort: f.sort, limit: PAGE, offset: f.offset }),
+        ? page({ status: f.status, sort: 'prio', limit: ACTIVE_CAP, ...ready })
+        : page({ status: f.status, sort: f.sort, limit: PAGE, offset: f.offset, ...ready }),
     getJson<TicketStats>(fetch, `/api/ticket-stats?${statsQuery}`, actor),
     getJson<ProjectCount[]>(fetch, '/api/projects', actor),
     // Assignee and component filters: the page works without them (hub rollout, failure).
@@ -113,5 +100,25 @@ export const actions: Actions = {
     const res = await sendJson(fetch, 'PATCH', `/api/tickets/${encodeURIComponent(code)}`, { status }, formActor(locals));
     if (!res.ok) return fail(res.status, { message: await refused(`PATCH /api/tickets/${code}`, res) });
     return { moved: code };
+  },
+  // The same change for the ticked tickets of the list. Each is a write of its own: one refusal does not undo the rest.
+  bulk: async ({ request, fetch, locals }) => {
+    const form = await request.formData();
+    const codes = [...new Set(form.getAll('code').map(String))].filter(Boolean);
+    const [status, priority, project] = ['status', 'priority', 'project'].map((name) => String(form.get(name) ?? '').trim());
+    const change = { ...(status && { status }), ...(priority && { priority: priority === 'none' ? null : priority }), ...(project && { project }) };
+    const known = (!status || STATUSES.some((s) => s === status)) && (!priority || priority === 'none' || PRIORITIES.some((p) => p === priority));
+    if (!codes.length || codes.length > PAGE || !Object.keys(change).length || !known) return fail(400, { message: t('tickets.bulk.need') });
+    const refusedCodes: string[] = [];
+    for (const code of codes) {
+      const res = await sendJson(fetch, 'PATCH', `/api/tickets/${encodeURIComponent(code)}`, change, formActor(locals)).catch(() => null);
+      if (res?.ok) await res.body?.cancel();
+      else {
+        if (res) await refused(`PATCH /api/tickets/${code}`, res);
+        refusedCodes.push(code);
+      }
+    }
+    if (refusedCodes.length) return fail(409, { message: t('tickets.bulk.refused', { done: codes.length - refusedCodes.length, codes: refusedCodes.join(', ') }), refused: refusedCodes });
+    return { changed: codes.length };
   }
 };

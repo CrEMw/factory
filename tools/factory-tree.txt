@@ -202,6 +202,9 @@ hub-web/src/lib/server/node-id.ts
 hub-web/src/lib/server/oauth-flow.ts
 hub-web/src/lib/server/text-diff.test.ts
 hub-web/src/lib/server/text-diff.ts
+hub-web/src/lib/server/ticket-export.test.ts
+hub-web/src/lib/server/ticket-export.ts
+hub-web/src/lib/server/ticket-filters.ts
 hub-web/src/lib/tags.test.ts
 hub-web/src/lib/tags.ts
 hub-web/src/routes/+layout.server.ts
@@ -223,6 +226,7 @@ hub-web/src/routes/d/+page.server.ts
 hub-web/src/routes/d/+page.svelte
 hub-web/src/routes/d/[...path]/+page.server.ts
 hub-web/src/routes/d/[...path]/+page.svelte
+hub-web/src/routes/export/+server.ts
 hub-web/src/routes/graph/+page.server.ts
 hub-web/src/routes/graph/+page.svelte
 hub-web/src/routes/health/+server.ts
@@ -237,6 +241,8 @@ hub-web/src/routes/meetings/+page.server.ts
 hub-web/src/routes/meetings/+page.svelte
 hub-web/src/routes/meetings/[series]/[occurrence]/+page.server.ts
 hub-web/src/routes/meetings/[series]/[occurrence]/+page.svelte
+hub-web/src/routes/mine/+page.server.ts
+hub-web/src/routes/mine/+page.svelte
 hub-web/src/routes/next/+page.server.ts
 hub-web/src/routes/next/+page.svelte
 hub-web/src/routes/people/+page.server.ts
@@ -321,6 +327,7 @@ services/hub/baseline/1056_generic_operations.sql
 services/hub/baseline/1057_typed_version_key.sql
 services/hub/baseline/1058_search_words.sql
 services/hub/baseline/1059_ticket_discussion.sql
+services/hub/baseline/1060_ticket_attention.sql
 services/hub/baseline/catalog.txt
 services/hub/build.rs
 services/hub/examples/transcripts.dl

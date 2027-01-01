@@ -18,7 +18,8 @@
   const next = $derived(page.url.pathname.startsWith('/next'));
   const backlog = $derived(page.url.pathname.startsWith('/backlog'));
   const inbox = $derived(page.url.pathname.startsWith('/inbox'));
-  const tickets = $derived(!inbox && !docs && !meetings && !agents && !people && !components && !graph && !plan && !next && !backlog);
+  const mine = $derived(page.url.pathname.startsWith('/mine'));
+  const tickets = $derived(!mine && !inbox && !docs && !meetings && !agents && !people && !components && !graph && !plan && !next && !backlog);
 </script>
 
 <header class="top">
@@ -26,6 +27,7 @@
   <nav aria-label={t('core.nav.label')}>
     <a href="/" aria-current={tickets ? 'page' : undefined}>{t('core.nav.tickets')}</a>
     {#if data.unread !== null}<a href="/inbox" aria-current={inbox ? 'page' : undefined}>{t('core.nav.inbox')}{#if data.unread} <span class="unread">{data.unread}</span>{/if}</a>{/if}
+    <a href="/mine" aria-current={mine ? 'page' : undefined}>{t('core.nav.mine')}</a>
     <a href="/graph" aria-current={graph ? 'page' : undefined}>{t('core.nav.graph')}</a>
     <a href="/plan" aria-current={plan ? 'page' : undefined}>{t('core.nav.plan')}</a>
     <a href="/next" aria-current={next ? 'page' : undefined}>{t('core.nav.next')}</a>

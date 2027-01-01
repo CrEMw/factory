@@ -6,6 +6,29 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
 
 ## [Unreleased]
 
+## [0.30.0] - 2027-01-01
+
+### Added
+
+- A ticket in work shows who took it, in which agent session and since when. In Datalog it is `hub_holder(T,Person,Session,Since)`.
+  It is read from the journal, so tickets taken earlier show it too.
+- `write_datalog` takes `session`, `model`, `effort`, `ultracode` and `why` again. The history of a ticket shows them.
+- A ticket can wait for a person: `hub_waiting(T,"alice")` or the field on its page. The person is notified, also by the
+  own agent, and the person's comment ends the wait.
+- A due date: `hub_due(T,"2027-05-31")` or the field on the page. The assignee, the author and whoever set the date get one
+  entry in the inbox a day ahead. A moved date reminds again.
+- The page Mine: tickets that wait for your answer, that you or your agents have in work, and that are assigned to you.
+- The ticket list filters by: can be started, waits for a person, overdue, no change for 14, 30 or 60 days. Cards show what
+  blocks a ticket. In `/api/ticket-page` the filters are `waiting`, `holder`, `overdue` and `quiet`.
+- The list view changes the status, priority or project of all ticked tickets.
+- The filtered list downloads as CSV or Markdown.
+- Dates and the journal in Datalog: `hub_created`, `hub_updated` and `hub_change` (migration 1060).
+
+### Fixed
+
+- Reading the journal of many tickets took seconds: the access rule ran as a function for every row, and Postgres compiled
+  the rules before each long query. The rule is now checked once per query, and the hub connects with `jit=off`.
+
 ## [0.29.0] - 2027-01-01
 
 ### Added
