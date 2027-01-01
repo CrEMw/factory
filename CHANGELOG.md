@@ -19,6 +19,11 @@ The format is based on Keep a Changelog 1.1.0, and this project adheres to Seman
   created or are assigned to, and answers after your comment. The menu shows the number of new entries. Your own changes
   are not listed. It needs a login bound to a person.
 
+### Fixed
+
+- Search finds capitalized words of every script. A database with locale C, the default of CloudNativePG, folds ASCII
+  letters only, so a Russian word at the start of a sentence was not found. Migration 1059 computes the stored words again.
+
 ## [0.28.0] - 2027-01-01
 
 ### Added

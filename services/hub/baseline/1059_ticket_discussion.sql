@@ -2,7 +2,20 @@
 -- public.ticket_change, which every writer of tickets and links fills, so no writer changes.
 
 -- The order of every writer: tickets, then the journal. The previous release still writes while this runs.
-LOCK TABLE public.tickets IN SHARE ROW EXCLUSIVE MODE;
+LOCK TABLE public.tickets IN ACCESS EXCLUSIVE MODE;
+
+-- Full-text search folds letter case by the locale of the database, and locale C folds ASCII only: a capitalized Russian
+-- word was not found. Both sides fold it themselves now, and the stored words are computed again.
+CREATE OR REPLACE FUNCTION public.search_words(title text, body text) RETURNS tsvector
+    LANGUAGE sql IMMUTABLE PARALLEL SAFE
+    RETURN setweight(to_tsvector('pg_catalog.russian'::regconfig, left(lower(title COLLATE pg_unicode_fast), 1048575 / 10)), 'A')
+        || setweight(to_tsvector('pg_catalog.russian'::regconfig,
+            left(lower(body COLLATE pg_unicode_fast), greatest(1048575 / 10 - length(title), 0))), 'D');
+CREATE FUNCTION public.search_query(text text) RETURNS tsquery
+    LANGUAGE sql IMMUTABLE PARALLEL SAFE
+    RETURN websearch_to_tsquery('pg_catalog.russian'::regconfig, lower(text COLLATE pg_unicode_fast));
+ALTER TABLE public.tickets ALTER COLUMN words SET EXPRESSION AS (public.search_words(summary, body));
+ALTER TABLE public.documents ALTER COLUMN words SET EXPRESSION AS (public.search_words(title, body));
 
 -- Previous text. old and new keep the size and md5; the text after a change is the next body_before or the current body.
 -- NULL: changed before this migration. Rows are kept for good, like the journal.

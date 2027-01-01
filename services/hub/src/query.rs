@@ -216,13 +216,13 @@ fn push_where(b: &mut QueryBuilder<Postgres>, f: &Filters, skip_status: bool) {
         );
         b.push(" and (code = ")
             .push_bind(q.to_lowercase())
-            .push(" or summary ilike ")
+            .push(" or summary collate pg_unicode_fast ilike ")
             .push_bind(like)
             .push(" or ")
             .push_bind(q.clone())
-            .push(" = any(tags) or words @@ websearch_to_tsquery('russian', ")
+            .push(" = any(tags) or words @@ public.search_query(")
             .push_bind(q.clone())
-            .push(") or seq in (select ticket_seq from ticket_comment where words @@ websearch_to_tsquery('russian', ")
+            .push(") or seq in (select ticket_seq from ticket_comment where words @@ public.search_query(")
             .push_bind(q.clone())
             .push(")))");
     }
@@ -559,9 +559,9 @@ pub async fn get_document_page(
                     .replace('%', "\\%")
                     .replace('_', "\\_")
             );
-            b.push(" and (d.title ilike ")
+            b.push(" and (d.title collate pg_unicode_fast ilike ")
                 .push_bind(like.clone())
-                .push(" or d.path ilike ")
+                .push(" or d.path collate pg_unicode_fast ilike ")
                 .push_bind(like)
                 .push(")");
         }
@@ -706,9 +706,9 @@ mod tests {
             sql,
             "select 1 from tickets where true and project = $1 and status = any($2) \
              and (priority is null or priority = any($3)) and $4 = any(tags) \
-             and (code = $5 or summary ilike $6 or $7 = any(tags) \
-             or words @@ websearch_to_tsquery('russian', $8) \
-             or seq in (select ticket_seq from ticket_comment where words @@ websearch_to_tsquery('russian', $9)))"
+             and (code = $5 or summary collate pg_unicode_fast ilike $6 or $7 = any(tags) \
+             or words @@ public.search_query($8) \
+             or seq in (select ticket_seq from ticket_comment where words @@ public.search_query($9)))"
         );
     }
 

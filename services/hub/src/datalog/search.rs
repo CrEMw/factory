@@ -31,7 +31,7 @@ item as (
 hit as (
     select ref, kind, code, title, max(ts_rank(words, query)) as rank
     from item
-    cross join websearch_to_tsquery('russian', $1) query
+    cross join public.search_query($1) query
     where ($2::text[] is null or kind = any($2)) and words @@ query
     group by ref, kind, code, title
     order by rank desc, ref
