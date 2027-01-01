@@ -131,11 +131,15 @@ pub(crate) async fn db() -> PgPool {
     db
 }
 
-/// The schema before 1030 has no circles. These stand-ins give the handlers the column of migration 1059 and the database functions of 1038 with
+/// The schema before 1030 has no circles. These stand-ins give the handlers the columns of migrations 1059 and 1060 and the database functions of 1038 with
 /// the rules of that time: every actor is a home member, and a docs caller writes the repository it registered.
 const HISTORICAL_SHIMS: &str = "begin;
 select pg_advisory_xact_lock(hashtext('hub historical shims'));
 alter table public.ticket_change add column if not exists body_before text;
+alter table public.tickets add column if not exists due_on date, add column if not exists waiting_for text;
+create or replace view public.ticket_holder as
+    select null::bigint as ticket_seq, null::text as holder, null::text as session, null::timestamptz as since where false;
+grant select on public.ticket_holder to hub;
 create or replace function graph.home_member() returns boolean language sql as 'select true';
 create or replace function mailbox.login_owner(p_handle text, out own text, out taken boolean) language sql as $$
     select (select handle from graph.person_login where account = public.instance_account()

@@ -4,7 +4,7 @@
   import { FIB } from '#lib/plan/forms';
   import { wsjfText } from '#lib/plan/flags';
   import { dateFormat, t } from '#lib/i18n/index';
-  import { changeText, groupHistory } from '#lib/history';
+  import { authorText, changeText, groupHistory } from '#lib/history';
   import Discussion from './Discussion.svelte';
   import TextEditor from './TextEditor.svelte';
 
@@ -49,6 +49,16 @@
     <span class="muted">{t('tickets.ticket.meta', { seq: ticket.seq, created: when.format(new Date(ticket.created_at)), updated: when.format(new Date(ticket.updated_at)) })}</span>
   </p>
   {#if ticket.tags.length}<p class="tag">{ticket.tags.join(' · ')}</p>{/if}
+  {#if ticket.waiting_for || ticket.due_on || ticket.holder}
+    <p class="meta small">
+      {#if ticket.waiting_for}<a class="tag" href="/?waiting={encodeURIComponent(ticket.waiting_for)}&view=list">{t('tickets.index.waitsFor', { person: ticket.waiting_for })}</a>{/if}
+      {#if ticket.due_on}<span class="tag">{t('tickets.index.due', { day: ticket.due_on })}</span>{/if}
+      {#if ticket.holder}
+        <span>{t('tickets.index.heldBy', { person: authorText(ticket.holder.holder), since: when.format(new Date(ticket.holder.since)) })}</span>
+        {#if ticket.holder.session}<span>{t('tickets.ticket.session')} <code>{ticket.holder.session}</code></span>{/if}
+      {/if}
+    </p>
+  {/if}
   {#if ticket.assignee || ticket.components?.length}
     <p class="meta small">
       {#if ticket.assignee}<a href="/?assignee={encodeURIComponent(ticket.assignee)}&view=list">@{ticket.assignee}</a>{/if}
@@ -122,6 +132,17 @@
             value={ticket.project}
           /></label
         >
+        <input type="hidden" name="due_on_was" value={ticket.due_on ?? ''} />
+        <input type="hidden" name="waiting_for_was" value={ticket.waiting_for ?? ''} />
+        <label>{t('tickets.field.due')} <input name="due_on" type="date" min="2000-01-01" max="2100-12-31" value={ticket.due_on ?? ''} /></label>
+        {#if data.fields}
+          <label title={t('tickets.ticket.waitingHint')}
+            >{t('tickets.field.waiting')} <select name="waiting_for" value={ticket.waiting_for ?? ''}>
+              <option value="">—</option>
+              {#each data.fields.people as p (p.handle)}<option value={p.handle}>{p.name} ({p.handle})</option>{/each}
+            </select></label
+          >
+        {/if}
         <datalist id="projects">
           {#each data.projects as p (p.project)}<option value={p.project}></option>{/each}
         </datalist>

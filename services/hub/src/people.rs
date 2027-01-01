@@ -311,6 +311,22 @@ async fn attr_node(
     .context("select attr node")?)
 }
 
+/// A ticket can wait only for a person that the actor sees. Nobody is fine too.
+pub(crate) async fn check_waiting(
+    tx: &mut Transaction<'_, Postgres>,
+    handle: Option<&str>,
+) -> Result<(), AppError> {
+    let Some(handle) = handle else {
+        return Ok(());
+    };
+    let (status, error) = match attr_node(tx, "person", handle).await? {
+        Some((_, false)) => return Ok(()),
+        Some((_, true)) => (StatusCode::CONFLICT, "retired"),
+        None => (StatusCode::BAD_REQUEST, "unknown_person"),
+    };
+    Err(err(status, json!({"error": error, "key": handle})))
+}
+
 async fn live_edges(
     tx: &mut Transaction<'_, Postgres>,
     src: i64,

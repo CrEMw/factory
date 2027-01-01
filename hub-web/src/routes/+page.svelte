@@ -3,6 +3,7 @@
   import { enhance } from '$app/forms';
   import { page } from '$app/state';
   import { dateFormat, t } from '#lib/i18n/index';
+  import { authorText } from '#lib/history';
   import { refreshWhileVisible } from '#lib/live';
 
   let { data, form } = $props();
@@ -17,6 +18,11 @@
     updated_at: string;
     assignee?: string | null;
     components?: string[];
+    due_on?: string | null;
+    waiting_for?: string | null;
+    holder?: string | null;
+    held_since?: string | null;
+    blockers?: string[];
   };
 
   const when = dateFormat({ dateStyle: 'medium' });
@@ -63,13 +69,32 @@
   );
 
   // Board drag and drop: a card is dropped on a column, a hidden form submits ?/status.
+  const QUIET_DAYS = [14, 30, 60];
+  const today = new Date().toLocaleDateString('sv'); // YYYY-MM-DD
+  const attention = $derived<{ name: string; on: boolean; change: Record<string, string | number | null> }[]>([
+    { name: t('tickets.index.ready'), on: data.filters.ready, change: { ready: data.filters.ready ? null : 'true' } },
+    { name: t('tickets.index.waiting'), on: !!data.filters.waiting, change: { waiting: data.filters.waiting ? null : 'any' } },
+    { name: t('tickets.index.overdue'), on: !!data.filters.overdue, change: { overdue: data.filters.overdue ? null : 'true' } },
+    ...QUIET_DAYS.map((days) => {
+      const on = data.filters.quiet === String(days);
+      return { name: t('tickets.index.quiet', { n: days }), on, change: { quiet: on ? null : days } };
+    })
+  ]);
+  const exportHref = (format: string) => `/export${href({ format, offset: null })}`;
+  let ticked = $state<string[]>([]);
+  // A tick lives only while its row is on the page.
+  $effect(() => {
+    const shown = data.list?.items.map((item) => item.code) ?? [];
+    untrack(() => (ticked = ticked.filter((code) => shown.includes(code))));
+  });
+
   let moveForm: HTMLFormElement | undefined = $state();
   let moveCode = $state('');
   let moveStatus = $state('');
   let dragging = $state<string | null>(null);
   let over = $state<string | null>(null);
   let creating = $state(untrack(() => !!form && 'create' in form));
-  onMount(() => refreshWhileVisible(() => dragging !== null || creating));
+  onMount(() => refreshWhileVisible(() => dragging !== null || creating || ticked.length > 0));
   function drop(status: string) {
     over = null;
     if (!dragging || !moveForm) return;
@@ -82,6 +107,13 @@
 
 <svelte:head><title>{t('tickets.index.title')} · {data.hubName}</title></svelte:head>
 
+{#snippet marks(item: Item)}
+  {#if item.waiting_for}<span class="tag mark">{t('tickets.index.waitsFor', { person: item.waiting_for })}</span>{/if}
+  {#each item.blockers ?? [] as b (b)}<a class="tag mark" href="/t/{encodeURIComponent(b)}">{t('tickets.index.blockedBy', { code: b })}</a>{/each}
+  {#if item.due_on}<span class="tag" class:mark={item.due_on < today}>{t('tickets.index.due', { day: item.due_on })}</span>{/if}
+  {#if item.holder && item.held_since}<span>{t('tickets.index.heldBy', { person: authorText(item.holder), since: when.format(new Date(item.held_since)) })}</span>{/if}
+{/snippet}
+
 {#snippet card(item: Item)}
   <a class="code" href="/t/{encodeURIComponent(item.code)}"><code>{item.code}</code></a>
   {#if item.priority}<span class="prio {item.priority}">{item.priority}</span>{/if}
@@ -91,6 +123,7 @@
     {#if item.assignee}<a class="plain" href={href({ assignee: item.assignee })}>@{item.assignee}</a>{/if}
     {#each item.components ?? [] as c (c)}<a class="plain comp" href={href({ component: c })}>{c}</a>{/each}
     {#each item.tags as tag (tag)}<a class="plain tag" href={href({ tag })}>#{tag}</a>{/each}
+    {@render marks(item)}
   </div>
 {/snippet}
 
@@ -123,7 +156,7 @@
 
   <div class="bar">
     <form method="GET" class="search" role="search">
-      {#each ['view', 'project', 'status', 'priority', 'tag', 'assignee', 'component', 'sort'] as k (k)}
+      {#each ['view', 'project', 'status', 'priority', 'tag', 'assignee', 'component', 'ready', 'waiting', 'holder', 'overdue', 'quiet', 'sort'] as k (k)}
         {#if page.url.searchParams.get(k)}<input type="hidden" name={k} value={page.url.searchParams.get(k)} />{/if}
       {/each}
       <input type="search" name="q" value={data.filters.q} placeholder={t('tickets.index.searchPlaceholder')} aria-label={t('tickets.index.search')} />
@@ -147,6 +180,14 @@
     </nav>
   </div>
 
+  <div class="bar">
+    <nav class="chips" aria-label={t('tickets.index.attention')}>
+      {#each attention as a (a.name)}<a href={href(a.change)} class:active={a.on} aria-current={a.on ? 'true' : undefined}>{a.name}</a>{/each}
+      {#if data.filters.holder}<a class="active" href={href({ holder: null })}>{t('tickets.index.holder', { person: data.filters.holder })} ×</a>{/if}
+    </nav>
+    {#if data.list}<p class="export small">{t('tickets.index.export')} <a href={exportHref('csv')} download>CSV</a> · <a href={exportHref('md')} download>Markdown</a></p>{/if}
+  </div>
+
   {#if data.people.length || data.components.length || data.filters.assignee || data.filters.component}
     <div class="bar">
       <nav class="chips" aria-label={t('tickets.field.assignee')}>
@@ -159,7 +200,7 @@
         <a href={href({ assignee: 'none' })} class:active={data.filters.assignee === 'none'}>{t('tickets.index.noAssignee')}</a>
       </nav>
       <form method="GET" class="component">
-        {#each ['view', 'project', 'status', 'priority', 'tag', 'assignee', 'q', 'sort'] as k (k)}
+        {#each ['view', 'project', 'status', 'priority', 'tag', 'assignee', 'q', 'ready', 'waiting', 'holder', 'overdue', 'quiet', 'sort'] as k (k)}
           {#if page.url.searchParams.get(k)}<input type="hidden" name={k} value={page.url.searchParams.get(k)} />{/if}
         {/each}
         <select name="component" aria-label={t('tickets.field.component')} value={data.filters.component} onchange={(e) => e.currentTarget.form?.requestSubmit()}>
@@ -184,6 +225,7 @@
   {/if}
 
   {#if form?.message}<p role="alert">{form.message}</p>{/if}
+  {#if form && 'changed' in form}<p role="status">{t('tickets.bulk.changed', { n: form.changed ?? 0 })}</p>{/if}
 
   {#if data.board}
     <form method="POST" action="?/status" use:enhance bind:this={moveForm} hidden>
@@ -262,6 +304,14 @@
       <table>
         <thead>
           <tr>
+            <th
+              ><input
+                type="checkbox"
+                aria-label={t('tickets.bulk.all')}
+                checked={ticked.length > 0 && ticked.length === data.list.items.length}
+                onchange={(e) => (ticked = e.currentTarget.checked ? data.list!.items.map((item) => item.code) : [])}
+              /></th
+            >
             <th>{t('tickets.field.code')}</th><th>{t('tickets.field.summary')}</th><th>{t('tickets.field.status')}</th>
             <th><a class="plain" href={href({ sort: data.filters.sort === 'updated' ? null : 'updated' })}>{t('tickets.index.updated')}{data.filters.sort === 'updated' ? ' ↓' : ''}</a></th>
           </tr>
@@ -269,6 +319,7 @@
         <tbody>
           {#each data.list.items as item (item.code)}
             <tr>
+              <td><input type="checkbox" name="code" form="bulk" value={item.code} bind:group={ticked} aria-label={t('tickets.bulk.tick', { code: item.code })} /></td>
               <td class="nowrap">
                 <a class="code" href="/t/{encodeURIComponent(item.code)}"><code>{item.code}</code></a>
                 {#if item.priority}<span class="prio {item.priority}">{item.priority}</span>{/if}
@@ -280,17 +331,41 @@
                   {#if item.assignee}<a class="plain" href={href({ assignee: item.assignee })}>@{item.assignee}</a>{/if}
                   {#each item.components ?? [] as c (c)}<a class="plain comp" href={href({ component: c })}>{c}</a>{/each}
                   {#each item.tags as tag (tag)}<a class="plain tag" href={href({ tag })}>#{tag}</a>{/each}
+                  {@render marks(item)}
                 </div>
               </td>
               <td>{@render statusSelect(item)}</td>
               <td class="muted nowrap">{when.format(new Date(item.updated_at))}</td>
             </tr>
           {:else}
-            <tr><td colspan="4" class="empty">{t('tickets.index.nothing')}</td></tr>
+            <tr><td colspan="5" class="empty">{t('tickets.index.nothing')}</td></tr>
           {/each}
         </tbody>
       </table>
     </div>
+    {#if ticked.length}
+      <form id="bulk" class="bulk" method="POST" action="?/bulk" use:enhance={() => async ({ result, update }) => {
+        if (result.type === 'success') ticked = [];
+        else if (result.type === 'failure' && Array.isArray(result.data?.refused)) ticked = result.data.refused;
+        await update({ refreshAll: true });
+      }}>
+        <span class="muted">{t('tickets.bulk.ticked', { n: ticked.length })}</span>
+        <select name="status" aria-label={t('tickets.field.status')}>
+          <option value="">{t('tickets.field.status')}: —</option>
+          {#each STATUSES as s (s)}<option>{s}</option>{/each}
+        </select>
+        <select name="priority" aria-label={t('tickets.field.priority')}>
+          <option value="">{t('tickets.field.priority')}: —</option>
+          {#each PRIOS as p (p)}<option>{p}</option>{/each}
+          <option value="none">{t('tickets.index.noPriority')}</option>
+        </select>
+        <select name="project" aria-label={t('tickets.field.project')}>
+          <option value="">{t('tickets.field.project')}: —</option>
+          {#each data.projects as p (p.project)}<option>{p.project}</option>{/each}
+        </select>
+        <button>{t('tickets.bulk.apply')}</button>
+      </form>
+    {/if}
     {#if data.list.total > data.pageSize}
       <nav class="pager" aria-label={t('tickets.index.pages')}>
         {#if data.filters.offset > 0}<a href={href({ offset: Math.max(0, data.filters.offset - data.pageSize) || null })}>{t('tickets.index.prev')}</a>{/if}
@@ -373,6 +448,28 @@
   }
   .tags a {
     font-size: 12px;
+  }
+  .export {
+    margin: 4px 0 12px auto;
+    color: var(--muted);
+  }
+  .bulk {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    position: sticky;
+    bottom: 0;
+    padding: 12px 0;
+    background: var(--bg);
+  }
+  .bulk select {
+    width: auto;
+    max-width: 100%;
+  }
+  .mark {
+    color: var(--text);
+    border-color: var(--accent);
   }
   .component {
     margin-bottom: 12px;

@@ -45,7 +45,7 @@ export const load: PageServerLoad = async ({ fetch, params, locals }) => {
   const fields =
     typeof people === 'string' || typeof components === 'string' || ticket.components === undefined
       ? null
-      : { people: people.filter((p) => !p.retired || p.handle === ticket.assignee), components: components.filter((c) => !c.retired || ticket.components?.includes(c.slug)) };
+      : { people: people.filter((p) => !p.retired || p.handle === ticket.assignee || p.handle === ticket.waiting_for), components: components.filter((c) => !c.retired || ticket.components?.includes(c.slug)) };
   return {
     ticket,
     projects,
@@ -137,6 +137,12 @@ export const actions: Actions = {
       'PATCH',
       `/api/tickets/${encodeURIComponent(params.code)}`,
       { status, project: form.get('project'), priority: priority || null,
+        // Only what the person changed: the answer may have ended the wait while the page was open.
+        ...Object.fromEntries(
+          ['due_on', 'waiting_for']
+            .filter((name) => form.has(name) && form.get(name) !== form.get(`${name}_was`))
+            .map((name) => [name, formText(form.get(name)) || null])
+        ),
         ...(remaining && { remaining_hd: Number(remaining) }) },
       formActor(locals)
     );

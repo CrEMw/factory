@@ -14,6 +14,8 @@ use crate::{AppError, tx};
 
 /// Notifications in one answer: the unread ones first, then the newest.
 const INBOX: i64 = 100;
+/// A due date reminds this many days before it. Reading the inbox makes the reminder, so no job has to run.
+const REMIND_DAYS_AHEAD: i32 = 1;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -182,6 +184,11 @@ pub(crate) async fn inbox(
     Query(query): Query<InboxQuery>,
 ) -> Result<Json<Value>, AppError> {
     let mut tx = tx::begin_graph(&db, &actor).await?;
+    sqlx::query("select public.remind_due($1)")
+        .bind(REMIND_DAYS_AHEAD)
+        .execute(&mut *tx)
+        .await
+        .context("remind of due dates")?;
     let inbox: Value = sqlx::query_scalar(
         "select jsonb_build_object( \
            'unread', (select count(*) from notification n join ticket_change c on c.id = n.change_id \
@@ -198,6 +205,7 @@ pub(crate) async fn inbox(
     .fetch_one(&mut *tx)
     .await
     .context("select inbox")?;
+    tx.commit().await.context("commit reminders")?;
     Ok(Json(inbox))
 }
 

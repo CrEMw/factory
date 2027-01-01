@@ -69,7 +69,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use sqlx::{
     PgPool,
-    postgres::{PgDatabaseError, PgPoolOptions},
+    postgres::{PgConnectOptions, PgDatabaseError, PgPoolOptions},
 };
 use tokio::signal::unix::{SignalKind, signal};
 use tracing::Instrument;
@@ -101,9 +101,20 @@ struct Ticket {
     transcript_ref: Option<String>,
     created_at: chrono::DateTime<chrono::Utc>,
     updated_at: chrono::DateTime<chrono::Utc>,
+    due_on: Option<String>,
+    waiting_for: Option<String>,
 }
 
-const TICKET_COLUMNS: &str = "seq, project, code, summary, status, priority, tags, body, transcript_ref, created_at, updated_at";
+const TICKET_COLUMNS: &str = "seq, project, code, summary, status, priority, tags, body, transcript_ref, created_at, updated_at, \
+     due_on::text, waiting_for";
+
+/// Who took a ticket into work (view ticket_holder).
+#[derive(Serialize, sqlx::FromRow)]
+struct Holder {
+    holder: String,
+    session: Option<String>,
+    since: chrono::DateTime<chrono::Utc>,
+}
 
 #[derive(Serialize, sqlx::FromRow)]
 struct DocumentRef {
@@ -119,6 +130,7 @@ struct TicketDetail {
     #[serde(flatten)]
     ticket: Ticket,
     documents: Vec<DocumentRef>,
+    holder: Option<Holder>,
     /// Assignee and components from graph edges.
     #[serde(flatten)]
     fields: people::TicketFields,
@@ -174,6 +186,12 @@ struct TicketPatch {
     /// The full set of components: extra ones are removed, missing ones are added.
     components: Option<Vec<String>>,
     properties: Option<serde_json::Value>,
+    /// The day the ticket is due, YYYY-MM-DD: no field (leave as is) or null (clear).
+    #[serde(default, deserialize_with = "some_or_null")]
+    due_on: Option<Option<String>>,
+    /// Handle of the person whose answer the ticket waits for: no field (leave as is) or null (clear).
+    #[serde(default, deserialize_with = "some_or_null")]
+    waiting_for: Option<Option<String>>,
     /// Atomically record the initial remaining duration when starting scheduled work.
     remaining_hd: Option<i64>,
     /// Refuse with ticket_changed when the ticket changed after this updated_at, so an edit loses no parallel write.
@@ -185,6 +203,15 @@ fn some_or_null<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<Option<String>>, D::Error> {
     Option::<String>::deserialize(d).map(Some)
+}
+
+const DUE_RULE: &str = "due date: a day as YYYY-MM-DD";
+
+/// One spelling per day, so that the same day is the same fact.
+fn valid_day(day: &str) -> bool {
+    use chrono::Datelike;
+    chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d")
+        .is_ok_and(|d| (1..=9999).contains(&d.year()) && d.to_string() == day)
 }
 
 #[derive(Debug)]
@@ -359,10 +386,18 @@ async fn get_ticket(
     .instrument(telemetry::db_span("select ticket documents"))
     .await
     .context("select ticket documents")?;
+    let holder =
+        sqlx::query_as("select holder, session, since from ticket_holder where ticket_seq = $1")
+            .bind(ticket.seq)
+            .fetch_optional(&mut *tx)
+            .instrument(telemetry::db_span("select ticket holder"))
+            .await
+            .context("select ticket holder")?;
     let fields = people::ticket_fields(&mut *tx, ticket.seq).await?;
     Ok(Json(TicketDetail {
         ticket,
         documents,
+        holder,
         fields,
     }))
 }
@@ -551,6 +586,11 @@ async fn update_ticket(
     if patch.tags.as_deref().is_some_and(|t| !valid_tags(t)) {
         return Err(bad("tags: up to 30, each 1 to 60 bytes"));
     }
+    let due = patch.due_on.as_ref().map(|d| non_empty(d.as_deref()));
+    if due.flatten().is_some_and(|d| !valid_day(d)) {
+        return Err(bad(DUE_RULE));
+    }
+    let waiting = patch.waiting_for.as_ref().map(|w| non_empty(w.as_deref()));
     let tags: Option<Vec<&str>> = patch
         .tags
         .as_ref()
@@ -561,11 +601,28 @@ async fn update_ticket(
     };
     fields.check()?;
     let mut tx = tx::begin_graph(&db, &actor).await?;
+    if waiting.flatten().is_some() {
+        // The same person again is fine, even one who left since: the other fields must stay editable.
+        let same: Option<(bool,)> = sqlx::query_as(
+            "select waiting_for is not distinct from $2 from tickets where code = $1",
+        )
+        .bind(&code)
+        .bind(waiting.flatten())
+        .fetch_optional(&mut *tx)
+        .instrument(telemetry::db_span("select waiting person"))
+        .await
+        .context("select waiting person")?;
+        if same == Some((false,)) {
+            people::check_waiting(&mut tx, waiting.flatten()).await?;
+        }
+    }
     let row: Option<Ticket> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "update tickets set \
             project = coalesce($2, project), summary = coalesce($3, summary), status = coalesce($4, status), \
             body = coalesce($5, body), priority = case when $6 then $7 else priority end, \
-            tags = coalesce($8, tags), updated_at = now() \
+            tags = coalesce($8, tags), updated_at = now(), \
+            due_on = case when $10 then $11::date else due_on end, \
+            waiting_for = case when $12 then $13 else waiting_for end \
          where code = $1 and ($9::timestamptz is null or updated_at = $9) returning {TICKET_COLUMNS}"
     )))
     .bind(&code)
@@ -577,6 +634,10 @@ async fn update_ticket(
     .bind(priority.flatten())
     .bind(tags)
     .bind(patch.if_updated_at)
+    .bind(due.is_some())
+    .bind(due.flatten())
+    .bind(waiting.is_some())
+    .bind(waiting.flatten())
     .fetch_optional(&mut *tx)
     .instrument(telemetry::db_span("update ticket"))
     .await
@@ -938,7 +999,8 @@ async fn run() -> anyhow::Result<()> {
     }
     let db = PgPoolOptions::new()
         .max_connections(5)
-        .connect(&uri)
+        // JIT compiles the long access policies for seconds to save milliseconds: every query here is short.
+        .connect_with(uri.parse::<PgConnectOptions>()?.options([("jit", "off")]))
         .await
         .context("connect to hub database")?;
     // Migrations run only in `hub migrate` (Job hub-db-migrate as the app owner); the service as role hub

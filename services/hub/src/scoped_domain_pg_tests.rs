@@ -52,7 +52,7 @@ pub(crate) async fn call(
     if kind == "agent" {
         request = request.header(
             tx::ACTOR_META_HEADER,
-            r#"{"claim":{"why":"Scoped domain API test."}}"#,
+            r#"{"claim":{"why":"Scoped domain API test.","session":"s-1"}}"#,
         );
     }
     let body = if body.is_null() {

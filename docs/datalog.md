@@ -161,6 +161,11 @@ blocks(T, "6b").
 - `hub_comment("4r", "Text").` adds to the discussion of a ticket, and `@name` in the text notifies a person. `retract` withdraws
   your own comment with that text. Read the discussion with its authors and times, and the texts before each change, with
   `?- hub_discussion("4r", At, Author, Kind, Text).` and `?- hub_text_before("4r", "body", At, Author, Text).` Migration 1059.
+- `hub_due("4r", "2027-05-31").` sets the day a ticket is due. `hub_waiting("4r", "alice").` says that it waits for the answer of
+  a person, by handle. The person is notified, and the person's comment or the end of the ticket ends the wait. Migration 1060.
+- `?- hub_holder("4r", Person, Session, Since).` tells who took a ticket in work. `hub_created(T, At)` and `hub_updated(T, At)` have
+  its dates, and `hub_change(T, At, Field, Author, Kind, Session, Old, New)` its journal. Tickets that changed this year:
+  `?- hub_updated(T, At), At > "2027-01-01".`
 - `blocks("4r", "6b").` asserts a link and `retract blocks("4r", "6b").` withdraws it. The same goes for every relation
   that the ontology lets you write. A program can withdraw one `part_of` and assert another.
 - Fields and links belong to the circles of their objects, so they take no `@`. Both objects must be visible to

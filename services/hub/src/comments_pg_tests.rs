@@ -423,6 +423,7 @@ async fn discussion_texts_and_inbox_follow_the_circles() {
     )
     .await;
     assert!(unread(&hub, "bob").await.is_empty());
+    attention(&hub, &owner, &id).await;
 
     drop(hub);
     db.close().await;
@@ -436,4 +437,167 @@ async fn discussion_texts_and_inbox_follow_the_circles() {
 async fn read_graphql(hub: &Router, query: &str) -> Value {
     let body = json!({"operation": "query", "request": {"query": query}});
     ok(hub, "carol", "human", "POST", crate::datalog::PATH, body).await
+}
+
+/// Who holds a ticket, whom it waits for, when it is due, and the changes as facts (migration 1060).
+async fn attention(hub: &Router, owner: &PgPool, id: &str) {
+    let write = |user: &'static str, program: &str| {
+        let body = json!({ "program": program.replace("$A", id) });
+        async move { call(hub, user, "agent", "POST", crate::datalog::WRITE_PATH, body).await }
+    };
+    let rows = |program: &str| {
+        let body = json!({ "program": program.replace("$A", id) });
+        async move {
+            let path = crate::datalog::READ_PATH;
+            ok(hub, "carol", "human", "POST", path, body).await["rows"].clone()
+        }
+    };
+    let page = |query: &'static str| async move {
+        let path = format!("/api/ticket-page?{query}");
+        let page = ok(hub, "carol", "human", "GET", &path, Value::Null).await;
+        let codes = page["items"].as_array().unwrap().iter();
+        codes
+            .map(|t| t["code"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    for user in ["alice", "bob", "carol"] {
+        clear(hub, user).await;
+    }
+
+    // The agent of Bob takes the ticket and asks Bob. His own agent acts under his login, and he hears of it all the same.
+    let take = r#"retract hub_status("$A","doing"). hub_status("$A","open")."#;
+    assert_eq!(write("bob", take).await.0, StatusCode::OK);
+    let take =
+        r#"retract hub_status("$A","open"). hub_status("$A","doing"). hub_waiting("$A","bob")."#;
+    let (status, out) = write("bob", take).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(
+        rows(r#"?- hub_holder("$A",Who,Session,_)."#).await,
+        json!([["bob", "s-1"]])
+    );
+    assert_eq!(unread(hub, "bob").await, heard("waiting", "a"));
+    for query in ["waiting=bob", "waiting=any", "holder=bob"] {
+        assert_eq!(page(query).await, ["a"], "{query}");
+    }
+    for query in ["waiting=carol", "holder=alice", "quiet=1", "overdue=true"] {
+        assert!(page(query).await.is_empty(), "{query}");
+    }
+    let ticket = ok(hub, "carol", "human", "GET", "/api/tickets/a", Value::Null).await;
+    assert_eq!(ticket["holder"]["session"], "s-1");
+
+    // Only the person ends the wait with an answer: not the agent, and not somebody else.
+    let comments = "/api/tickets/a/comments";
+    for (user, kind, waits) in [
+        ("bob", "agent", true),
+        ("alice", "human", true),
+        ("bob", "human", false),
+    ] {
+        ok(hub, user, kind, "POST", comments, json!({"text": kind})).await;
+        assert_eq!(
+            !page("waiting=bob").await.is_empty(),
+            waits,
+            "{user} {kind}"
+        );
+    }
+    // The answer counts as a change: an edit begun before it cannot put the wait back.
+    let stale = json!({"waiting_for": "bob", "if_updated_at": ticket["updated_at"]});
+    let path = "/api/tickets/a";
+    assert_eq!(
+        refused(hub, "alice", "human", "PATCH", path, stale).await,
+        StatusCode::CONFLICT
+    );
+    // A person who left stays on the ticket, and nobody can be asked anew.
+    let gone =
+        json!({"handle": "gone", "name": "Gone", "email": null, "aliases": [], "is_agent": false});
+    ok(hub, "alice", "human", "POST", "/api/people", gone).await;
+    ok(
+        hub,
+        "alice",
+        "human",
+        "PATCH",
+        path,
+        json!({"waiting_for": "gone"}),
+    )
+    .await;
+    let retire = "update graph.node set retired_at = now(), retire_reason = 'test' where kind = 'person' and key = 'gone'";
+    let retired = sqlx::query(retire).execute(owner).await.unwrap();
+    assert_eq!(retired.rows_affected(), 1);
+    let same = json!({"waiting_for": "gone", "priority": "p1"});
+    ok(hub, "alice", "human", "PATCH", path, same.clone()).await;
+    ok(
+        hub,
+        "alice",
+        "human",
+        "PATCH",
+        path,
+        json!({"waiting_for": null}),
+    )
+    .await;
+    assert_eq!(
+        refused(hub, "alice", "human", "PATCH", path, same).await,
+        StatusCode::CONFLICT
+    );
+    clear(hub, "bob").await;
+    // A finished ticket waits for nobody, and nobody holds it.
+    let finish = r#"hub_waiting("$A","alice"). ?- hub_waiting("$A",W)."#;
+    assert_eq!(write("bob", finish).await.1["rows"], json!([["alice"]]));
+    for (program, status) in [
+        (r#"hub_waiting("$A","nobody")."#, StatusCode::BAD_REQUEST),
+        (r#"hub_due("$A","2027-02-30")."#, StatusCode::BAD_REQUEST),
+        (r#"hub_due("$A","0000-01-01")."#, StatusCode::BAD_REQUEST),
+        (r#"hub_due("$A","2027-2-3")."#, StatusCode::BAD_REQUEST),
+        (r#"hub_status("$A","done")."#, StatusCode::OK),
+    ] {
+        assert_eq!(write("bob", program).await.0, status, "{program}");
+    }
+    assert_eq!(rows(r#"?- hub_waiting("$A",W)."#).await, json!([]));
+    assert_eq!(rows(r#"?- hub_holder("$A",W,S,T)."#).await, json!([]));
+
+    // A due date reminds once, and again after it moved. A date far ahead is silent.
+    let patch = |body: Value| ok(hub, "alice", "human", "PATCH", "/api/tickets/a", body);
+    patch(json!({"status": "open", "assignee": "bob"})).await;
+    clear(hub, "bob").await;
+    for (day, reminded) in [
+        ("2999-01-01", false),
+        ("2026-01-01", true),
+        ("2026-01-02", true),
+    ] {
+        patch(json!({ "due_on": day })).await;
+        let expected = if reminded { heard("due", "a") } else { vec![] };
+        for _ in 0..2 {
+            assert_eq!(unread(hub, "bob").await, expected, "{day}");
+        }
+        clear(hub, "bob").await;
+    }
+    assert!(unread(hub, "carol").await.is_empty());
+    assert_eq!(page("overdue=true").await, ["a"]);
+    let bad = refused(
+        hub,
+        "alice",
+        "human",
+        "PATCH",
+        "/api/tickets/a",
+        json!({"due_on": "soon"}),
+    )
+    .await;
+    assert_eq!(bad, StatusCode::BAD_REQUEST);
+
+    // New tickets take both, and the journal is readable as facts.
+    let new = r#"ticket(T)@"home". hub_title(T,"New"). hub_project(T,"demo"). hub_due(T,"2030-05-06"). hub_waiting(T,"carol").
+        ?- hub_due(T,D), hub_waiting(T,W), ticket(T)."#;
+    let (status, out) = write("bob", new).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(unread(hub, "carol").await.len(), 1);
+    assert_eq!(
+        rows(r#"?- hub_change("$A",_,"due",Who,"human","",Old,"2026-01-02"), hub_due("$A",D)."#)
+            .await,
+        json!([["alice", "2026-01-01", "2026-01-02"]])
+    );
+    assert_eq!(
+        rows(r#"?- hub_change("$A",_,"status","bob",_,S,"open","doing")."#).await,
+        json!([["s-1"]])
+    );
+    let recent =
+        r#"?- hub_updated(T,At), At > "2026-01-01", hub_created(T,Made), Made <= At, T = "$A"."#;
+    assert_eq!(rows(recent).await.as_array().unwrap().len(), 1);
 }

@@ -15,9 +15,11 @@ export type TicketRow = {
 };
 /** Ticket assignee (handle) and components (slug) from graph edges. The old hub does not return them. */
 export type TicketFields = { assignee?: string | null; components?: string[] };
+/** Due day and the person whose answer the ticket waits for. The old hub does not return them. */
+export type TicketAttention = { due_on?: string | null; waiting_for?: string | null };
 /** List row from /api/ticket-page: without the ticket text. */
 export type TicketItem = Pick<TicketRow, 'code' | 'project' | 'summary' | 'status' | 'priority' | 'tags' | 'updated_at'> &
-  TicketFields;
+  TicketFields & TicketAttention & { holder?: string | null; held_since?: string | null; blockers?: string[] };
 export type TicketPage = { total: number; items: TicketItem[] };
 export type TicketStats = {
   cells: { status: string; priority: string | null; tickets: number }[];
@@ -40,7 +42,10 @@ export type DocumentPage = {
   items: DocumentRow[];
 };
 export type DocumentRef ={ repo: string; path: string; role: string; title: string; rel: string };
-export type Ticket = TicketRow & TicketFields & { body: string; transcript_ref: string | null; documents: DocumentRef[] };
+export type Ticket = TicketRow & TicketFields & TicketAttention & {
+  /** Who took the ticket into work, in which session, and since when. */
+  holder?: { holder: string; session: string | null; since: string } | null;
+} & { body: string; transcript_ref: string | null; documents: DocumentRef[] };
 /** Person from /api/people: tickets and active count live assignments (all, and open or doing). */
 export type Person = {
   handle: string;
@@ -229,7 +234,7 @@ export type Discussion = {
 /** GET /api/notifications: the unread ones first, then the newest. */
 export type Inbox = {
   unread: number;
-  items: { id: number; reason: 'assigned' | 'mentioned' | 'comment' | 'status'; read: boolean; at: string; new: unknown; author: string; kind: string; code: string; summary: string }[];
+  items: { id: number; reason: 'assigned' | 'mentioned' | 'comment' | 'status' | 'waiting' | 'due'; read: boolean; at: string; new: unknown; author: string; kind: string; code: string; summary: string }[];
 };
 
 export const FRESH_MS = 5 * 60_000;

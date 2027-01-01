@@ -48,6 +48,14 @@ pub struct PageQuery {
     pub assignee: Option<String>,
     /// Component slug.
     pub component: Option<String>,
+    /// Handle of a person, or any: unfinished tickets that wait for an answer.
+    pub waiting: Option<String>,
+    /// Who took the ticket into work: a handle.
+    pub holder: Option<String>,
+    /// true: unfinished tickets past their due day.
+    pub overdue: Option<String>,
+    /// Unfinished tickets without any change (fields, links, comments) for this many days.
+    pub quiet: Option<i32>,
 }
 
 /// Assignee in a filter: a person by handle or "no assignee".
@@ -69,6 +77,11 @@ pub struct Filters {
     pub ready: bool,
     pub assignee: Option<Assignee>,
     pub component: Option<String>,
+    /// Some(None): any person.
+    pub waiting: Option<Option<String>>,
+    pub holder: Option<String>,
+    pub overdue: bool,
+    pub quiet: Option<i32>,
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -142,11 +155,26 @@ pub fn parse(q: &PageQuery) -> Result<(Filters, Sort, i64, i64), AppError> {
     if offset < 0 {
         return Err(bad("offset: 0 or more"));
     }
-    let ready = match non_empty(q.ready.as_deref()) {
-        None | Some("false" | "0") => false,
-        Some("true" | "1") => true,
-        Some(_) => return Err(bad("ready: true or false")),
+    let switch = |value: &Option<String>, message| match non_empty(value.as_deref()) {
+        None | Some("false" | "0") => Ok(false),
+        Some("true" | "1") => Ok(true),
+        Some(_) => Err(bad(message)),
     };
+    let ready = switch(&q.ready, "ready: true or false")?;
+    let overdue = switch(&q.overdue, "overdue: true or false")?;
+    let person = |value: &Option<String>| non_empty(value.as_deref()).map(str::to_lowercase);
+    let waiting = person(&q.waiting).map(|h| Some(h).filter(|h| h != "any"));
+    let holder = person(&q.holder);
+    if [waiting.as_ref().and_then(Option::as_ref), holder.as_ref()]
+        .into_iter()
+        .flatten()
+        .any(|h| !valid_handle(h))
+    {
+        return Err(bad("waiting: handle or any; holder: handle"));
+    }
+    if q.quiet.is_some_and(|days| !(1..=3650).contains(&days)) {
+        return Err(bad("quiet: 1 to 3650 days"));
+    }
     let assignee = match non_empty(q.assignee.as_deref()).map(str::to_lowercase) {
         None => None,
         Some(h) if h == "none" => Some(Assignee::Nobody),
@@ -168,6 +196,10 @@ pub fn parse(q: &PageQuery) -> Result<(Filters, Sort, i64, i64), AppError> {
             ready,
             assignee,
             component,
+            waiting,
+            holder,
+            overdue,
+            quiet: q.quiet,
         },
         sort,
         limit,
@@ -247,6 +279,34 @@ fn push_where(b: &mut QueryBuilder<Postgres>, f: &Filters, skip_status: bool) {
     if let Some(c) = &f.component {
         b.push(IN_COMPONENT).push_bind(c.clone()).push(")");
     }
+    if f.waiting.is_some() || f.overdue || f.quiet.is_some() {
+        b.push(" and status in ('open', 'doing')");
+    }
+    match &f.waiting {
+        None => {}
+        Some(None) => {
+            b.push(" and waiting_for is not null");
+        }
+        Some(Some(h)) => {
+            b.push(" and waiting_for = ").push_bind(h.clone());
+        }
+    }
+    if let Some(h) = &f.holder {
+        b.push(" and seq in (select ticket_seq from ticket_holder where holder = ")
+            .push_bind(h.clone())
+            .push(")");
+    }
+    if f.overdue {
+        b.push(concat!(" and due_on < ", local_date!("now()")));
+    }
+    if let Some(days) = f.quiet {
+        b.push(" and updated_at < now() - make_interval(days => ")
+            .push_bind(days)
+            .push(") and not exists (select from ticket_change qc where qc.account = (select public.instance_account()) \
+                   and qc.ticket_seq = tickets.seq and qc.at >= now() - make_interval(days => ")
+            .push_bind(days)
+            .push("))");
+    }
 }
 
 /// The ticket's live confirmed assignee; push_where appends the condition on gp and closes the bracket itself.
@@ -273,7 +333,13 @@ const FIELDS_JOIN: &str = " left join lateral (select gp.handle as assignee from
     join graph.edge e on e.src = gt.node_id and e.rel = 'in_component' \
      and e.state = 'confirmed' and e.valid_to is null \
     join graph.component gc on gc.node_id = e.dst \
-    where gt.ticket_seq = tickets.seq) fc on true";
+    where gt.ticket_seq = tickets.seq) fc on true \
+    left join ticket_holder h on h.ticket_seq = tickets.seq \
+    left join lateral (select array_agg(o.code order by o.code) as blockers from graph.ticket gt \
+    join graph.edge e on e.dst = gt.node_id and e.rel = 'blocks' \
+     and e.state = 'confirmed' and e.valid_to is null \
+    join graph.ticket ot on ot.node_id = e.src join tickets o on o.seq = ot.ticket_seq \
+    where gt.ticket_seq = tickets.seq and o.status in ('open', 'doing')) fb on true";
 
 /// Ready for work: open; no confirmed live subtask (part_of into this ticket) and no confirmed
 /// live blocker (blocks into this ticket) is open or doing; the ticket itself is not a duplicate (no live confirmed duplicates
@@ -313,6 +379,13 @@ pub struct TicketItem {
     pub assignee: Option<String>,
     /// Component slugs.
     pub components: Vec<String>,
+    pub due_on: Option<String>,
+    pub waiting_for: Option<String>,
+    /// Who took the ticket into work, and since when.
+    pub holder: Option<String>,
+    pub held_since: Option<chrono::DateTime<chrono::Utc>>,
+    /// Codes of the unfinished tickets that block this one.
+    pub blockers: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -346,7 +419,8 @@ pub async fn ticket_page(
         .context("count tickets")?;
     let mut rows = QueryBuilder::new(
         "select code, project, summary, status, priority, tags, updated_at, fa.assignee, \
-         coalesce(fc.components, '{}') as components from tickets",
+         coalesce(fc.components, '{}') as components, due_on::text, waiting_for, h.holder, h.since as held_since, \
+         coalesce(fb.blockers, '{}') as blockers from tickets",
     );
     rows.push(FIELDS_JOIN);
     push_where(&mut rows, &f, false);

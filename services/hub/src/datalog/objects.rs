@@ -8,13 +8,15 @@ use super::program::{Error, Result};
 use super::{Actor, Tx, db_error};
 use crate::{AppError, graph};
 
-const FIELDS: [&str; 9] = [
+const FIELDS: [&str; 11] = [
     "hub_title",
     "hub_project",
     "hub_body",
     "hub_priority",
     "hub_status",
     "hub_tag",
+    "hub_due",
+    "hub_waiting",
     "hub_effort",
     "hub_delay",
     "hub_comment",
@@ -342,9 +344,11 @@ async fn ticket(
             Option<String>,
             String,
             Vec<String>,
+            Option<String>,
+            Option<String>,
         );
         let row: Option<Row> = sqlx::query_as(
-            "select t.seq,t.summary,t.project,t.body,t.priority,t.status,t.tags from public.tickets t
+            "select t.seq,t.summary,t.project,t.body,t.priority,t.status,t.tags,t.due_on::text,t.waiting_for from public.tickets t
              where t.seq=(select g.ticket_seq from graph.ticket g where g.account=public.instance_account() and g.node_id=$1)
              for no key update",
         )
@@ -352,7 +356,7 @@ async fn ticket(
         .fetch_optional(&mut **tx)
         .await
         .map_err(db_error)?;
-        let Some((found, title, project, body, priority, status, tags)) = row else {
+        let Some((found, title, project, body, priority, status, tags, due, waiting)) = row else {
             // Row security skips a visible ticket that the actor may not write.
             let visible: bool = sqlx::query_scalar(
                 "select exists(select from graph.ticket where account=public.instance_account() and node_id=$1)",
@@ -378,6 +382,8 @@ async fn ticket(
             ("hub_body", Some(body).filter(|b| !b.is_empty())),
             ("hub_priority", priority),
             ("hub_status", Some(status)),
+            ("hub_due", due),
+            ("hub_waiting", waiting),
         ]
         .into_iter()
         .filter_map(|(field, value)| Some((field.to_owned(), [value?].into())))
@@ -417,6 +423,7 @@ async fn ticket(
         required("hub_status")?,
     );
     let priority = one("hub_priority");
+    let (due, waiting) = (one("hub_due"), one("hub_waiting"));
     let wanted = after.get("hub_tag").cloned().unwrap_or_default();
     let mut tags = old_tags;
     tags.retain(|t| wanted.contains(t));
@@ -438,10 +445,20 @@ async fn ticket(
             crate::valid_tags(&tags),
             "hub_tag: up to 30, each 1 to 60 bytes",
         ),
+        (due.is_none_or(crate::valid_day), crate::DUE_RULE),
     ] {
         if !valid {
             return Err(Error::new(message));
         }
+    }
+    if waiting
+        != before
+            .get("hub_waiting")
+            .and_then(|v| v.first().map(String::as_str))
+    {
+        crate::people::check_waiting(tx, waiting)
+            .await
+            .map_err(failed)?;
     }
     // A new project is an object of the home circle.
     let known: bool = sqlx::query_scalar(
@@ -486,6 +503,19 @@ async fn ticket(
         .execute(&mut **tx)
         .await
         .map_err(db_error)?;
+    // An update of its own, so that the journal and the inbox hear of them on a new ticket too.
+    if ["hub_due", "hub_waiting"]
+        .iter()
+        .any(|f| one(f) != before.get(*f).and_then(|v| v.first().map(String::as_str)))
+    {
+        sqlx::query("update public.tickets set due_on=$2::date,waiting_for=$3 where seq=$1")
+            .bind(seq)
+            .bind(due)
+            .bind(waiting)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_error)?;
+    }
     Ok(seq)
 }
 

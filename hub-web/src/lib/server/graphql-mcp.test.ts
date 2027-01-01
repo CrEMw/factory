@@ -44,15 +44,18 @@ test('direct Datalog tools send only program inputs to Hub and preserve signed-i
     assert.match(writeTool.description, /optional final \?- query/);
     assert.match(readTool.description, /fresh predicate names.*declarations or retractions/);
     assert.deepEqual(Object.keys(readTool.inputSchema.properties), ['program', 'limit', 'after']);
-    assert.deepEqual(Object.keys(writeTool.inputSchema.properties), ['program', 'operation_id']);
+    assert.deepEqual(Object.keys(writeTool.inputSchema.properties), ['program', 'operation_id', 'why', 'model', 'effort', 'ultracode', 'session']);
     const run = async (name: string, args: object) => JSON.parse((await tool(name, args, 'alice')).result.content[0].text);
     assert.deepEqual(await run('read_datalog', { program }), readResult);
     const write = { program: 'home_note("a")@"home".' };
     assert.deepEqual(await run('write_datalog', write), writeResult);
+    const stated = { why: 'Take it', model: 'm-1', session: 's-1' };
+    assert.deepEqual(await run('write_datalog', { ...write, ...stated }), writeResult);
     const client = 'test-client';
     assert.deepEqual(sent, [
       { path: '/api/datalog/read', body: { program }, meta: { client } },
-      { path: '/api/datalog/write', body: write, meta: { client, claim: { why: 'Write with write_datalog' } } }
+      { path: '/api/datalog/write', body: write, meta: { client, claim: { why: 'Write with write_datalog' } } },
+      { path: '/api/datalog/write', body: write, meta: { client, claim: stated } }
     ]);
   } finally {
     fetchMock.mock.restore();
