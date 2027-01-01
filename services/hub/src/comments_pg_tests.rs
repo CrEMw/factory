@@ -640,6 +640,11 @@ async fn attention(hub: &Router, owner: &PgPool, id: &str) {
         ),
         (r#"hub_status("$T","done")."#, "2096-02-29"),
         (r#"hub_status("$T","done")."#, "2096-03-31"),
+        // A month end that people choose is a new beginning.
+        (
+            r#"hub_due("$T","2096-04-30"). hub_status("$T","done")."#,
+            "2096-05-30",
+        ),
         (
             r#"hub_due("$T","2097-06-15"). hub_status("$T","done")."#,
             "2097-07-15",
@@ -661,6 +666,19 @@ async fn attention(hub: &Router, owner: &PgPool, id: &str) {
             at = open[0][0].as_str().unwrap().to_owned();
         }
     }
+    // To open a ticket again and say whom it waits for is one program too.
+    let (status, out) = write(
+        "bob",
+        r#"hub_status("$A","open"). hub_waiting("$A","bob"). ?- hub_waiting("$A",W)."#,
+    )
+    .await;
+    assert_eq!(
+        (status, &out["rows"]),
+        (StatusCode::OK, &json!([["bob"]])),
+        "{out}"
+    );
+    let (status, out) = write("bob", r#"hub_status("$A","done")."#).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
     let weeks = ok(
         hub,
         "carol",

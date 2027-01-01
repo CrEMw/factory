@@ -16,7 +16,8 @@ CREATE POLICY read ON public.commit_ticket FOR SELECT TO hub USING (
 REVOKE ALL ON public.commit_ticket FROM hub, hub_web;
 GRANT SELECT ON public.commit_ticket TO hub;
 
--- A commit names a ticket in its title, `fix(api): 1a2: ...`, or closes it with a line `Closes: 1a2, 1a3` of its own.
+-- A commit names a ticket in its title, `fix(api): 1a2: ...`, or closes it with a line `Closes: 1a2, 1a3` of its own
+-- outside of code blocks. A line with other words than codes closes nothing.
 -- Every commit counts once, so a ticket that people open again stays open when the same commits come again.
 CREATE FUNCTION public.sync_commits(p_repo text, p_ancestors jsonb, p_commits jsonb) RETURNS integer
     LANGUAGE plpgsql SET search_path TO 'pg_catalog', 'pg_temp' AS $$
@@ -35,11 +36,12 @@ BEGIN
         SELECT p_repo, c->>'sha', t.seq, left(split_part(c->>'message', E'\n', 1), 300), bool_or(n.closes)
         FROM jsonb_array_elements(p_commits) c
         CROSS JOIN LATERAL (
-            SELECT m[1] AS codes, true AS closes FROM regexp_matches(c->>'message', '^closes:([^\n]*)$', 'gin') m
+            SELECT m[1] AS codes, true AS closes FROM regexp_matches(public.doc_strip_code(c->>'message'),
+                '^closes:[ \t]*([0-9a-z]{1,4}(?:[ \t]*,[ \t]*[0-9a-z]{1,4})*)[ \t]*$', 'gin') m
             UNION ALL
             SELECT substring(split_part(c->>'message', E'\n', 1) FROM '^[a-z]+(?:\([^)]*\))?!?: ([0-9a-z]{1,4}(?:, ?[0-9a-z]{1,4})*): '), false
         ) n
-        CROSS JOIN LATERAL regexp_split_to_table(btrim(lower(n.codes)), '[\s,]+') AS named(code)
+        CROSS JOIN LATERAL regexp_split_to_table(lower(n.codes), '[ \t]*,[ \t]*') AS named(code)
         JOIN public.tickets t ON t.code = named.code
         WHERE public.doc_ticket_linkable(t.seq)
         GROUP BY 2, 3, 4

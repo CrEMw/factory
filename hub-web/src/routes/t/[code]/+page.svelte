@@ -211,7 +211,7 @@
               <label
                 >{f.name.replace(/^[^_]+_/, '').replaceAll('_', ' ')}
                 {#if !f.one || f.type === 'string'}
-                  <textarea name={f.name} rows={Math.min(6, text.split('\n').length + (f.one ? 0 : 1))} value={text} title={f.one ? undefined : t('tickets.own.lines')}></textarea>
+                  <textarea name={f.name} rows={Math.min(6, text.split('\n').length + (f.one ? 0 : 1))} value={text} readonly={!f.one && f.values.some((v) => String(v).includes('\n'))} title={f.one ? undefined : t('tickets.own.lines')}></textarea>
                 {:else if f.type === 'boolean'}
                   <select name={f.name} value={text}><option value="">—</option><option value="true">{t('tickets.own.yes')}</option><option value="false">{t('tickets.own.no')}</option></select>
                 {:else}

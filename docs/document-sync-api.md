@@ -74,7 +74,7 @@ A commit names a ticket in its title, `fix(api): 1a2: round the sum`, or closes 
 Closes: 1a2, 1a3
 ```
 
-The hub sets the ticket to done and writes the title and the commit into its discussion. Both forms are in the Datalog predicate
+The line has codes only, and a line in a code block does not count. The hub sets the ticket to done and writes the title and the commit into its discussion. Both forms are in the Datalog predicate
 `hub_commit(ticket, at, repo, sha, title)`, so tickets with merged code that are still open are
 `?- hub_commit(T,_,_,_,X), hub_status(T,"doing").` Only tickets of the home circle are reached, other codes are ignored. Every commit
 counts once: send the last ones each time, and a ticket that people open again stays open. The response has the number of closed

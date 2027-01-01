@@ -855,7 +855,7 @@ async fn domain_routes_follow_circle_grants() {
         .to_owned();
     let commits = |sha: &str| {
         json!({"repo": "acme/widgets", "revision": REVISION, "ancestors": [REVISION], "documents": [], "commits": [
-            {"sha": sha, "message": format!("fix(api): {human}: a mention only\n\nCloses: {fixed}, pvt1, zz9\n")}]})
+            {"sha": sha, "message": format!("fix(api): {human}: a mention only\n\nCloses: {human} and more\n\n```\nCloses: {human}\n```\n\nCloses: {fixed}, pvt1, zz9\n")}]})
     };
     let push = |body: Value| {
         let request = Request::post("/api/documents/sync")

@@ -238,7 +238,8 @@ export const actions: Actions = {
       const text = formText(form.get(field.name)).replaceAll('\r\n', '\n');
       if (text === was?.join('\n')) continue;
       const now = parseValues(field, text);
-      if (!was || !now) return fail(400, { ownMessage: t('tickets.own.badValue', { name: field.name }) });
+      // One value a line cannot show a value that has lines itself.
+      if (!was || !now || (!field.one && was.some((value) => String(value).includes('\n')))) return fail(400, { ownMessage: t('tickets.own.badValue', { name: field.name }) });
       changes.push(changeProgram(field, id, circle, was, now));
     }
     const program = changes.filter(Boolean).join('\n');

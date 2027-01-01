@@ -51,6 +51,19 @@ $$;
 CREATE TRIGGER ticket_repeated BEFORE UPDATE OF status ON public.tickets FOR EACH ROW
     WHEN (NEW.status = 'done' AND OLD.status <> 'done' AND NEW.repeat_every IS NOT NULL) EXECUTE FUNCTION public.ticket_repeated();
 
+-- A date or a repetition that people set begins the series anew. By its name it runs before ticket_repeated.
+-- The next ticket of a series has no day before it gets one, so it keeps it.
+CREATE FUNCTION public.ticket_due_changed() RETURNS trigger
+    LANGUAGE plpgsql SET search_path TO 'pg_catalog', 'pg_temp' AS $$
+BEGIN
+    NEW.repeat_day := NULL;
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER ticket_due_changed BEFORE UPDATE OF due_on, repeat_every ON public.tickets FOR EACH ROW
+    WHEN (OLD.repeat_day IS NOT NULL AND (OLD.due_on, OLD.repeat_every) IS DISTINCT FROM (NEW.due_on, NEW.repeat_every))
+    EXECUTE FUNCTION public.ticket_due_changed();
+
 CREATE OR REPLACE VIEW datalog.ticket_object WITH (security_invoker = true) AS
 SELECT o.ref AS c0, t.summary, t.project, t.body, t.priority, t.status, t.tags, o.writer_circle, o.private_owner,
        t.seq, t.created_at, t.updated_at, t.due_on, t.waiting_for, t.repeat_every

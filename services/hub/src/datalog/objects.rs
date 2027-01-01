@@ -497,7 +497,7 @@ async fn ticket(
          where seq=$1 and $8<>''"
     };
     // An update of its own, so that the journal and the inbox hear of them on a new ticket too. Before the status of a ticket
-    // that is there: to finish it passes the repetition on. Only the changed ones.
+    // that is being finished, which passes the repetition on. Only the changed ones.
     let changed = ["hub_due", "hub_waiting", "hub_repeat"]
         .map(|f| one(f) != before.get(f).and_then(|v| v.first().map(String::as_str)));
     let mut details = changed.contains(&true).then(|| {
@@ -515,6 +515,7 @@ async fn ticket(
         .bind(repeat)
     });
     if circle.is_none()
+        && status == "done"
         && let Some(details) = details.take()
     {
         details.execute(&mut **tx).await.map_err(db_error)?;
