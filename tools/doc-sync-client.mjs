@@ -4,6 +4,7 @@
 // tools/doc-sync-client.test.mjs.
 // Sends to POST /api/documents/sync a snapshot of docs/superpowers/{intents,specs,plans}/**/*.md (except README.md)
 // at revision REVISION: paths and texts, the revision and its ancestors. The hub derives role, title, hash and links.
+// The messages of the last commits go along: the hub links them to the tickets they name and closes those of a `Closes:` line.
 // Environment: HUB_URL, HUB_CALLER (docs-<repo>), HUB_CALLER_SECRET_FILE, SOURCE_REPO (<owner>/<repo>),
 // REVISION (40 hex), REPO_DIR (a clone with history up to REVISION, the current directory by default),
 // DOC_SYNC_DELAY_MS (pause between attempts, 20000 by default; the test sets less).
@@ -48,7 +49,12 @@ for (const path of paths) {
   else documents.push({ path, body });
 }
 const ancestors = git('rev-list', revision).split('\n').filter(Boolean);
-const body = JSON.stringify({ repo, revision, ancestors, documents });
+// The hub counts a commit once, so the last ones go every time: a failed run loses nothing.
+const commits = git('log', '-z', '-n', '200', '--format=%H%n%B', revision)
+  .split('\0')
+  .filter(Boolean)
+  .map((c) => ({ sha: c.slice(0, 40), message: c.slice(41) }));
+const body = JSON.stringify({ repo, revision, ancestors, documents, commits });
 console.log(`${repo}@${revision}: ${documents.length} documents, ${ancestors.length} ancestors, ${body.length} bytes`);
 
 // ESO may create the secret after the run starts: wait for the file 3 attempts (about a minute), then fail.

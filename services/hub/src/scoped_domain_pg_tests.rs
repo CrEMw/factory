@@ -544,6 +544,37 @@ async fn domain_routes_follow_circle_grants() {
         "{page}"
     );
 
+    // A document that nobody changed for a year is stale until someone who writes in its circle checks it (migration 1062).
+    let document = page["items"][0].clone();
+    sqlx::query("update public.documents set synced_at = now() - interval '1 year' where repo = $1 and path = $2")
+        .bind(document["repo"].as_str())
+        .bind(document["path"].as_str())
+        .execute(&owner)
+        .await
+        .unwrap();
+    let stale = || async {
+        let path = "/api/document-page?stale=90";
+        ok(&hub, "carol", "human", "GET", path, Value::Null).await["total"].clone()
+    };
+    assert_eq!(stale().await, 1);
+    let check = json!({"repo": document["repo"], "path": document["path"]});
+    for (user, kind, body, want) in [
+        ("bob", "agent", &check, StatusCode::FORBIDDEN),
+        ("mallory", "human", &check, StatusCode::FORBIDDEN),
+        (
+            "carol",
+            "human",
+            &json!({"repo": "a/b", "path": "none.md"}),
+            StatusCode::NOT_FOUND,
+        ),
+        ("carol", "human", &check, StatusCode::NO_CONTENT),
+    ] {
+        let path = "/api/document-check";
+        let (status, out) = call(&hub, user, kind, "POST", path, body.clone()).await;
+        assert_eq!(status, want, "{user}: {out}");
+    }
+    assert_eq!(stale().await, 0);
+
     // People and components: a writer of the home circle creates them; an agent, a reader without canWrite and an
     // actor outside the circle are refused.
     ok(
@@ -815,6 +846,62 @@ async fn domain_routes_follow_circle_grants() {
     .await
     .unwrap();
     assert_eq!(links, (0, 1));
+
+    // A commit closes the ticket of the home circle that it names, once (migration 1063).
+    let new = json!({"project": "widgets", "summary": "Closed by a commit"});
+    let fixed = ok(&hub, "carol", "human", "POST", "/api/tickets", new).await["code"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let commits = |sha: &str| {
+        json!({"repo": "acme/widgets", "revision": REVISION, "ancestors": [REVISION], "documents": [], "commits": [
+            {"sha": sha, "message": format!("fix(api): {human}: a mention only\n\nCloses: {human} and more\n\n```\nCloses: {human}\n```\n\nCloses: {fixed}, pvt1, zz9\n")}]})
+    };
+    let push = |body: Value| {
+        let request = Request::post("/api/documents/sync")
+            .header("authorization", format!("Bearer {WIDGETS}"))
+            .header(callers::CALLER_HEADER, "docs-widgets")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        send(&hub, request)
+    };
+    let (status, _) = push(commits(&"0".repeat(40))).await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "a commit outside the history"
+    );
+    for (reopen, closed) in [(false, 1), (true, 0)] {
+        if reopen {
+            let open = json!({"status": "open"});
+            ok(
+                &hub,
+                "carol",
+                "human",
+                "PATCH",
+                &format!("/api/tickets/{fixed}"),
+                open,
+            )
+            .await;
+        }
+        let (status, out) = push(commits(REVISION)).await;
+        assert_eq!(
+            (status, &out["closed"]),
+            (StatusCode::OK, &json!(closed)),
+            "{out}"
+        );
+    }
+    let named: Vec<(String, bool, String, i64)> = sqlx::query_as(
+        "select t.code, c.closes, t.status, (select count(*) from public.ticket_comment m where m.ticket_seq = t.seq) \
+         from public.commit_ticket c join public.tickets t on t.seq = c.ticket_seq order by c.closes",
+    )
+    .fetch_all(&owner)
+    .await
+    .unwrap();
+    assert_eq!(named.len(), 2, "{named:?}");
+    assert_eq!((named[0].0.as_str(), named[0].1), (human.as_str(), false));
+    assert_eq!(named[1], (fixed, true, "open".to_owned(), 1));
 
     // Mailbox: home members exchange for themselves; others are refused.
     let exchange =

@@ -104,6 +104,8 @@ try {
     assert.equal(b.revision, revision);
     assert.equal(b.ancestors.length, 2);
     assert.equal(b.ancestors[0], revision);
+    assert.deepEqual(b.commits.map((c) => c.sha), b.ancestors);
+    assert.ok(b.commits.every((c) => /^\S/.test(c.message)));
     assert.deepEqual(
       b.documents.map((d) => d.path).sort(),
       ['docs/superpowers/intents/b.md', 'docs/superpowers/plans/deep/c.md', 'docs/superpowers/specs/a.md'],

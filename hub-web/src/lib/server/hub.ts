@@ -15,8 +15,10 @@ export type TicketRow = {
 };
 /** Ticket assignee (handle) and components (slug) from graph edges. The old hub does not return them. */
 export type TicketFields = { assignee?: string | null; components?: string[] };
-/** Due day and the person whose answer the ticket waits for. The old hub does not return them. */
-export type TicketAttention = { due_on?: string | null; waiting_for?: string | null };
+/** Due day, the person whose answer the ticket waits for, and its repetition (P7D, P1M). The old hub does not return them. */
+export type TicketAttention = { due_on?: string | null; waiting_for?: string | null; repeat_every?: string | null };
+/** Tickets created and done in the week from this Monday. */
+export type TicketWeek = { week: string; created: number; done: number };
 /** List row from /api/ticket-page: without the ticket text. */
 export type TicketItem = Pick<TicketRow, 'code' | 'project' | 'summary' | 'status' | 'priority' | 'tags' | 'updated_at'> &
   TicketFields & TicketAttention & { holder?: string | null; held_since?: string | null; blockers?: string[] };
@@ -87,6 +89,8 @@ export type DocumentRow = {
   title: string;
   created_at: string;
   retired_at: string | null;
+  /** The last change or check. Missing in an older hub. */
+  fresh_at?: string;
   tickets: number;
 };
 export type TicketRef = { code: string; project: string; summary: string; status: string; rel: string };
@@ -124,11 +128,14 @@ export type DocumentLink = {
   role: string;
   retired: boolean;
 };
-export type Document = Omit<DocumentRow, 'tickets'> & {
+export type Document = Omit<DocumentRow, 'tickets' | 'fresh_at'> & {
   body: string;
   sha256: string;
   source_revision: string | null;
   synced_at: string;
+  /** Who last said that the document is still right. Missing in an older hub. */
+  checked_at?: string | null;
+  checked_by?: string | null;
   /** Project from the repo registry (in_project edge). */
   project?: string | null;
   /** Missing in an older hub. */

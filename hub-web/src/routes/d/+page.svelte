@@ -5,12 +5,14 @@
 
   const when = dateFormat({ dateStyle: 'medium' });
   const all = $derived(data.docs.roles.reduce((n, r) => n + r.documents, 0));
+  const STALE_DAYS = [30, 90, 180];
   function href(change: Record<string, string | number | null>): string {
     const q = new URLSearchParams();
     const cur: Record<string, string | number | null> = {
       role: data.role,
       repo: data.repo,
       q: data.q,
+      stale: data.stale,
       retired: data.retired ? 1 : null,
       offset: null,
       ...change
@@ -44,22 +46,29 @@
       >
     {/each}
   </nav>
+  <nav class="chips" aria-label={t('docs.list.freshNav')}>
+    {#each STALE_DAYS as days (days)}
+      {@const on = data.stale === String(days)}
+      <a href={href({ stale: on ? null : days })} class:active={on} aria-current={on ? 'true' : undefined}>{t('docs.list.stale', { n: days })}</a>
+    {/each}
+  </nav>
   <form method="GET" class="search" role="search">
     {#if data.role}<input type="hidden" name="role" value={data.role} />{/if}
     {#if data.repo}<input type="hidden" name="repo" value={data.repo} />{/if}
+    {#if data.stale}<input type="hidden" name="stale" value={data.stale} />{/if}
     {#if data.retired}<input type="hidden" name="retired" value="1" />{/if}
     <input type="search" name="q" value={data.q} placeholder={t('docs.list.searchPlaceholder')} aria-label={t('docs.list.searchLabel')} />
   </form>
   <div class="card table">
     <table>
-      <thead><tr><th>{t('docs.list.colDocument')}</th><th>{t('docs.list.colRole')}</th><th>{t('docs.list.colTickets')}</th><th>{t('docs.list.colCreated')}</th></tr></thead>
+      <thead><tr><th>{t('docs.list.colDocument')}</th><th>{t('docs.list.colRole')}</th><th>{t('docs.list.colTickets')}</th><th>{data.stale ? t('docs.list.colFresh') : t('docs.list.colCreated')}</th></tr></thead>
       <tbody>
         {#each data.docs.items as d (d.repo + d.path)}
           <tr class:retired={d.retired_at}>
             <td><a href={documentHref(d.repo, d.path)}>{d.title}</a><div class="tag">{d.repo} · {d.path}</div></td>
             <td><span class="pill">{d.role}</span></td>
             <td class="muted">{d.tickets || ''}</td>
-            <td class="muted nowrap">{when.format(new Date(d.created_at))}</td>
+            <td class="muted nowrap">{when.format(new Date((data.stale && d.fresh_at) || d.created_at))}</td>
           </tr>
         {:else}
           <tr><td colspan="4" class="muted">{t('docs.list.empty')}</td></tr>

@@ -59,11 +59,26 @@ Body, up to 32 MiB (larger: 413):
 | `revision` | Full commit SHA, 40 lowercase hex. |
 | `ancestors` | `git rev-list <revision>`: full SHAs, must contain `revision`. |
 | `documents` | At most 5000 objects with `path` and `body`; paths unique. |
+| `commits` | Optional, at most 1000 objects with `sha` (one of `ancestors`) and `message`, see [Commits](#commits). |
 | `path` | `docs/superpowers/(intents\|specs\|plans)/.../<name>.md`, no `README.md`, no whitespace, control characters, backslashes, `.` or `..` segments. |
 | `body` | Document text, up to 1 MiB in UTF-8. |
 
 The hub derives the rest: role (`intent` for `intents/` and any `intent.md`, `spec` for `specs/`, otherwise `plan`),
 title (the first `# ` heading, otherwise the file name), hash and links.
+
+### Commits
+
+A commit names a ticket in its title, `fix(api): 1a2: round the sum`, or closes it with a line of its own in the message:
+
+```
+Closes: 1a2, 1a3
+```
+
+The line has codes only, and a line in a code block does not count. The hub sets the ticket to done and writes the title and the commit into its discussion. Both forms are in the Datalog predicate
+`hub_commit(ticket, at, repo, sha, title)`, so tickets with merged code that are still open are
+`?- hub_commit(T,_,_,_,X), hub_status(T,"doing").` Only tickets of the home circle are reached, other codes are ignored. Every commit
+counts once: send the last ones each time, and a ticket that people open again stays open. The response has the number of closed
+tickets in `closed`.
 
 ### Responses
 

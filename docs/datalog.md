@@ -91,6 +91,13 @@ hub_note("4r", "Call back on Monday").
 The agent of a person reads, adds and withdraws the private facts of that person. To share a note, name a circle
 in which you can write: `hub_note("4r", "Call back on Monday")@"AI Team".` Migration 1055.
 
+People also write `hub_view(Name, Query)`, a saved selection of tickets. The query is the one of the ticket list, as in
+`hub_view("My overdue", "assignee=alice&overdue=true&view=list").`
+
+A stored predicate of two places, the first named `ticket`, is a field on the page of every ticket, with a check of its type:
+`decl home_severity(ticket: hub_node, level: string)@"AI Team" one.` The page shows and writes the values in the circle of the ticket.
+With `one` a ticket has one value, without it one a line. It takes the right `schema` in the circle to declare a field.
+
 A query reads the circle in the same way, and a variable finds it: `?- discussed(T, M, _)@C.`
 A private fact has no circle, so it never matches a literal with `@`. A rule can use `@` in its body too.
 A rule computes its facts, so they have no circle of their own. Only a rule that renames one other
@@ -163,6 +170,10 @@ blocks(T, "6b").
   `?- hub_discussion("4r", At, Author, Kind, Text).` and `?- hub_text_before("4r", "body", At, Author, Text).` Migration 1059.
 - `hub_due("4r", "2027-05-31").` sets the day a ticket is due. `hub_waiting("4r", "alice").` says that it waits for the answer of
   a person, by handle. The person is notified, and the person's comment or the end of the ticket ends the wait. Migration 1060.
+- `hub_repeat("4r", "P1M").` makes the ticket repeat: when it is done, the next one is created. The time is `P`, a number and `D`, `W`,
+  `M` or `Y`. It is counted from the due day, or from today without one, and days that have passed are left out. Migration 1061.
+- A template is a ticket with the tag `template`. Read its fields and write a new ticket with them. Keep it `cancelled`, so that
+  nobody takes it in work.
 - `?- hub_holder("4r", Person, Session, Since).` tells who took a ticket in work. `hub_created(T, At)` and `hub_updated(T, At)` have
   its dates, and `hub_change(T, At, Field, Author, Kind, Session, Old, New)` its journal. Tickets that changed this year:
   `?- hub_updated(T, At), At > "2027-01-01".`
