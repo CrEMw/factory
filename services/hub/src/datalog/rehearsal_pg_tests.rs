@@ -6,6 +6,82 @@ use super::{Tx, evaluate, program};
 
 const SOURCE: &str = include_str!("ticket_source.sql");
 
+async fn check_routing(hub: &axum::Router, owner: &sqlx::PgPool) -> anyhow::Result<()> {
+    use crate::scoped_domain_pg_tests::call;
+    let write = |user: &'static str, program: &str| {
+        call(
+            hub,
+            user,
+            "agent",
+            "POST",
+            super::WRITE_PATH,
+            serde_json::json!({"program":program}),
+        )
+    };
+    let read = |program: &str| {
+        call(
+            hub,
+            "alice",
+            "agent",
+            "POST",
+            super::READ_PATH,
+            serde_json::json!({"program":program}),
+        )
+    };
+    for program in [
+        r#"memo("local:a","one"). in_circle("local:a","home")."#,
+        r#"in_circle("local:a","home"). memo("local:a","one")."#,
+        r#"memo("local:a","one")."#,
+    ] {
+        let (status, result) = write("alice", program).await;
+        assert_eq!(status, 200, "{result}");
+    }
+    let count: i64 = sqlx::query_scalar(
+        "select count(*) from datalog.event where kind='fact' and payload->>0='local:a'",
+    )
+    .fetch_one(owner)
+    .await?;
+    assert_eq!(count, 2);
+    let query = r#"?- in_circle("local:a",C)."#;
+    assert_eq!(read(query).await.1["rows"], serde_json::json!([["home"]]));
+    for bad in [
+        r#"in_circle("local:a","team"). memo("local:a","two")."#,
+        r#"in_circle("local:b","home"). memo("local:c","two")."#,
+        r#"in_circle("local:b","home"). memo("local:b","two","bad arity")."#,
+        r#"in_circle("local:b","home"). in_circle("local:b","team"). memo("local:b","two")."#,
+    ] {
+        assert!(write("alice", bad).await.0.is_client_error(), "{bad}");
+    }
+    assert!(
+        write(
+            "bob",
+            r#"in_circle("local:b","home"). memo("local:b","two")."#
+        )
+        .await
+        .0
+        .is_client_error()
+    );
+    assert_eq!(
+        read(r#"?- in_circle("local:b",C)."#).await.1["rows"],
+        serde_json::json!([])
+    );
+    let ticket:String=sqlx::query_scalar("select datalog.public_id(scope_id) from graph.node where kind='ticket' and writer_circle='home' order by id limit 1").fetch_one(owner).await?;
+    let note = format!(r#"memo("{ticket}","by ticket")."#);
+    let (status, result) = write("alice", &note).await;
+    assert_eq!(status, 200, "{result}");
+    assert!(
+        write("alice", &format!(r#"{note} in_circle("{ticket}","team")."#))
+            .await
+            .0
+            .is_client_error()
+    );
+    assert_eq!(
+        read(&format!(r#"?- factory_memo("{ticket}",N)."#)).await.1["rows"],
+        serde_json::json!([["by ticket"]])
+    );
+    Ok(())
+}
+
 async fn parity(tx: &mut Tx, expected: i64) -> anyhow::Result<()> {
     let (facts, events, differs): (i64, i64, bool) = sqlx::query_as(&format!(
         "with source as ({SOURCE}), loaded as (
@@ -294,6 +370,7 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
         .await?;
     assert_eq!(refresh(&mut tx).await?, 0);
     tx.rollback().await?;
+    check_routing(&hub, &owner).await?;
     // A verified delivery edge is still immutable when the operator classifies it.
     sqlx::raw_sql(r#"begin;
         set local hub.actor='seed:delivery'; set local hub.actor_kind='seed';
@@ -352,6 +429,7 @@ async fn scoped_ticket_backfill_rehearsal() -> anyhow::Result<()> {
     .await?;
     assert_eq!(internal, 0);
     tx.commit().await?;
+    check_routing(&hub, &owner).await?;
     check_plan(&hub, &db, &owner).await?;
     for (user, total) in [("alice", 3), ("bob", 2)] {
         let (status, result) = crate::scoped_domain_pg_tests::call(

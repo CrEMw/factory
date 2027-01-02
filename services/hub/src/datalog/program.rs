@@ -31,7 +31,7 @@ fn qualify(lits: &mut [dl::Lit], prefix: &str, visible: &Vocab, writing: bool) {
         if !dl::is_op(lit) && !lit.pred.starts_with("hub_") && !lit.pred.starts_with(prefix) {
             let name = format!("{prefix}{}", lit.pred);
             let local = if writing {
-                !visible.get(&lit.pred).is_some_and(|p| p.input)
+                lit.pred != "in_circle" && !visible.get(&lit.pred).is_some_and(|p| p.input)
             } else {
                 visible.get(&lit.pred).is_none() && visible.get(&name).is_some()
             };
@@ -343,6 +343,93 @@ async fn write_facts(
     Ok(())
 }
 
+// in_circle is an assertion about the subject of the facts, never a grant.
+// Existing tickets keep their original binding and source access.
+async fn object_circle(
+    tx: &mut Tx,
+    statements: &mut Vec<Stmt>,
+    requested: Option<&str>,
+) -> Result<Option<(String, Option<String>)>> {
+    let mut binding = None;
+    let mut subjects = HashSet::new();
+    for s in statements.iter() {
+        let Stmt::Clause(c) = s else { continue };
+        if c.head.pred == "in_circle" {
+            let [Term::Val(dl::Val::Str(id)), Term::Val(dl::Val::Str(circle))] =
+                c.head.args.as_slice()
+            else {
+                return Err(Error::new("Expected in_circle(object, circle)"));
+            };
+            if !c.body.is_empty() || binding.replace((id, circle)).is_some() {
+                return Err(Error::new("Expected one direct circle binding"));
+            }
+        } else if c.body.is_empty() {
+            subjects.insert(c.head.args.first().and_then(|a| match a {
+                Term::Val(dl::Val::Str(id)) => Some(id),
+                _ => None,
+            }));
+        }
+    }
+    let routed = |id: &str| {
+        id.starts_with("local:")
+            || ((24..=27).contains(&id.len())
+                && id
+                    .bytes()
+                    .all(|b| b"0123456789abcdefghjkmnpqrstvwxyz".contains(&b)))
+    };
+    if binding.is_none() && !subjects.iter().flatten().any(|id| routed(id)) {
+        return Ok(None);
+    }
+    let Some(Some(id)) = subjects.iter().next().copied() else {
+        return Err(Error::new("A circle binding needs an object fact"));
+    };
+    if subjects.len() != 1 || binding.is_some_and(|(key, _)| key != id) {
+        return Err(Error::new(
+            "Bind the same object as the first argument of each fact",
+        ));
+    }
+    let denied = || Error(StatusCode::FORBIDDEN, "Object or circle unavailable".into());
+    let target = binding.map(|(_, c)| c.as_str()).or(requested);
+    let (circle, ticket) = if id.starts_with("local:") {
+        if id.len() <= 6 || id.len() > 256 {
+            return Err(Error::new("Invalid local object key"));
+        }
+        if let Some(circle) = target {
+            sqlx::query(
+                "insert into datalog.fact(predicate,args,circle_labels,writer_circle,source_key)
+                 select id,jsonb_build_array($1::text,$2::text),array[$2],$2,'binding:v1'
+                 from datalog.predicate where name='in_circle' and managed and graph.writable(array[$2],$2)
+                 on conflict do nothing",
+            )
+            .bind(id).bind(circle).execute(&mut **tx).await.map_err(db_error)?;
+        }
+        let circle: String = sqlx::query_scalar(
+            "select writer_circle from datalog.fact
+             where source_key='binding:v1' and args->0=to_jsonb($1::text)",
+        )
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_error)?
+        .ok_or_else(denied)?;
+        (circle, None)
+    } else {
+        let (circle,scope):(String,String)=sqlx::query_as(
+            "select n.writer_circle,n.scope_id::text from graph.node n
+             where n.account=public.instance_account() and n.kind='ticket' and n.retired_at is null
+               and datalog.public_id(n.scope_id)=$1 and datalog.visible(n.circle_labels,n.work_owner)
+               and graph.writable(n.circle_labels,n.writer_circle)",
+        )
+            .bind(id).fetch_optional(&mut **tx).await.map_err(db_error)?.ok_or_else(denied)?;
+        (circle, Some(scope))
+    };
+    if target.is_some_and(|c| c != circle) || requested.is_some_and(|c| c != circle) {
+        return Err(denied());
+    }
+    statements.retain(|stmt| !matches!(stmt,Stmt::Clause(c) if c.head.pred=="in_circle"));
+    Ok(Some((circle, ticket)))
+}
+
 #[tracing::instrument(name = "datalog.apply", skip_all)]
 pub(super) async fn apply_program(
     tx: &mut Tx,
@@ -359,11 +446,18 @@ pub(super) async fn apply_program(
     if statements.is_empty() || statements.len() > 4096 {
         return Err(Error::new("Expected 1 to 4096 Datalog statements"));
     }
+    let count = statements.len();
     let mut local_prefix = None;
+    let route;
     let scopes;
     let generated;
     let (circle, source_key) = if let Some(key) = source_key {
-        if key.trim().is_empty() || key.starts_with("legacy:") || key.len() > 512 {
+        if key.trim().is_empty()
+            || key.starts_with("legacy:")
+            || key.starts_with("ticket-ref:")
+            || key == "binding:v1"
+            || key.len() > 512
+        {
             return Err(Error::new("Invalid source key"));
         }
         (
@@ -375,6 +469,8 @@ pub(super) async fn apply_program(
         if private {
             return Err(Error::new("Private writes require circle and sourceKey"));
         }
+        route = object_circle(tx, &mut statements, circle).await?;
+        let circle = route.as_ref().map(|(c, _)| c.as_str()).or(circle);
         scopes = sqlx::query_as::<_,(String,String)>(
             "select s->>'circle',s->>'namespace' from jsonb_array_elements(graph.ontology_edit_scopes()) s
              where ($1::text is null or s->>'circle'=$1) and datalog.can_declare(s->>'circle')"
@@ -393,7 +489,26 @@ pub(super) async fn apply_program(
                 return Err(Error::new("Reserved Hub predicate"));
             }
         }
-        generated = format!("program:{:x}", Sha256::digest(program.as_bytes()));
+        generated = if let Some((_, ticket)) = route {
+            let mut canonical: Vec<_> = statements
+                .iter()
+                .filter_map(|s| {
+                    if let Stmt::Clause(c) = s {
+                        Some(dl::print_clause(c))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            canonical.sort();
+            let hash = Sha256::digest(canonical.join("\n"));
+            match ticket {
+                Some(scope) => format!("ticket-ref:{scope}:{hash:x}"),
+                None => format!("program:{hash:x}"),
+            }
+        } else {
+            format!("program:{:x}", Sha256::digest(program.as_bytes()))
+        };
         (target.as_str(), generated.as_str())
     };
     if let [Stmt::Clause(c)] = statements.as_slice()
@@ -568,7 +683,7 @@ pub(super) async fn apply_program(
             .map_err(|_| Error::new("Invalid stored declarations"))?;
         schema::build(catalog).map_err(|_| Error::new("Invalid generated GraphQL schema"))?;
     }
-    Ok(json!({"sourceKey":source_key,"statements":statements.len()}))
+    Ok(json!({"sourceKey":source_key,"statements":count}))
 }
 
 // Owner-only seed. The source schema and all rules use the ordinary Datalog compiler.
